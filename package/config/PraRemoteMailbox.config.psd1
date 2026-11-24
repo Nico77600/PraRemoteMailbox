@@ -186,6 +186,10 @@
     #                  The proof must also be of the same Convert batch file and, when PolicyGuid is set here, of that policy. Only the NEWEST
     #                  proof of the batch counts; an older proof never completes it. Without PolicyGuid here the proof is accepted and the run prints
     #                  the policy GUID the proof names.
+    #   RequireLiveCheck   : $true = a Recover never reads a retention proof: it goes on only when Exchange Online answers in the run itself (a certificate
+    #                  sign-in, phase Both, or a person who signs in at a console without -Force). Without that answer the Apply stops before any change and says
+    #                  how to give the run a way to sign in. $false (default) = the proof stands in as described above, and the run says what it accepted.
+    #                  The window has a checkbox for one run.
     # ---------------------------------------------------------------------
     Retention = @{
         Enabled              = $true
@@ -194,6 +198,7 @@
         UseComplianceSession = $false        # find the GUID from PolicyName (interactive Connect-IPPSSession)
         CheckBeforeRecover   = $true         # $false = no retention check before a Recover
         ProofMaxAgeHours     = 24            # age limit of a retention proof from the cloud server (1 to 720 hours)
+        RequireLiveCheck     = $false        # $true = a Recover never reads a retention proof: Exchange Online must answer in the run
         Tag = @{
             Enabled   = $true
             Attribute = 'extensionAttribute1'
@@ -235,6 +240,37 @@
     Security = @{
         RequireProtectedFolders = $false
         AcceptedWriterSids      = @()
+    }
+
+    # ---------------------------------------------------------------------
+    # Files that travel between the two servers (transfer packages, retention proofs) and the batches they carry. Every check below warns first; each
+    # Require setting turns one warning into a refusal, before anything is written. All of them are OFF by default, and a configuration without them
+    # behaves as before. A package, a proof or a backup written by an older version is always accepted (it carries no tenant, no domain, no .auth file).
+    #   RequireLocalOriginal = $true : a Finalize stops before it restores anything when a file that the AD server wrote itself (the Convert backup, the Recover backup, the AD proof)
+    #                  differs, by content, from the original kept in this server's Backups\Batch-* folders, or has no original here (another server, a rebuilt Backups folder).
+    #                  The comparison is the same for a package, a folder and the window, and only the Finalize makes it. The window has a checkbox for one run.
+    #   RequireConfigMatch   = $true : a Recover or a Finalize stops before any write when the licence group, the retention tag or the domain controller
+    #                  named by the batch is not the one of this configuration (a domain controller only when this run connects to the one the batch names).
+    #   RequireSameDomain    = $true : a package, a backup or a retention proof that records another tenant (Cloud.TenantId) or another domain than this run knows
+    #                  is refused. Files of older versions record none and are accepted.
+    #   Authenticate         = $true : a shared secret (a passphrase typed on each server, or a key file) protects the packages and the retention proofs: each one
+    #                  is written with a .auth file (an HMAC-SHA-256 of what the file is) next to it, and each file read here is checked against it. A file
+    #                  without a valid .auth file is a warning. BOTH servers hold the secret: the check proves that a holder of the secret made the file, not
+    #                  which server did. It does not replace the comparison with the originals (RequireLocalOriginal). Nothing is stored: the passphrase is
+    #                  typed at a console (or given as -AuthPassphrase, a SecureString), the key file is read when needed.
+    #   RequireAuthentication = $true : like Authenticate, and a package, a retention proof or a Finalize folder without a valid .auth file is refused (a folder copied by hand can carry none, unless a
+    #                  verified import left it or this server made it). Limit: a Batch-* folder copied by hand for the cloud phase or for Check -Batch is not checked for a .auth file. Implies Authenticate.
+    #   KeyFile              : the key file of the shared secret ('' = the passphrase is typed). Create it with .\Invoke-PraRemoteMailbox.ps1 -NewAuthKeyFile <file>:
+    #                  32 random bytes as base64 text, readable by the account that runs the tool, SYSTEM and Administrators only. Copy it to the
+    #                  other server by a channel you trust and give it the same rights there. Anyone who holds the file can make files that pass the check.
+    # ---------------------------------------------------------------------
+    Transfer = @{
+        RequireLocalOriginal  = $false
+        RequireConfigMatch    = $false
+        RequireSameDomain     = $false
+        Authenticate          = $false
+        RequireAuthentication = $false
+        KeyFile               = ''
     }
 
     # The window (-Gui).

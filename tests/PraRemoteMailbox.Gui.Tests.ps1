@@ -3097,4 +3097,59 @@ try {
         }
         finally { $process.Dispose() }
     }
+    It 'has a checkbox for each setting of the transfer checks and of the live retention check: it follows the configuration file, is marked when it differs, and passes the override to the engine (real window, synthetic probes)' -Tag 'Release330C' {
+        $text = [IO.File]::ReadAllText($script:GuiModule)
+        $text | Should -Match "GuiSettingKeys = @\('Env'.*'ReqOrig','ReqMatch','ReqDomain','ReqLive','ReqAuth','Repl','Req','ExpConfig'\)"
+        $xaml = [IO.File]::ReadAllText((Join-Path $script:GuiProjectRoot 'module\PRA.Gui.xaml'))
+        foreach ($key in 'ReqOrig', 'ReqMatch', 'ReqDomain', 'ReqLive', 'ReqAuth') { foreach ($prefix in 'Row_', 'M_', 'R_', 'F_') { $xaml | Should -Match ('x:Name="' + $prefix + $key + '"') } }
+        $runtime = New-GuiTestRoot
+        Write-GuiTestFile $runtime.Config "@{Environment='GuiSynthetic'; Scope=@{Mode='Auto'}; Licensing=@{Enabled=`$false}; EntraConnect=@{Sync=`$true;Server='sync.contoso.invalid'}; Execution=@{Phase='AD'}; Console=@{NetworkProbes='oFf'}; Transfer=@{RequireLocalOriginal=`$true;RequireSameDomain=`$true}; Retention=@{RequireLiveCheck=`$true}}"
+        $probe = Join-Path $runtime.Root 'transfer-probe.ps1'
+        Write-GuiTestFile $probe @'
+param($Common,$Gui,$Root,$Config)
+$ErrorActionPreference='Stop'
+Import-Module $Common -Force
+Import-Module $Gui -Force
+function Pump([int]$Milliseconds=60){
+ $frame=New-Object Windows.Threading.DispatcherFrame
+ $pump=New-Object Windows.Threading.DispatcherTimer
+ $pump.Interval=[timespan]::FromMilliseconds($Milliseconds);$pump.Tag=$frame
+ $pump.Add_Tick({param($s)$s.Tag.Continue=$false;$s.Stop()})
+ $pump.Start();[Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+function Click($Window,[string]$Name){ $Window.Controls[$Name].RaiseEvent((New-Object Windows.RoutedEventArgs ([Windows.Controls.Button]::ClickEvent))) }
+$detect={ param($Request) [pscustomobject]@{ Lights=@([ordered]@{Name='RSAT ActiveDirectory';Status='Ok';Detail='synthetic'}); AD=$true; Cloud=$true; Role='Both' } }
+$net={ param($HostName,$Seconds) throw 'a network probe was started' }
+$folders={ param($Root,$Config) [pscustomobject]@{ Findings=@(); Checked=3 } }
+$g=New-PraGuiWindow -Root $Root -ConfigPath $Config -Version 'Synthetic' -PrerequisiteProbe $detect -NetworkProbe $net -SyncProbe $net -FolderProbe $folders
+$g.Form.Show()
+try {
+ $c=$g.Controls
+ Pump 200
+ if(-not $c.F_ReqOrig.IsChecked -or $c.F_ReqMatch.IsChecked -or -not $c.F_ReqDomain.IsChecked -or -not $c.F_ReqLive.IsChecked){throw 'The checkboxes do not follow the configuration file'}
+ foreach($name in 'M_ReqOrig','M_ReqMatch','M_ReqDomain','M_ReqLive'){ if($c[$name].Visibility -ne 'Collapsed'){throw ($name+' is marked as modified although it is the value of the file')} }
+ Click $g 'BtnChange'
+ $c.F_ReqOrig.IsChecked=$false; $c.F_ReqMatch.IsChecked=$true; $c.F_ReqLive.IsChecked=$false; Pump 100
+ foreach($name in 'M_ReqOrig','M_ReqMatch','M_ReqLive'){ if($c[$name].Visibility -ne 'Visible'){throw ($name+' is not marked') } }
+ if($c.M_ReqDomain.Visibility -ne 'Collapsed'){throw 'An unchanged checkbox is marked'}
+ $override=& (Get-Module PRA.Gui) { Get-PraGuiOverride }
+ if($override.Transfer.RequireLocalOriginal -ne $false -or $override.Transfer.RequireConfigMatch -ne $true -or $override.Transfer.ContainsKey('RequireSameDomain') -or $override.Retention.RequireLiveCheck -ne $false -or $override.Count -ne 2){throw 'The override does not carry the checkboxes'}
+ Click $g 'R_ReqOrig'; Click $g 'R_ReqMatch'; Click $g 'R_ReqLive'; Pump 100
+ if((& (Get-Module PRA.Gui) { Get-PraGuiOverride }).Count -ne 0){throw 'An override remains after Reset'}
+ [Console]::WriteLine('GUI-TRANSFER-PASS')
+} finally {$g.Form.Close()}
+'@
+        $tokens = @('-NoProfile', '-NonInteractive', '-STA', '-File', $probe, '-Common', $script:GuiCommon, '-Gui', $script:GuiModule, '-Root', $runtime.Root, '-Config', $runtime.Config)
+        $info = New-Object Diagnostics.ProcessStartInfo
+        $info.FileName = (Join-Path $PSHOME 'pwsh.exe'); $info.Arguments = (@($tokens | ForEach-Object { ConvertTo-PraGuiNativeArgument $_ }) -join ' ')
+        $info.UseShellExecute = $false; $info.CreateNoWindow = $true; $info.RedirectStandardOutput = $true; $info.RedirectStandardError = $true
+        $process = [Diagnostics.Process]::Start($info)
+        $out = $process.StandardOutput.ReadToEndAsync(); $err = $process.StandardError.ReadToEndAsync()
+        try {
+            $process.WaitForExit(120000) | Should -BeTrue
+            $process.ExitCode | Should -Be 0 -Because ($out.Result + $err.Result)
+            $out.Result | Should -Match 'GUI-TRANSFER-PASS'
+        }
+        finally { $process.Dispose() }
+    }
 }

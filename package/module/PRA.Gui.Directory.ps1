@@ -7,7 +7,7 @@
     Version : 3.2.0
 #>
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$ConfigPath, [Parameter(Mandatory)][string]$ResultPath, [string]$Identity = '', [string]$Group = '', [string]$PackagePath = '', [string]$Environment = '', [string]$BackupFolder = '', [switch]$Import)
+param([Parameter(Mandatory)][string]$ConfigPath, [Parameter(Mandatory)][string]$ResultPath, [string]$Identity = '', [string]$Group = '', [string]$PackagePath = '', [string]$Environment = '', [string]$BackupFolder = '', [switch]$Import, [switch]$RequireSameDomain, [switch]$Authenticate, [switch]$RequireAuthentication, [string]$KeyFile = '', [string]$TenantId = '')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 # >>> PRA package integrity bootstrap: identical in every runtime PowerShell file (checked by the tests).
@@ -79,8 +79,30 @@ try {
             if (-not $Environment) { throw 'The Environment of the configuration is required.' }
             if ($Import) {
                 if (-not $BackupFolder) { throw 'The backup folder is required to import.' }
-                $imported = Import-PraTransferPackage -Path $PackagePath -BackupFolder $BackupFolder -Environment $Environment
-                $answer = @{ Success = $true; Mode = 'Import'; Kind = $imported.Kind; BatchId = $imported.BatchId; Name = $imported.Name; Folders = @($imported.Folders); Created = @($imported.Created); Existing = @($imported.Existing) }
+                # The same checks as the command line, before anything is extracted: fingerprint, originals kept here, tenant and domain, .auth file (a key file only: the window cannot type a passphrase).
+                $lines = New-Object 'Collections.Generic.List[object]'
+                $originCheck = {
+                    param($package)
+                    $origin = Test-PraPackageOrigin -Package $package
+                    foreach ($line in @($origin.Information)) { $lines.Add(@{ Status = 'Info'; Text = [string]$line }) }
+                    $known = @{ Config = @{ Cloud = @{ TenantId = $TenantId } }; DomainSid = ''; DomainDnsRoot = '' }
+                    try { Import-Module ActiveDirectory -ErrorAction Stop -Verbose:$false -WarningAction SilentlyContinue; $domain = ActiveDirectory\Get-ADDomain -ErrorAction Stop; $known.DomainSid = [string](Get-PraValue $domain 'DomainSID' ''); $known.DomainDnsRoot = [string](Get-PraValue $domain 'DNSRoot' '') } catch { $null = $_ }
+                    $differences = @(Get-PraIdentityDifference -Recorded $package -Current (Get-PraRunIdentity -Context $known) -What 'package')
+                    foreach ($line in $differences) { $lines.Add(@{ Status = 'Warn'; Text = [string]$line }) }
+                    $verdict = Get-PraAuthVerdict -Path $PackagePath -FileKind ('Package:' + [string]$package.Kind) -Environment $Environment -BatchId ([string]$package.BatchId) -CreatedUtc ([string]$package.CreatedUtc) -Sha256 ([string]$package.Sha256) -What 'transfer package' -Enabled:$Authenticate -Required:$RequireAuthentication -KeyFile $KeyFile
+                    if ($verdict.Info) { $lines.Add(@{ Status = 'Info'; Text = [string]$verdict.Info }) }
+                    if ($verdict.Warn) { $lines.Add(@{ Status = 'Warn'; Text = [string]$verdict.Warn }) }
+                    $script:AuthStatus = [string]$verdict.Status
+                    $refusals = @($origin.Refusals)
+                    if ($differences.Count -and $RequireSameDomain) { $refusals += ('Transfer.RequireSameDomain is on: ' + $differences[0] + ' Nothing was imported.') }
+                    if ($verdict.Refuse) { $refusals += ($verdict.Warn + ' Nothing was imported.') }
+                    if ($refusals.Count) { throw ($refusals -join ' ') }
+                }
+                $script:AuthStatus = ''
+                $imported = Import-PraTransferPackage -Path $PackagePath -BackupFolder $BackupFolder -Environment $Environment -BeforeExtract $originCheck
+                # What a verified import leaves for the folder of that id: the engine reads it to know that the folder arrived in a package that was checked (a folder copied by hand has none).
+                foreach ($importedFolder in @($imported.Folders)) { try { Write-PraVerifiedMarker -BackupFolder $BackupFolder -FolderPath $importedFolder -Origin 'Package' -Sha256 ([string]$imported.Sha256) -Auth ([string]$script:AuthStatus) } catch { $null = $_ } }
+                $answer = @{ Success = $true; Mode = 'Import'; Kind = $imported.Kind; BatchId = $imported.BatchId; Name = $imported.Name; Folders = @($imported.Folders); Created = @($imported.Created); Existing = @($imported.Existing); Lines = @($lines.ToArray()); Fingerprint = [string]$imported.Fingerprint }
             }
             else {
                 $info = Get-PraTransferPackage -Path $PackagePath -Environment $Environment

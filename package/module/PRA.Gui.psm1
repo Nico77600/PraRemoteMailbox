@@ -1196,7 +1196,10 @@ $script:GuiChoices = [ordered]@{
     Source=@('Single','Scope','Ou','Group','Csv')
 }
 # The run settings that can differ from the configuration file (Source, Identity, Ou, Group, Csv and CheckUpn belong to the task, not to the settings).
-$script:GuiSettingKeys = @('Env','Dc','Scope','Signin','Tenant','Org','AppId','Thumb','ExpPhase','ExpMax','ExpExpect','ExpOnce','Repl','Req','ExpConfig')
+$script:GuiSettingKeys = @('Env','Dc','Scope','Signin','Tenant','Org','AppId','Thumb','ExpPhase','ExpMax','ExpExpect','ExpOnce','ReqOrig','ReqMatch','ReqDomain','ReqLive','ReqAuth','Repl','Req','ExpConfig')
+# The settings that are a checkbox, and the configuration key each one overrides for a run.
+$script:GuiCheckKeys = @('ExpOnce','Repl','Req','ReqOrig','ReqMatch','ReqDomain','ReqLive','ReqAuth')
+$script:GuiTransferKeys = [ordered]@{ ReqOrig=@('Transfer','RequireLocalOriginal'); ReqMatch=@('Transfer','RequireConfigMatch'); ReqDomain=@('Transfer','RequireSameDomain'); ReqLive=@('Retention','RequireLiveCheck'); ReqAuth=@('Transfer','RequireAuthentication') }
 $script:GuiActionTitle = @{ Convert='Move mailboxes to Exchange Online'; Recover='Roll back a conversion'; Finalize='Complete a rollback'; Check='Check a mailbox' }
 $script:GuiActionWord = @{ Convert='CONVERT'; Recover='RECOVER'; Finalize='FINALIZE' }
 
@@ -1210,7 +1213,7 @@ function Get-PraGuiField {
         }
         return [string]$script:GuiChoices[$Key][0]
     }
-    if ((Test-GuiOrdinalIn $Key @('ExpOnce','Repl','Req') -IgnoreCase)) { return [bool]$c[('F_'+$Key)].IsChecked }
+    if ((Test-GuiOrdinalIn $Key $script:GuiCheckKeys -IgnoreCase)) { return [bool]$c[('F_'+$Key)].IsChecked }
     return ([string]$c[('F_'+$Key)].Text).Trim()
 }
 
@@ -1225,7 +1228,7 @@ function Set-PraGuiField {
                 if ($radio) { $radio.IsChecked=(Test-GuiOrdinal $choice $Value -IgnoreCase) }
             }
         }
-        elseif ((Test-GuiOrdinalIn $Key @('ExpOnce','Repl','Req') -IgnoreCase)) { $c[('F_'+$Key)].IsChecked=[bool]$Value }
+        elseif ((Test-GuiOrdinalIn $Key $script:GuiCheckKeys -IgnoreCase)) { $c[('F_'+$Key)].IsChecked=[bool]$Value }
         else { $c[('F_'+$Key)].Text=[string]$Value }
     } finally { $g.Updating-- }
 }
@@ -1234,12 +1237,13 @@ function Set-PraGuiDefault {
     <# The default of every run setting is the value of the configuration file (what the file says is what the run does unless the operator changes it). #>
     $g=$script:Gui
     $cfg=$g.State.Config
-    if (-not $cfg) { $g.Defaults=@{ Env=''; Dc=''; Scope='All'; Signin='Wam'; Tenant=''; Org=''; AppId=''; Thumb=''; ExpPhase='Auto'; ExpMax='0'; ExpExpect='Provisioned'; ExpOnce=$false; Repl=$false; Req=$false; ExpConfig='' }; return }
+    if (-not $cfg) { $g.Defaults=@{ Env=''; Dc=''; Scope='All'; Signin='Wam'; Tenant=''; Org=''; AppId=''; Thumb=''; ExpPhase='Auto'; ExpMax='0'; ExpExpect='Provisioned'; ExpOnce=$false; Repl=$false; Req=$false; ReqOrig=$false; ReqMatch=$false; ReqDomain=$false; ReqLive=$false; ReqAuth=$false; ExpConfig='' }; return }
     $cert=[bool]$cfg.Cloud.AppId -and [bool]$cfg.Cloud.CertificateThumbprint
     $g.Defaults=@{
         Env=[string]$cfg.Environment; Dc=[string]$cfg.DomainController; Scope='All'; Signin=$(if ($cert) { 'Cert' } else { 'Wam' })
         Tenant=[string]$cfg.Cloud.TenantId; Org=[string]$cfg.Cloud.Organization; AppId=[string]$cfg.Cloud.AppId; Thumb=[string]$cfg.Cloud.CertificateThumbprint
         ExpPhase='Auto'; ExpMax='0'; ExpExpect='Provisioned'; ExpOnce=$false; Repl=[bool]$cfg.Directory.ForceReplication; Req=[bool]$cfg.Security.RequireProtectedFolders; ExpConfig=''
+        ReqOrig=[bool]$cfg.Transfer.RequireLocalOriginal; ReqMatch=[bool]$cfg.Transfer.RequireConfigMatch; ReqDomain=[bool]$cfg.Transfer.RequireSameDomain; ReqLive=[bool]$cfg.Retention.RequireLiveCheck; ReqAuth=[bool]$cfg.Transfer.RequireAuthentication
     }
 }
 
@@ -1253,7 +1257,7 @@ function Test-PraGuiModified {
     $g=$script:Gui
     if (-not $g.Defaults) { return $false }
     $value=Get-PraGuiField $Key; $default=$g.Defaults[$Key]
-    if ((Test-GuiOrdinalIn $Key @('ExpOnce','Repl','Req') -IgnoreCase)) { return [bool]$value -ne [bool]$default }
+    if ((Test-GuiOrdinalIn $Key $script:GuiCheckKeys -IgnoreCase)) { return [bool]$value -ne [bool]$default }
     return -not (Test-GuiOrdinal ([string]$value) ([string]$default) -IgnoreCase)
 }
 
@@ -1282,6 +1286,12 @@ function Get-PraGuiOverride {
     if ($cloud.Count) { $override.Cloud=$cloud }
     if ([bool](Get-PraGuiField 'Repl') -ne [bool]$d.Repl) { $override.Directory=@{ ForceReplication=[bool](Get-PraGuiField 'Repl') } }
     if ([bool](Get-PraGuiField 'Req') -ne [bool]$d.Req) { $override.Security=@{ RequireProtectedFolders=[bool](Get-PraGuiField 'Req') } }
+    foreach ($checkKey in $script:GuiTransferKeys.Keys) {
+        if (-not $g.Controls.ContainsKey('F_'+$checkKey) -or [bool](Get-PraGuiField $checkKey) -eq [bool]$d[$checkKey]) { continue }
+        $section=[string]$script:GuiTransferKeys[$checkKey][0]
+        if (-not $override.ContainsKey($section)) { $override[$section]=@{} }
+        $override[$section][[string]$script:GuiTransferKeys[$checkKey][1]]=[bool](Get-PraGuiField $checkKey)
+    }
     return $override
 }
 
@@ -1883,7 +1893,7 @@ function Update-PraGuiSettingsView {
             $c.RoleText.Text=$(if (Test-PraGuiNetworkDown) { 'Nothing can run here until Microsoft 365 can be reached from this server: see the red light below.' } else { 'Nothing can run here until the red lights below are fixed.' })
         }
     }
-    $labels=[ordered]@{ Env='Environment'; Dc='Domain controller'; Scope='Mailbox scope'; Signin='Sign-in'; Tenant='Tenant ID'; Org='Organization'; AppId='Application ID'; Thumb='Certificate'; ExpPhase='Phase'; ExpMax='Max objects'; ExpExpect='Expected state'; ExpOnce='Check once'; Repl='AD replication'; Req='Protected folders' }
+    $labels=[ordered]@{ Env='Environment'; Dc='Domain controller'; Scope='Mailbox scope'; Signin='Sign-in'; Tenant='Tenant ID'; Org='Organization'; AppId='Application ID'; Thumb='Certificate'; ExpPhase='Phase'; ExpMax='Max objects'; ExpExpect='Expected state'; ExpOnce='Check once'; ReqOrig='Original kept here'; ReqMatch='Configuration match'; ReqDomain='Same domain and tenant'; ReqLive='Live retention check'; ReqAuth='Shared secret required'; Repl='AD replication'; Req='Protected folders' }
     $names=New-Object 'Collections.Generic.List[string]'
     foreach ($key in $labels.Keys) {
         if (-not (Test-PraGuiModified $key)) { continue }
@@ -2108,6 +2118,9 @@ function Update-PraGuiVerifyView {
     $changed=@($script:GuiSettingKeys | Where-Object { -not ((Test-GuiOrdinal $_ 'Env' -IgnoreCase) -and $g.EnvLock) -and -not ((Test-GuiOrdinalIn $_ @('AppId','Thumb') -IgnoreCase) -and (-not (Test-GuiOrdinal (Get-PraGuiField 'Signin') 'Cert' -IgnoreCase))) -and (Test-PraGuiModified $_) }).Count
     $replicationLine=if ((Test-GuiOrdinalIn $action @('Convert','Recover','Finalize') -IgnoreCase) -and [bool](Get-PraGuiField 'Repl')) { "`nActive Directory replication before the sync: on" } else { '' }
     if ((Test-GuiOrdinalIn $action @('Convert','Recover','Finalize') -IgnoreCase) -and [bool](Get-PraGuiField 'Req')) { $replicationLine+="`nProtected folders required: on (an Apply stops before it writes if a folder is exposed)" }
+    if ((Test-GuiOrdinalIn $action @('Recover','Finalize') -IgnoreCase) -and $g.Controls.ContainsKey('F_ReqOrig')) {
+        foreach ($checkKey in $script:GuiTransferKeys.Keys) { if ([bool](Get-PraGuiField $checkKey)) { $replicationLine+=("`n{0} required: on" -f ([string]@{ ReqOrig='Original kept here'; ReqMatch='Configuration match'; ReqDomain='Same domain and tenant'; ReqLive='Live retention check'; ReqAuth='Shared secret required' }[$checkKey])) } }
+    }
     $c.UsedText.Text="Environment: $(Get-PraGuiField 'Env')`nDomain controller: $(if (Get-PraGuiField 'Dc') { Get-PraGuiField 'Dc' } else { 'chosen automatically' })`nObjects: $source`nMailbox scope: $(Get-PraGuiField 'Scope')`nSign-in: $(if ((Test-GuiOrdinal (Get-PraGuiField 'Signin') 'Cert' -IgnoreCase)) { 'Certificate' } else { 'Interactive (WAM)' })$replicationLine" +
         $(if ($changed) { "`n`n" + (ConvertTo-PraGuiPlural $changed 'value differs' 'values differ') + ' from the configuration file, for this run only.' } else { '' })
     $phase=Get-PraGuiPhase
@@ -3011,9 +3024,11 @@ function Get-PraGuiPackageInfo {
 }
 
 function Get-PraGuiPackageCommand {
-    param([string]$Root, [string]$ConfigPath, [string]$Path, [string]$ResultPath, [string]$Environment, [string]$BackupFolder, [switch]$Import)
+    param([string]$Root, [string]$ConfigPath, [string]$Path, [string]$ResultPath, [string]$Environment, [string]$BackupFolder, [switch]$Import, [string[]]$Check = @(), [string]$KeyFile = '', [string]$TenantId = '')
     $tokens=@('-NoProfile','-NonInteractive','-STA','-File',(Join-Path $Root 'module\PRA.Gui.Directory.ps1'),'-ConfigPath',$ConfigPath,'-ResultPath',$ResultPath,'-PackagePath',$Path,'-Environment',$Environment)
-    if ($Import) { $tokens+=@('-BackupFolder',$BackupFolder,'-Import') }
+    if ($Import) { $tokens+=@('-BackupFolder',$BackupFolder,'-Import') + @($Check | ForEach-Object { '-' + $_ }) }
+    if ($Import -and $KeyFile) { $tokens+=@('-KeyFile',$KeyFile) }
+    if ($Import -and $TenantId) { $tokens+=@('-TenantId',$TenantId) }
     return [pscustomobject]@{ FilePath=(Get-PraGuiEngine); Arguments=(@($tokens | ForEach-Object { ConvertTo-PraGuiNativeArgument $_ }) -join ' ') }
 }
 
@@ -3033,7 +3048,14 @@ function Start-PraGuiNextPackageJob {
     Initialize-PraPrivateFolder (Join-Path $g.Root 'logs'); Initialize-PraPrivateFolder $folder
     $base=Join-Path $folder ('pkg-'+[guid]::NewGuid().ToString('N'))
     $import=(Test-GuiOrdinal $work.Mode 'Import')
-    $command=Get-PraGuiPackageCommand -Root $g.Root -ConfigPath $g.ConfigPath -Path ([string]$work.Path) -ResultPath ($base+'.json') -Environment ([string]$config.Environment) -BackupFolder ([string]$config.Storage.BackupFolder) -Import:$import
+    # The settings that decide the checks of an import are the ones of the window (the checkboxes follow the configuration file until they are changed).
+    $checks=@()
+    foreach ($pair in @(@('ReqDomain','RequireSameDomain'),@('ReqAuth','RequireAuthentication'))) {
+        $value=if ($g.Controls.ContainsKey('F_'+$pair[0])) { [bool](Get-PraGuiField $pair[0]) } else { [bool]($config.Transfer.($pair[1])) }
+        if ($value) { $checks+=$pair[1] }
+    }
+    if ([bool]$config.Transfer.Authenticate -or (Test-GuiOrdinalIn 'RequireAuthentication' $checks)) { $checks+='Authenticate' }
+    $command=Get-PraGuiPackageCommand -Root $g.Root -ConfigPath $g.ConfigPath -Path ([string]$work.Path) -ResultPath ($base+'.json') -Environment ([string]$config.Environment) -BackupFolder ([string]$config.Storage.BackupFolder) -Import:$import -Check $checks -KeyFile ([string]$config.Transfer.KeyFile) -TenantId ([string]$config.Cloud.TenantId)
     $child=Start-PraGuiChildProcess $command $g.Root ($base+'.events.jsonl')
     $g.PkgJob=@{ Mode=[string]$work.Mode; Path=[string]$work.Path; Key=[string]$work.Key; Then=$work.Then; Process=$child.Process; Output=$child.Output; Errors=$child.Errors; ResultPath=($base+'.json'); Clock=[Diagnostics.Stopwatch]::StartNew() }
     $g.Timer.Start()
@@ -3044,6 +3066,7 @@ function Start-PraGuiPackageImport {
     param([string]$Path, [scriptblock]$Then)
     $g=$script:Gui
     if (-not $g.State -or -not $g.State.Config) { throw 'The configuration is not valid: fix it first.' }
+    if (([bool]$g.State.Config.Transfer.Authenticate -or [bool]$g.State.Config.Transfer.RequireAuthentication) -and -not [string]$g.State.Config.Transfer.KeyFile) { Add-PraGuiLine 'The shared secret is on and no Transfer.KeyFile is set: the window cannot ask for a passphrase, so the .auth file of the package cannot be checked here. Set Transfer.KeyFile in the configuration file (a key file made with -NewAuthKeyFile), or import the package with the command line.' 'Warn' }
     [void]$g.PkgQueue.Insert(0,@{ Mode='Import'; Path=$Path; Key=''; Then=$Then })
     Set-PraGuiBusy $true
     Add-PraGuiLine ('Importing {0}: checksums first, then extraction in a staging folder (the window stays responsive).' -f (Split-Path $Path -Leaf))
@@ -3084,6 +3107,7 @@ function Complete-PraGuiImport {
         }
         if ($g.SelectedBatch) { break }
     }
+    foreach ($line in @(Get-PraGuiValue $Result 'Lines' @())) { Add-PraGuiLine ([string](Get-PraGuiValue $line 'Text' '')) $(if (Test-GuiOrdinal ([string](Get-PraGuiValue $line 'Status' 'Info')) 'Warn') { 'Warn' } else { 'Info' }) }
     Add-PraGuiLine ('Package {0} imported: {1} folder(s) verified in {2}' -f (Split-Path $Job.Path -Leaf),$folders.Count,$folder) 'Ok'
     Reset-PraGuiPreview
     Update-PraGuiView
@@ -3727,6 +3751,7 @@ function New-PraGuiWindow {
     $c.F_AcceptRetention.Add_Checked({ Invoke-PraGuiChange }); $c.F_AcceptRetention.Add_Unchecked({ Invoke-PraGuiChange })
     $c.F_Repl.Add_Checked({ Invoke-PraGuiChange }); $c.F_Repl.Add_Unchecked({ Invoke-PraGuiChange })
     $c.F_Req.Add_Checked({ Invoke-PraGuiChange }); $c.F_Req.Add_Unchecked({ Invoke-PraGuiChange })
+    foreach ($checkKey in $script:GuiTransferKeys.Keys) { $c[('F_'+$checkKey)].Add_Checked({ Invoke-PraGuiChange }); $c[('F_'+$checkKey)].Add_Unchecked({ Invoke-PraGuiChange }) }
     # The identity is looked up when the field loses the focus or Enter is pressed; typing again clears the answer.
     $c.F_Identity.Add_TextChanged({ if ($script:Gui.Updating -eq 0) { Set-PraGuiIdentityInfo '' } })
     $c.F_Identity.Add_LostFocus({ if ($script:Gui.Updating -eq 0 -and $script:Gui.Page -eq 2) { try { Start-PraGuiIdentityLookup } catch { Set-PraGuiIdentityInfo $_.Exception.Message 'Warn' } } })

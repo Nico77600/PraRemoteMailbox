@@ -557,6 +557,13 @@ function Initialize-PraDirectory {
     $root = @(Invoke-PraRead $Context 'Get-ADRootDSE' $server { ActiveDirectory\Get-ADRootDSE -Server $server -ErrorAction Stop })
     if ($root.Count -ne 1 -or -not (Get-PraValue $root[0] 'defaultNamingContext' '')) { throw 'AD domain partition not found.' }
     $Context.NamingContext = [string]$root[0].defaultNamingContext
+    # The SID and the DNS name of the domain are recorded in what this run writes; a domain that cannot be read leaves them out (a read-only best effort).
+    $Context.DomainSid = ''; $Context.DomainDnsRoot = ''
+    try {
+        $domainInfo = ActiveDirectory\Get-ADDomain -Server $server -ErrorAction Stop
+        $Context.DomainSid = [string](Get-PraValue $domainInfo 'DomainSID' ''); $Context.DomainDnsRoot = [string](Get-PraValue $domainInfo 'DNSRoot' '')
+    }
+    catch { Write-PraLog -Context $Context -Level Detail -Message ('The SID and the DNS name of the domain could not be read: ' + $_.Exception.Message) }
     Write-PraItem -Context $Context -Status Ok -Icon Directory -Text ("{0} {1} {2} {1} account {3}" -f $server, [char]0x00B7, $Context.NamingContext, [Security.Principal.WindowsIdentity]::GetCurrent().Name)
     if ($ValidateScope -and $Context.Config.Scope.SearchBase) {
         $base = [string]$Context.Config.Scope.SearchBase
@@ -565,6 +572,105 @@ function Initialize-PraDirectory {
     }
 }
 
+function Test-PraServerInDomain {
+    <# Whether a host name is a domain controller of the domain of this machine, asked of that domain (never of the host itself): Yes, No or Unknown (no module, no domain, the domain did not answer). Read only. #>
+    [CmdletBinding()]
+    param([hashtable]$Context, [Parameter(Mandatory)][string]$Server)
+    try {
+        Import-Module ActiveDirectory -ErrorAction Stop -Verbose:$false -WarningAction SilentlyContinue
+        $domain = ActiveDirectory\Get-ADDomain -ErrorAction Stop
+        $root = [string](Get-PraValue $domain 'DNSRoot' '')
+        if (-not $root) { return 'Unknown' }
+        try { $null = ActiveDirectory\Get-ADDomainController -Identity $Server -Server $root -ErrorAction Stop; return 'Yes' }
+        catch {
+            $names = @($_.Exception.GetType().Name, [string]$_.FullyQualifiedErrorId)
+            if (@($names | Where-Object { $_ -match 'IdentityNotFound' }).Count) { return 'No' }
+            return 'Unknown'
+        }
+    }
+    catch { if ($null -ne $Context) { Write-PraLog -Context $Context -Level Detail -Message ('The domain of this machine could not be asked about the domain controller named by a batch: ' + $_.Exception.Message) }; return 'Unknown' }
+}
+
+function Get-PraBatchServerFinding {
+    <#
+    .SYNOPSIS
+        What to say about the domain controller a batch names, before this run connects to it with the operator's rights: its shape (a host name), and whether it is a domain controller of the domain (-InDomain Yes, No or Unknown). Pure.
+    .OUTPUTS
+        Use (the name is a host name), Findings (lines for the operator).
+    #>
+    [CmdletBinding()]
+    param([AllowEmptyString()][string]$Server = '', [ValidateSet('Yes', 'No', 'Unknown')][string]$InDomain = 'Unknown')
+    $lines = New-Object 'Collections.Generic.List[string]'
+    $use = $false
+    if ($Server) {
+        if ($Server -notmatch '\A[A-Za-z0-9.-]{1,255}\z') { $lines.Add(('The batch names a domain controller whose name is not a host name ({0}): this run does not connect to it, and chooses a domain controller itself. Set DomainController in the configuration file to the domain controller to use; it wins over the name in a batch.' -f (ConvertTo-PraSafeText $Server))) }
+        else {
+            if (Test-PraOrdinalEqual $InDomain 'No') { $lines.Add(('The batch names the domain controller {0}, and the domain of this machine says that it is not one of its domain controllers: this run does not connect to it, and chooses a domain controller itself. Set DomainController in the configuration file to the domain controller you trust (it wins over the name in a batch).' -f (ConvertTo-PraSafeText $Server))) }
+            else { $use = $true }
+        }
+    }
+    return [pscustomobject][ordered]@{ Use = $use; Findings = [string[]]$lines.ToArray() }
+}
+function Test-PraBatchOrigin {
+    <#
+    .SYNOPSIS
+        What a batch says about the places it will act on, compared with the configuration and the domain of this run. Read only; nothing is refused here.
+    .DESCRIPTION
+        The licence group and the retention tag of a Finalize or a Recover come from the stored batch, not from the configuration. This compares them: the licence group
+        (by DN) and the retention tag (attribute and value) of the records with the configuration, and the tenant and domain the batch records with the ones this run knows. A batch written by an older version records no tenant and no domain: nothing is compared for them.
+        -IdentityOnly: only the tenant and the domain (the phases that do not use the licence group, the tag or the domain controller of the batch).
+    .OUTPUTS
+        ConfigMatch and Identity (lines for the operator), Groups (what the batch will use, for the confirmation question).
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context, [Parameter(Mandatory)]$Source, [switch]$IdentityOnly, [switch]$ResolveGroups, [string]$ConfiguredGroupGuid = '', [scriptblock]$GroupDnOfGuid)
+    $config = $Context.Config
+    $identity = @(Get-PraIdentityDifference -Recorded $Source.Data -Current (Get-PraRunIdentity -Context $Context) -What 'batch')
+    if ($IdentityOnly) { return [pscustomobject][ordered]@{ ConfigMatch = [string[]]@(); Identity = [string[]]$identity; Groups = [string[]]@() } }
+    $records = @(Get-PraList $Source.Data 'Records')
+    $match = New-Object 'Collections.Generic.List[string]'
+    $normalise = { param([string]$Dn) [regex]::Replace($Dn.Trim(), '\s*,\s*', ',') }
+    $configGroup = if ([bool](Get-PraValue $config.Licensing 'Enabled' $false)) { [string](Get-PraValue $config.Licensing 'GroupDN' '') } else { '' }
+    # The action works on the group by its GUID: the configured group is resolved once and compared by GUID, and a record whose DN no longer belongs to its GUID is said.
+    if ($ResolveGroups -and $configGroup) {
+        try { $ConfiguredGroupGuid = ([guid](Get-PraGroup $Context $configGroup -WithoutMembers).ObjectGUID).ToString() } catch { $ConfiguredGroupGuid = '' }
+    }
+    if ($ResolveGroups -and $null -eq $GroupDnOfGuid) { $GroupDnOfGuid = { param([string]$Guid) try { [string](Get-PraGroup $Context $Guid -WithoutMembers).DistinguishedName } catch { '' } }.GetNewClosure() }
+    $groups = New-Object 'Collections.Generic.List[string]'
+    $seenGroups = New-Object 'Collections.Generic.HashSet[string]' -ArgumentList ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($record in $records) {
+        $licensing = Get-PraValue $record 'Licensing' $null
+        if (-not [bool](Get-PraValue $licensing 'Enabled' $false)) { continue }
+        $groupDn = [string](Get-PraValue $licensing 'GroupDN' ''); $groupGuid = [string](Get-PraValue $licensing 'GroupGuid' '')
+        if (-not $seenGroups.Add($groupGuid + '|' + (& $normalise $groupDn))) { continue }
+        if ($groupDn) { $groups.Add($groupDn) }
+        $shown = ConvertTo-PraSafeText $groupDn
+        $read = "Get-ADGroup -Identity '{0}' | Format-List Name,DistinguishedName,ObjectGUID" -f $groupDn.Replace("'", "''")
+        if ($groupGuid -and $null -ne $GroupDnOfGuid) {
+            $currentDn = [string](& $GroupDnOfGuid $groupGuid)
+            if ($currentDn -and -not (Test-PraOrdinalIgnoreCaseEqual (& $normalise $currentDn) (& $normalise $groupDn))) { $match.Add(('The batch names the licence group {0} with the GUID {1}, and the group with that GUID is now {2}: the action works on the GUID. Read the group with: Get-ADGroup -Identity ''{1}''. If it is not the group of your licences, stop here.' -f $shown, $groupGuid, (ConvertTo-PraSafeText $currentDn))) }
+        }
+        if (-not $configGroup) { $match.Add(('The batch changes the membership of the licence group {0}, and the configuration of this server names no licence group (Licensing.Enabled is off or Licensing.GroupDN is empty). Read the group with: {1}. If it is not the group of your licences, stop here.' -f $shown, $read)) }
+        elseif ($groupGuid -and $ConfiguredGroupGuid) {
+            if (-not (Test-PraOrdinalIgnoreCaseEqual $groupGuid $ConfiguredGroupGuid)) { $match.Add(('The batch changes the membership of the licence group {0} (GUID {1}), and Licensing.GroupDN of this configuration, {2}, is the group with the GUID {3}. Read the group with: {4}. If it is not the group of your licences, stop here.' -f $shown, $groupGuid, (ConvertTo-PraSafeText $configGroup), $ConfiguredGroupGuid, $read)) }
+        }
+        elseif (-not (Test-PraOrdinalIgnoreCaseEqual (& $normalise $groupDn) (& $normalise $configGroup))) { $match.Add(('The batch changes the membership of the licence group {0}, and Licensing.GroupDN of this configuration is {1}. Read the group with: {2}. If it is not the group of your licences, stop here.' -f $shown, (ConvertTo-PraSafeText $configGroup), $read)) }
+    }    $tagConfigured = [bool](Get-PraValue $config.Retention 'Enabled' $false) -and [bool](Get-PraValue (Get-PraValue $config.Retention 'Tag' @{}) 'Enabled' $false)
+    $tagAttribute = if ($tagConfigured) { [string]$config.Retention.Tag.Attribute } else { '' }
+    $tagValue = if ($tagConfigured) { [string]$config.Retention.Tag.Value } else { '' }
+    $tagSeen = New-Object 'Collections.Generic.HashSet[string]' -ArgumentList ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($record in $records) {
+        $retention = Get-PraValue $record 'Retention' $null
+        if (-not [bool](Get-PraValue $retention 'Enabled' $false)) { continue }
+        $attribute = [string](Get-PraValue $retention 'Attribute' ''); $value = [string](Get-PraValue $retention 'Value' '')
+        if (-not $tagSeen.Add($attribute + '=' + $value)) { continue }
+        if (-not $tagConfigured) { $match.Add(('The batch writes the retention tag {0} = {1}, and the configuration of this server has no retention tag (Retention.Enabled or Retention.Tag.Enabled is off). Check Retention.Tag in the configuration file.' -f (ConvertTo-PraSafeText $attribute), (ConvertTo-PraSafeText $value))) }
+        elseif (-not (Test-PraOrdinalIgnoreCaseEqual $attribute $tagAttribute) -or -not (Test-PraOrdinalIgnoreCaseEqual $value $tagValue)) {
+            $match.Add(('The batch writes the retention tag {0} = {1}, and Retention.Tag of this configuration is {2} = {3}. Check Retention.Tag.Attribute and Retention.Tag.Value in the configuration file against the Convert batch.' -f (ConvertTo-PraSafeText $attribute), (ConvertTo-PraSafeText $value), (ConvertTo-PraSafeText $tagAttribute), (ConvertTo-PraSafeText $tagValue)))
+        }
+    }
+    return [pscustomobject][ordered]@{ ConfigMatch = [string[]]$match.ToArray(); Identity = [string[]]$identity; Groups = [string[]]$groups.ToArray() }
+}
 function Assert-PraDomain {
     <# The object belongs to the domain of the fixed domain controller (no implicit DC change). #>
     [CmdletBinding()]
@@ -2237,6 +2343,8 @@ function Save-PraBatch {
         RawFile=[IO.Path]::GetFileName($rawPath); RawHash=(Get-PraHash $rawPath)
         SourceBackupHash=$Context.SourceBackupHash; Records=@($Plans | ForEach-Object { $_.Record })
     }
+    $runIdentity = Get-PraRunIdentity -Context $Context
+    foreach ($identityKey in @($runIdentity.Keys)) { $data[[string]$identityKey] = [string]$runIdentity[$identityKey] }
     if ((Test-PraOrdinalEqual $Operation 'Convert')) { $data['GrantSettings'] = Get-PraGrantSettingSnapshot -Context $Context }
     $Context.CurrentOperation = 'Write-BackupJson'
     $json = $data | ConvertTo-Json -Depth 30
@@ -2453,6 +2561,8 @@ function Invoke-PraAdBatch {
             CreatedUtc=[DateTime]::UtcNow.ToString('o')
             Records=@($Plans | ForEach-Object { [ordered]@{ ObjectGuid=$_.Record.ObjectGuid; Operation=$_.Operation; ADVerified=$true; VerifiedUsnChanged=$_.ExpectedUsnChanged } })
         }
+        $runIdentity = Get-PraRunIdentity -Context $Context
+        foreach ($identityKey in @($runIdentity.Keys)) { $state[[string]$identityKey] = [string]$runIdentity[$identityKey] }
         $statePath = Join-Path (Split-Path $receipt.Path -Parent) ('State-' + $receipt.Data.BatchId + '.json')
         Write-PraImmutableFile $statePath ($state | ConvertTo-Json -Depth 12)
         Write-PraImmutableFile ($statePath + '.sha256') (Get-PraHash $statePath)
@@ -2536,6 +2646,8 @@ function Save-PraPartialProof {
         BackupFile=[IO.Path]::GetFileName($Receipt.Path); BackupHash=$Receipt.Hash; SourceBackupHash=$Context.SourceBackupHash
         CreatedUtc=[DateTime]::UtcNow.ToString('o')
     }
+    $runIdentity = Get-PraRunIdentity -Context $Context
+    foreach ($identityKey in @($runIdentity.Keys)) { $state[[string]$identityKey] = [string]$runIdentity[$identityKey] }
     if (-not $complete) { $state['Partial'] = $true; $state['PlannedCount'] = $Plans.Count }
     $state['Records'] = @($verified | ForEach-Object { [ordered]@{ ObjectGuid=$_.Record.ObjectGuid; Operation=$_.Operation; ADVerified=$true; VerifiedUsnChanged=$_.ExpectedUsnChanged } })
     $statePath = Join-Path (Split-Path $Receipt.Path -Parent) ('State-' + $Receipt.Data.BatchId + '.json')
@@ -3089,7 +3201,7 @@ function Invoke-PraSync {
 }
 #endregion
 
-Export-ModuleMember -Function ConvertTo-PraLdapValue, Get-PraHash, Write-PraImmutableFile, New-PraPrivateDirectory, Write-PraJournal,
+Export-ModuleMember -Function Test-PraBatchOrigin, Get-PraBatchServerFinding, Test-PraServerInDomain, ConvertTo-PraLdapValue, Get-PraHash, Write-PraImmutableFile, New-PraPrivateDirectory, Write-PraJournal,
     Initialize-PraDirectory, Get-PraUser, Resolve-PraGroup, Get-PraGroupMember, Get-PraExpectedX500, Get-PraTarget, Find-PraRecoverOfBatch, Get-PraJournalTouchedObject, New-PraRow, New-PraPlan, Import-PraBackup, Invoke-PraAdPreview, Invoke-PraAdBatch,
     Import-PraProof, Invoke-PraSync, Test-PraSyncServer, Start-PraSyncProbe, Invoke-PraAdReplication, Assert-PraReceipt, Assert-PraCloudProofObject, Test-PraStateEqual, Assert-PraFollowupState, Initialize-PraPermissionCache
 
