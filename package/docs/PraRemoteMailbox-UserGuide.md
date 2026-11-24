@@ -241,7 +241,10 @@ Here is what each light checks.
 | **Cloud modules** | The programs that talk to the cloud. One is for the cloud mail (Exchange Online). One reads people in Microsoft 365 (Microsoft Graph). Green says the versions found, for example *Exchange Online 3.10.1, Microsoft Graph 2.41.1*. If the light is red, its text says what is missing and gives the commands to run. |
 | **Entra Connect sync** | The way to send the changes to the cloud. Grey means "not used". When the sync is done on another server, the console tries it **with your account** (a few seconds). Orange means that it will not work: read the text, it says why. |
 | **Sign-in** | How the tool signs in to Microsoft 365. |
+| **Folder permissions** | Can other people change or read the folders of the tool? These are the tool, the settings, the backups, the logs and the reports. Orange gives the line that closes the door. Give it to your administrator. It never stops you. |
 | **Microsoft 365 reachable** | Can this server reach Microsoft 365 through the Internet? The console tries for 3 seconds. This light shows only when the cloud programs are installed. If the connection is blocked, the text says so in plain words (firewall or proxy) and keeps the technical message for your administrator. |
+
+Your administrator can turn the network tests off in the settings file (`NetworkProbes` set to `Off`). Then the lights **Microsoft 365 reachable** and **Entra Connect sync** say *Not tested*. Nothing is sent from this server. The tool checks again before it changes anything.
 
 **If a light is red:** read the red text inside it. It says what is missing. Ask your administrator to fix it. Then press **Check again**.
 
@@ -663,6 +666,9 @@ Find what you **see** in the left column. The middle column says what it **means
 | I see this | It means | Do this |
 |---|---|---|
 | A **light is red** on **Setup** | A program or a way to sign in is missing on this server. | Read the red text. Ask your administrator to fix it. Press **Check again**. If the server only does one part, a red light for the other part is normal. |
+| *Security.RequireProtectedFolders is on and … location(s) are not protected* | Your administrator asked the tool to stop when other people can change or read its folders, and they can. **Nothing was changed.** | Give the message to your administrator: it names the folders and the commands that close them. The run can start again once they are done. |
+| An orange line *Folder permissions: …* | Other people can change or read a folder of the tool. The tool goes on. | Give the line to your administrator. It holds the command that closes the door. |
+| An orange line *PowerShell … is older than 7.6* | The tool works, but this PowerShell is old. | Ask your administrator to install PowerShell 7.6 LTS on this server. |
 | The button **Choose a task** is **grey** | A needed light is red, or the settings file is wrong. | Fix the red light. If a message talks about the settings file, open the file and look at the line named. |
 | The **sign-in window does not open** | The tool opens its own window for Microsoft. It may hide behind another window. | Look at the Windows taskbar for a black window named *PRA Remote Mailbox - cloud sign-in*. Click it. Sign in. Do not close it. |
 | *Microsoft Graph: found … The tool needs both in one same version 2.41.1 or later* | The Microsoft 365 programs on this server are too old, or not in the same version. **Nothing was changed.** | Ask your administrator to run the command written in the message. Press **Check again**. |

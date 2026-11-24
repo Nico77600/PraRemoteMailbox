@@ -16,11 +16,47 @@ $ErrorActionPreference = 'Stop'
 # It authenticates module\Test-PackageIntegrity.ps1 before running it; there is no unsigned or bypass path.
 & {
     param([Parameter(Mandatory)][string]$PackageRoot)
+    # A reparse point is judged by its tag, not by the attribute. Accepted: the cloud files of OneDrive, data deduplication and WOF (they do not redirect); refused: every tag that
+    # redirects (name-surrogate bit 0x20000000: symbolic links, junctions, mount points), every unknown tag and a tag that cannot be read. The tag is read with FindFirstFileW
+    # (dwReserved0), declared with Reflection.Emit because this runs before the engine exists; a cloud placeholder is not downloaded.
+    function Get-PathReparseTag {
+        param([Parameter(Mandatory)][string]$Path)
+        $api = [AppDomain]::CurrentDomain.GetData('PRA.FindFileApi')
+        if ($null -eq $api) {
+            $module = [Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly([Reflection.AssemblyName]::new('PraReparseTag'), [Reflection.Emit.AssemblyBuilderAccess]::Run).DefineDynamicModule('PraReparseTag')
+            $native = $module.DefineType('Native', 'Public, Abstract, Sealed')
+            foreach ($call in @(@('FindFirstFileW', [IntPtr], @([string], [IntPtr])), @('FindClose', [bool], @([IntPtr])))) {
+                $method = $native.DefinePInvokeMethod($call[0], 'kernel32.dll', $call[0], 'Public, Static, PinvokeImpl', 'Standard', $call[1], [type[]]$call[2], 'Winapi', 'Unicode')
+                $method.SetImplementationFlags('PreserveSig')
+            }
+            $api = $native.CreateType()
+            [AppDomain]::CurrentDomain.SetData('PRA.FindFileApi', $api)
+        }
+        $full = [IO.Path]::GetFullPath($Path)
+        $full = if ($full.StartsWith('\\?\', [StringComparison]::Ordinal)) { $full } elseif ($full.StartsWith('\\', [StringComparison]::Ordinal)) { '\\?\UNC\' + $full.Substring(2) } else { '\\?\' + $full }
+        $data = [Runtime.InteropServices.Marshal]::AllocHGlobal(592)
+        try {
+            $handle = $api::FindFirstFileW($full, $data)
+            if ($handle -eq [IntPtr]::new(-1)) { throw "the reparse tag cannot be read (Windows error $([Runtime.InteropServices.Marshal]::GetLastSystemError()))" }
+            [void]$api::FindClose($handle)
+            if (([Runtime.InteropServices.Marshal]::ReadInt32($data, 0) -band 0x400) -eq 0) { return $null }
+            return [uint32]([long][Runtime.InteropServices.Marshal]::ReadInt32($data, 36) -band 0xFFFFFFFFL)
+        }
+        finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($data) }
+    }
+    function Get-RefusedReparseTag {
+        param([Parameter(Mandatory)]$Item)
+        if (-not ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $null }
+        try { $tag = [long](Get-PathReparseTag $Item.FullName) } catch { return 'UNREADABLE' }
+        if (-not ($tag -band 0x20000000L) -and ((($tag -band 0xFFFF0FFFL) -eq 0x9000001AL) -or $tag -eq 0x80000013L -or $tag -eq 0x80000017L)) { return $null }
+        return $tag.ToString('X8')
+    }
     $verifier = [IO.Path]::GetFullPath([IO.Path]::Combine($PackageRoot, 'module', 'Test-PackageIntegrity.ps1'))
     $cursor = $verifier
     while ($cursor) {
         $item = Microsoft.PowerShell.Management\Get-Item -LiteralPath $cursor -Force -ErrorAction Stop
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Package integrity: reparse point: $cursor" }
+        $refused = Get-RefusedReparseTag $item
+        if ($refused) { throw "Package integrity: reparse point that is not accepted (tag 0x$refused): $cursor" }
         $cursor = [IO.Path]::GetDirectoryName($cursor)
     }
     $signature = Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $verifier -ErrorAction Stop
@@ -1070,10 +1106,44 @@ function Complete-PraGuiSyncCheck {
     Update-PraGuiView
 }
 
+function Add-PraGuiFolderLight {
+    <# One light for who can change or read the folders of the tool (the check of the engine, read only). Amber with the command that removes the rights; it never blocks anything. The answer is kept until -Refresh. #>
+    param([switch]$Refresh)
+    $g=$script:Gui; $d=$g.Detect
+    if (-not $g.FolderProbe -or -not $d -or -not $g.State -or -not $g.State.Config) { return }
+    if ($Refresh -or $null -eq $g.FolderResult) {
+        try { $g.FolderResult=& $g.FolderProbe $g.Root $g.State.Config } catch { $g.FolderResult=$null; return }
+    }
+    $result=$g.FolderResult
+    $findings=@($result.Findings)
+    $name='Folder permissions'
+    if (-not $findings.Count) { $light=[ordered]@{ Name=$name; Status='Ok'; Detail=('Only SYSTEM, Administrators, this account and the accounts you accepted can change the {0} folders and files checked.' -f $result.Checked) } }
+    else { $light=[ordered]@{ Name=$name; Status='Warn'; Detail=('{0} folder(s) or file(s) can be changed or read by other accounts (the log of a run lists them). To remove the rights, for example: {1}. Nothing is blocked unless the setting Protected folders is on.' -f $findings.Count,[string]$findings[0].Fix) } }
+    Add-Member -InputObject $d -NotePropertyName Lights -NotePropertyValue @(@($d.Lights) + $light) -Force
+}
+
+function Test-PraGuiProbesOff {
+    <# True when the configuration turns the network tests of the Setup page off (Console.NetworkProbes = Off, in any letter case). #>
+    $g=$script:Gui
+    if (-not $g -or -not $g.State -or -not $g.State.Config) { return $false }
+    return (Test-GuiOrdinal ([string](Get-PraGuiValue (Get-PraGuiValue $g.State.Config 'Console' @{}) 'NetworkProbes' 'Auto')) 'Off' -IgnoreCase)
+}
+
 function Add-PraGuiSyncLight {
     <# Replaces the Entra Connect light by the real answer (checking, ready, or why the synchronisation will not be possible). Nothing is blocked: the engine stops by itself before any AD change. #>
     $g=$script:Gui; $d=$g.Detect
-    if (-not $g.SyncProbe -or -not $d -or -not $d.AD -or -not $g.State -or -not $g.State.Config) { return }
+    if (-not $d -or -not $d.AD -or -not $g.State -or -not $g.State.Config) { return }
+    if (Test-PraGuiProbesOff) {
+        # The remote command to the Entra Connect server is not sent: the light says so and the run checks before it changes anything.
+        Stop-PraGuiSyncCheck
+        $server=[string]$g.State.Config.EntraConnect.Server
+        if ([bool]$g.State.Config.EntraConnect.Sync -and $server) {
+            $off=[ordered]@{ Name=$script:GuiSyncLight; Status='Info'; Detail=('Not tested from this window (Console.NetworkProbes is Off). The run checks that this account can use {0} before it changes anything.' -f $server) }
+            Add-Member -InputObject $d -NotePropertyName Lights -NotePropertyValue @(foreach ($item in @($d.Lights)) { if (Test-GuiOrdinal ([string]$item.Name) $script:GuiSyncLight) { $off } else { $item } }) -Force
+        }
+        return
+    }
+    if (-not $g.SyncProbe) { return }
     $settings=$g.State.Config.EntraConnect
     $server=[string]$settings.Server
     if (-not [bool]$settings.Sync -or -not $server) { Stop-PraGuiSyncCheck; return }
@@ -1091,6 +1161,13 @@ function Add-PraGuiSyncLight {
 function Add-PraGuiNetworkLight {
     <# Adds the Microsoft 365 light and settles the role, once the programs are installed (the light is absent when the cloud cannot run anyway: the page stays short). #>
     $g=$script:Gui; $d=$g.Detect
+    if ($d -and $d.Cloud -and (Test-PraGuiProbesOff)) {
+        # No request is sent to Microsoft 365: the light says so, and the role stays what the installed programs allow.
+        Stop-PraGuiNetworkCheck
+        $off=[ordered]@{ Name=$script:GuiNetLight; Status='Info'; Detail='Not tested (Console.NetworkProbes is Off in the configuration). The cloud part of a run needs this server to reach Microsoft 365.' }
+        Add-Member -InputObject $d -NotePropertyName Lights -NotePropertyValue @(@($d.Lights) + $off) -Force
+        return
+    }
     if (-not $g.NetProbe -or -not $d -or -not $d.Cloud) { return }
     if (-not $g.NetResult -and -not $g.NetJob) { Start-PraGuiNetworkCheck }
     $state=if ($g.NetJob) { 'Checking' } else { [string]$g.NetResult.State }
@@ -1119,7 +1196,7 @@ $script:GuiChoices = [ordered]@{
     Source=@('Single','Scope','Ou','Group','Csv')
 }
 # The run settings that can differ from the configuration file (Source, Identity, Ou, Group, Csv and CheckUpn belong to the task, not to the settings).
-$script:GuiSettingKeys = @('Env','Dc','Scope','Signin','Tenant','Org','AppId','Thumb','ExpPhase','ExpMax','ExpExpect','ExpOnce','Repl','ExpConfig')
+$script:GuiSettingKeys = @('Env','Dc','Scope','Signin','Tenant','Org','AppId','Thumb','ExpPhase','ExpMax','ExpExpect','ExpOnce','Repl','Req','ExpConfig')
 $script:GuiActionTitle = @{ Convert='Move mailboxes to Exchange Online'; Recover='Roll back a conversion'; Finalize='Complete a rollback'; Check='Check a mailbox' }
 $script:GuiActionWord = @{ Convert='CONVERT'; Recover='RECOVER'; Finalize='FINALIZE' }
 
@@ -1133,7 +1210,7 @@ function Get-PraGuiField {
         }
         return [string]$script:GuiChoices[$Key][0]
     }
-    if ((Test-GuiOrdinalIn $Key @('ExpOnce','Repl') -IgnoreCase)) { return [bool]$c[('F_'+$Key)].IsChecked }
+    if ((Test-GuiOrdinalIn $Key @('ExpOnce','Repl','Req') -IgnoreCase)) { return [bool]$c[('F_'+$Key)].IsChecked }
     return ([string]$c[('F_'+$Key)].Text).Trim()
 }
 
@@ -1148,7 +1225,7 @@ function Set-PraGuiField {
                 if ($radio) { $radio.IsChecked=(Test-GuiOrdinal $choice $Value -IgnoreCase) }
             }
         }
-        elseif ((Test-GuiOrdinalIn $Key @('ExpOnce','Repl') -IgnoreCase)) { $c[('F_'+$Key)].IsChecked=[bool]$Value }
+        elseif ((Test-GuiOrdinalIn $Key @('ExpOnce','Repl','Req') -IgnoreCase)) { $c[('F_'+$Key)].IsChecked=[bool]$Value }
         else { $c[('F_'+$Key)].Text=[string]$Value }
     } finally { $g.Updating-- }
 }
@@ -1157,12 +1234,12 @@ function Set-PraGuiDefault {
     <# The default of every run setting is the value of the configuration file (what the file says is what the run does unless the operator changes it). #>
     $g=$script:Gui
     $cfg=$g.State.Config
-    if (-not $cfg) { $g.Defaults=@{ Env=''; Dc=''; Scope='All'; Signin='Wam'; Tenant=''; Org=''; AppId=''; Thumb=''; ExpPhase='Auto'; ExpMax='0'; ExpExpect='Provisioned'; ExpOnce=$false; Repl=$false; ExpConfig='' }; return }
+    if (-not $cfg) { $g.Defaults=@{ Env=''; Dc=''; Scope='All'; Signin='Wam'; Tenant=''; Org=''; AppId=''; Thumb=''; ExpPhase='Auto'; ExpMax='0'; ExpExpect='Provisioned'; ExpOnce=$false; Repl=$false; Req=$false; ExpConfig='' }; return }
     $cert=[bool]$cfg.Cloud.AppId -and [bool]$cfg.Cloud.CertificateThumbprint
     $g.Defaults=@{
         Env=[string]$cfg.Environment; Dc=[string]$cfg.DomainController; Scope='All'; Signin=$(if ($cert) { 'Cert' } else { 'Wam' })
         Tenant=[string]$cfg.Cloud.TenantId; Org=[string]$cfg.Cloud.Organization; AppId=[string]$cfg.Cloud.AppId; Thumb=[string]$cfg.Cloud.CertificateThumbprint
-        ExpPhase='Auto'; ExpMax='0'; ExpExpect='Provisioned'; ExpOnce=$false; Repl=[bool]$cfg.Directory.ForceReplication; ExpConfig=''
+        ExpPhase='Auto'; ExpMax='0'; ExpExpect='Provisioned'; ExpOnce=$false; Repl=[bool]$cfg.Directory.ForceReplication; Req=[bool]$cfg.Security.RequireProtectedFolders; ExpConfig=''
     }
 }
 
@@ -1176,7 +1253,7 @@ function Test-PraGuiModified {
     $g=$script:Gui
     if (-not $g.Defaults) { return $false }
     $value=Get-PraGuiField $Key; $default=$g.Defaults[$Key]
-    if ((Test-GuiOrdinalIn $Key @('ExpOnce','Repl') -IgnoreCase)) { return [bool]$value -ne [bool]$default }
+    if ((Test-GuiOrdinalIn $Key @('ExpOnce','Repl','Req') -IgnoreCase)) { return [bool]$value -ne [bool]$default }
     return -not (Test-GuiOrdinal ([string]$value) ([string]$default) -IgnoreCase)
 }
 
@@ -1204,6 +1281,7 @@ function Get-PraGuiOverride {
     }
     if ($cloud.Count) { $override.Cloud=$cloud }
     if ([bool](Get-PraGuiField 'Repl') -ne [bool]$d.Repl) { $override.Directory=@{ ForceReplication=[bool](Get-PraGuiField 'Repl') } }
+    if ([bool](Get-PraGuiField 'Req') -ne [bool]$d.Req) { $override.Security=@{ RequireProtectedFolders=[bool](Get-PraGuiField 'Req') } }
     return $override
 }
 
@@ -1743,6 +1821,7 @@ function Invoke-PraGuiDetection {
     $g.Detect=& $g.Probe $request
     Add-PraGuiNetworkLight
     Add-PraGuiSyncLight
+    Add-PraGuiFolderLight -Refresh:$Refresh
     $g.LightRows.Clear()
     foreach ($light in @($g.Detect.Lights)) { $g.LightRows.Add((New-PraGuiRow @{ Name=[string]$light.Name; Status=[string]$light.Status; Detail=[string]$light.Detail })) }
 }
@@ -1804,7 +1883,7 @@ function Update-PraGuiSettingsView {
             $c.RoleText.Text=$(if (Test-PraGuiNetworkDown) { 'Nothing can run here until Microsoft 365 can be reached from this server: see the red light below.' } else { 'Nothing can run here until the red lights below are fixed.' })
         }
     }
-    $labels=[ordered]@{ Env='Environment'; Dc='Domain controller'; Scope='Mailbox scope'; Signin='Sign-in'; Tenant='Tenant ID'; Org='Organization'; AppId='Application ID'; Thumb='Certificate'; ExpPhase='Phase'; ExpMax='Max objects'; ExpExpect='Expected state'; ExpOnce='Check once'; Repl='AD replication' }
+    $labels=[ordered]@{ Env='Environment'; Dc='Domain controller'; Scope='Mailbox scope'; Signin='Sign-in'; Tenant='Tenant ID'; Org='Organization'; AppId='Application ID'; Thumb='Certificate'; ExpPhase='Phase'; ExpMax='Max objects'; ExpExpect='Expected state'; ExpOnce='Check once'; Repl='AD replication'; Req='Protected folders' }
     $names=New-Object 'Collections.Generic.List[string]'
     foreach ($key in $labels.Keys) {
         if (-not (Test-PraGuiModified $key)) { continue }
@@ -2028,6 +2107,7 @@ function Update-PraGuiVerifyView {
     $source=if ($g.SelectedBatch) { ('Batch ' + [string]$g.SelectedBatch.BatchId) } elseif ((Test-GuiOrdinal $action 'Check' -IgnoreCase)) { Get-PraGuiField 'CheckUpn' } elseif ((Test-GuiOrdinal $action 'Convert' -IgnoreCase)) { Get-PraGuiSourceSummary } else { '' }
     $changed=@($script:GuiSettingKeys | Where-Object { -not ((Test-GuiOrdinal $_ 'Env' -IgnoreCase) -and $g.EnvLock) -and -not ((Test-GuiOrdinalIn $_ @('AppId','Thumb') -IgnoreCase) -and (-not (Test-GuiOrdinal (Get-PraGuiField 'Signin') 'Cert' -IgnoreCase))) -and (Test-PraGuiModified $_) }).Count
     $replicationLine=if ((Test-GuiOrdinalIn $action @('Convert','Recover','Finalize') -IgnoreCase) -and [bool](Get-PraGuiField 'Repl')) { "`nActive Directory replication before the sync: on" } else { '' }
+    if ((Test-GuiOrdinalIn $action @('Convert','Recover','Finalize') -IgnoreCase) -and [bool](Get-PraGuiField 'Req')) { $replicationLine+="`nProtected folders required: on (an Apply stops before it writes if a folder is exposed)" }
     $c.UsedText.Text="Environment: $(Get-PraGuiField 'Env')`nDomain controller: $(if (Get-PraGuiField 'Dc') { Get-PraGuiField 'Dc' } else { 'chosen automatically' })`nObjects: $source`nMailbox scope: $(Get-PraGuiField 'Scope')`nSign-in: $(if ((Test-GuiOrdinal (Get-PraGuiField 'Signin') 'Cert' -IgnoreCase)) { 'Certificate' } else { 'Interactive (WAM)' })$replicationLine" +
         $(if ($changed) { "`n`n" + (ConvertTo-PraGuiPlural $changed 'value differs' 'values differ') + ' from the configuration file, for this run only.' } else { '' })
     $phase=Get-PraGuiPhase
@@ -2658,7 +2738,7 @@ function Add-PraGuiEngineOutput {
 function Remove-PraGuiCsvGuard {
     <# The server CSV neutralises a leading = + - @ TAB or CR with an apostrophe (spreadsheet formula injection). The grid shows the value, not the guard. #>
     param([AllowEmptyString()][string]$Value)
-    if ($Value -cmatch "^'[=+\-@\t\r]") { return $Value.Substring(1) }
+    if ($Value -cmatch "^'(?:[=+\-@\t\r]|\s+[=+\-@])") { return $Value.Substring(1) }
     return $Value
 }
 
@@ -3159,9 +3239,18 @@ function Assert-PraGuiUnder {
     param([string]$Path, [string]$Folder)
     if (-not $Path) { return '' }
     if (-not $Folder) { throw 'The configuration is not valid: nothing is opened.' }
-    $full=[IO.Path]::GetFullPath($Path); $root=[IO.Path]::GetFullPath($Folder).TrimEnd('\')+'\'
+    # The physical locations are compared (junctions, symbolic links, SUBST and 8.3 names resolved), as the engine does for its own folders.
+    try { $full=Get-PraPhysicalPath $Path; $root=(Get-PraPhysicalPath $Folder).TrimEnd('\')+'\' }
+    catch { throw ('Refused: {0} cannot be resolved to its physical location, so nothing is opened.' -f $Path) }
     if (-not $full.StartsWith($root,[StringComparison]::OrdinalIgnoreCase)) { throw ('Refused: {0} is not inside {1}.' -f $full,$root.TrimEnd('\')) }
     return $full
+}
+
+function Get-PraGuiExplorerArgument {
+    <# The argument of Explorer for a file: /select with the path quoted (a Windows path holds no quote), or, when the path holds a comma that /select cannot take, the folder of the file. #>
+    param([string]$Path)
+    if ($Path.Contains(',')) { return ('"{0}"' -f (Split-Path $Path -Parent)) }
+    return ('/select,"{0}"' -f $Path)
 }
 
 function Open-PraGuiPath {
@@ -3169,8 +3258,9 @@ function Open-PraGuiPath {
     if (-not $Path) { return }
     if (-not (Test-Path -LiteralPath $Path)) { throw "File/folder missing: $Path" }
     if ($Select -and (Test-Path -LiteralPath $Path -PathType Leaf)) {
-        # Explorer opens the folder with the file selected (an archive is never opened or run).
-        $null=[Diagnostics.Process]::Start('explorer.exe',('/select,"{0}"' -f $Path))
+        # Explorer opens the folder with the file selected (an archive is never opened or run). The program is the one of the Windows folder, never found through the search path.
+        # A comma cannot be quoted for /select: the folder of such a file is opened without selecting it.
+        $null=[Diagnostics.Process]::Start((Join-Path $env:SystemRoot 'explorer.exe'),(Get-PraGuiExplorerArgument $Path))
         return
     }
     if ($Folder -and (Test-Path -LiteralPath $Path -PathType Leaf)) { $Path=Split-Path $Path -Parent }
@@ -3181,7 +3271,7 @@ function Open-PraGuiPath {
     try { $null=[Diagnostics.Process]::Start($info) }
     catch {
         # A configuration file without an associated editor opens in Notepad.
-        if (Test-GuiOrdinal $extension '.psd1' -IgnoreCase) { $null=[Diagnostics.Process]::Start('notepad.exe',('"{0}"' -f $Path)) } else { throw }
+        if (Test-GuiOrdinal $extension '.psd1' -IgnoreCase) { $null=[Diagnostics.Process]::Start((Join-Path $env:SystemRoot 'System32\notepad.exe'),('"{0}"' -f $Path)) } else { throw }
     }
 }
 
@@ -3559,7 +3649,7 @@ function New-PraGuiXmlNamespace {
 function New-PraGuiWindow {
     <# Constructs and binds the window without ShowDialog and without starting an operation. -PrerequisiteProbe replaces the real detection (tests, screenshots); with it, Microsoft 365 is not tested unless -NetworkProbe (a task per host) is given too; the Entra Connect check is likewise made only with -SyncProbe. #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$Root, [string]$ConfigPath='', [string]$Version='', [ValidateSet('System','Light','Dark')][string]$Theme='System', [scriptblock]$PrerequisiteProbe, [scriptblock]$IdentityProbe, [scriptblock]$GroupProbe, [scriptblock]$NetworkProbe, [double]$NetworkSeconds=3, [scriptblock]$SyncProbe, [double]$SyncSeconds=20)
+    param([Parameter(Mandatory)][string]$Root, [string]$ConfigPath='', [string]$Version='', [ValidateSet('System','Light','Dark')][string]$Theme='System', [scriptblock]$PrerequisiteProbe, [scriptblock]$IdentityProbe, [scriptblock]$GroupProbe, [scriptblock]$NetworkProbe, [double]$NetworkSeconds=3, [scriptblock]$SyncProbe, [double]$SyncSeconds=20, [scriptblock]$FolderProbe)
     if ((-not (Test-GuiOrdinal ([Threading.Thread]::CurrentThread.GetApartmentState()) 'STA' -IgnoreCase))) { throw 'WPF requires an STA host (pwsh.exe -STA).' }
     if ($script:Gui -and $script:Gui.Run) { throw 'Cannot replace a window while its engine is running.' }
     if ($script:Gui -and $script:Gui.Form.IsVisible) { throw 'A PRA window is already open in this host.' }
@@ -3580,8 +3670,9 @@ function New-PraGuiWindow {
     $probe=if ($PrerequisiteProbe) { $PrerequisiteProbe } else { { param($Request) Get-PraGuiPrerequisite @Request } }
     $netProbe=if ($NetworkProbe) { $NetworkProbe } elseif ($PrerequisiteProbe) { $null } else { { param($HostName,$Seconds) Start-PraGuiHttpsProbe $HostName $Seconds } }
     $syncProbe=if ($SyncProbe) { $SyncProbe } elseif ($PrerequisiteProbe) { $null } else { { param($Server,$Seconds) Start-PraSyncProbe -Server $Server -TimeoutSeconds ([int][Math]::Max(5,[Math]::Ceiling($Seconds))) } }
+    $folderProbe=if ($FolderProbe) { $FolderProbe } elseif ($PrerequisiteProbe) { $null } else { { param($Root,$Config) Get-PraFolderExposure -Root $Root -Config $Config } }
     $script:Gui=@{
-        Form=$form; Controls=$controls; Timer=$timer; Root=[IO.Path]::GetFullPath($Root); ConfigPath=$ConfigPath; InitialConfigPath=$ConfigPath
+        FolderProbe=$folderProbe; FolderResult=$null; Form=$form; Controls=$controls; Timer=$timer; Root=[IO.Path]::GetFullPath($Root); ConfigPath=$ConfigPath; InitialConfigPath=$ConfigPath
         PkgCache=@{}; PkgQueue=(New-Object 'Collections.Generic.List[object]'); PkgJob=$null
         State=$null; Run=$null; OuLookup=$null; IdLookup=$null; IdentityProbe=$IdentityProbe; GroupProbe=$GroupProbe; Pending=$null; LastResult=$null; LastRun=$null; Model=$null; Updating=1; InTick=$false; Page=1
         Action=''; Mode='New'; SelectedBatch=$null; BatchFilter=''; EnvLock=$null; EnvSaved=$null; Defaults=$null; Detect=$null; Probe=$probe; NetProbe=$netProbe; NetSeconds=$NetworkSeconds; NetJob=$null; NetResult=$null
@@ -3635,6 +3726,7 @@ function New-PraGuiWindow {
     $c.F_ExpOnce.Add_Checked({ Invoke-PraGuiChange }); $c.F_ExpOnce.Add_Unchecked({ Invoke-PraGuiChange })
     $c.F_AcceptRetention.Add_Checked({ Invoke-PraGuiChange }); $c.F_AcceptRetention.Add_Unchecked({ Invoke-PraGuiChange })
     $c.F_Repl.Add_Checked({ Invoke-PraGuiChange }); $c.F_Repl.Add_Unchecked({ Invoke-PraGuiChange })
+    $c.F_Req.Add_Checked({ Invoke-PraGuiChange }); $c.F_Req.Add_Unchecked({ Invoke-PraGuiChange })
     # The identity is looked up when the field loses the focus or Enter is pressed; typing again clears the answer.
     $c.F_Identity.Add_TextChanged({ if ($script:Gui.Updating -eq 0) { Set-PraGuiIdentityInfo '' } })
     $c.F_Identity.Add_LostFocus({ if ($script:Gui.Updating -eq 0 -and $script:Gui.Page -eq 2) { try { Start-PraGuiIdentityLookup } catch { Set-PraGuiIdentityInfo $_.Exception.Message 'Warn' } } })

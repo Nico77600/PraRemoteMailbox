@@ -57,6 +57,35 @@ BeforeAll {
         }
         [pscustomobject]@{ Meta = $meta; Html = $html; Objects = $lists.objects; Events = $lists.events; Issues = $lists.issues; Chunks = [pscustomobject]@{ Objects = $sets.objects.Chunks; Events = $sets.events.Chunks; Issues = $sets.issues.Chunks } }
     }
+    function global:Register-PraTestProxy {
+        # A function of a production module that the module does not export, callable from the tests by its own name (same parameters; it runs in the scope of its module).
+        param([Parameter(Mandatory)][string]$Module, [Parameter(Mandatory)][string[]]$Name)
+        foreach ($item in $Name) {
+            $target = & (Get-Module $Module) { param($n) Get-Command -Name $n -CommandType Function } $item
+            $body = '[CmdletBinding()]param(' + [Management.Automation.ProxyCommand]::GetParamBlock($target) + ")`n& `$target @PSBoundParameters"
+            Set-Item -Path ('Function:global:' + $item) -Value ([scriptblock]::Create($body).GetNewClosure())
+        }
+    }
+    function global:Import-PraGateGraphProxy {
+        # The production Cloud module calls Microsoft Graph with the name of its module (Microsoft.Graph.Users\Get-MgUser). The synthetic functions of a fixture live in a module of their own:
+        # this loads two modules with the names and the version of the Microsoft ones, whose functions hand every call to the synthetic function of the fixture (or to the mock that replaces it).
+        param([hashtable]$Map = @{ 'Microsoft.Graph.Users' = @('Get-MgUser', 'Get-MgUserLicenseDetail'); 'Microsoft.Graph.Authentication' = @('Get-MgContext', 'Connect-MgGraph', 'Disconnect-MgGraph') })
+        if (-not $global:PraGate.ContainsKey('GraphStub')) { $global:PraGate.GraphStub = @{} }
+        foreach ($moduleName in $Map.Keys) {
+            $found = @{}
+            foreach ($item in $Map[$moduleName]) {
+                $command = Get-Command -Name $item -CommandType Function -ErrorAction SilentlyContinue | Where-Object { $_.Module -and $_.Module.Name -notlike 'Microsoft.Graph.*' } | Select-Object -First 1
+                if ($command) { $found[$item] = $command; $global:PraGate.GraphStub[$item] = $command }
+            }
+            if (-not $found.Count) { continue }
+            $folder = Join-Path $global:PraGate.Root ('graph-proxy\' + $moduleName)
+            $null = New-Item -ItemType Directory -Path $folder -Force
+            $code = foreach ($item in $found.Keys) { 'function ' + $item + ' { [CmdletBinding()]param(' + [Management.Automation.ProxyCommand]::GetParamBlock($found[$item]) + ")`n& `$global:PraGate.GraphStub['" + $item + "'] @PSBoundParameters }" }
+            [IO.File]::WriteAllText((Join-Path $folder ($moduleName + '.psm1')), (($code -join "`n") + "`nExport-ModuleMember -Function " + (@($found.Keys) -join ',') + "`n"), (New-Object Text.UTF8Encoding($true)))
+            [IO.File]::WriteAllText((Join-Path $folder ($moduleName + '.psd1')), "@{ RootModule = '$moduleName.psm1'; ModuleVersion = '2.41.1'; GUID = '$([guid]::NewGuid())'; Author = 'SYNTHETIC'; FunctionsToExport = @('" + (@($found.Keys) -join "','") + "') }", (New-Object Text.UTF8Encoding($true)))
+            Import-Module (Join-Path $folder ($moduleName + '.psd1')) -Global -Force
+        }
+    }
     $global:PraGate.AdSource = @'
 # SYNTHETIC fixture. No AD management assembly, provider, network or remoting.
 # System.DirectoryServices security descriptors below are created locally; never directory-bound.
@@ -346,7 +375,8 @@ function Remove-ADGroupMember {
     }
 }
 Write-GateEvent 'Import-SyntheticAD' '' '' $PSCommandPath
-Export-ModuleMember -Function Get-ADDomainController,Get-ADRootDSE,Get-ADUser,Get-ADGroup,Get-ADGroupMember,Get-ADObject,Get-ADOrganizationalUnit,Set-ADUser,Add-ADGroupMember,Remove-ADGroupMember
+function Sync-ADObject { [CmdletBinding()]param($Object,$Source,$Destination) throw 'SYNTHETIC BLOCK: Sync-ADObject' }
+Export-ModuleMember -Function Get-ADDomainController,Get-ADRootDSE,Get-ADUser,Get-ADGroup,Get-ADGroupMember,Get-ADObject,Get-ADOrganizationalUnit,Set-ADUser,Add-ADGroupMember,Remove-ADGroupMember,Sync-ADObject
 '@
     $global:PraGate.CloudSource = @'
 # SYNTHETIC orchestration barrier, NOT the production Cloud implementation.
@@ -2749,6 +2779,7 @@ Export-ModuleMember -Function Get-EXOMailbox,Get-EXORecipient,Get-MgUser,Get-MgU
 '@
         [IO.File]::WriteAllText($global:PraGate.CloudNetworkPath,$networkSource,(New-Object Text.UTF8Encoding($true)))
         Import-Module $global:PraGate.CloudNetworkPath -Global -Force
+        Import-PraGateGraphProxy
         Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Cloud.psm1') -Force -Global
     }
     BeforeEach {
@@ -3053,6 +3084,7 @@ Export-ModuleMember -Function Get-ConnectionInformation,Get-EXORecipient,Get-EXO
         [IO.File]::WriteAllText($global:PraGate.NativeModulePath,$nativeSource,(New-Object Text.UTF8Encoding($true)))
         if (-not ('PraGateNativeRight' -as [type])) { Add-Type -TypeDefinition 'public enum PraGateNativeRight { FullAccess=1, SendAs=2 }' }
         Import-Module $global:PraGate.NativeModulePath -Global -Force
+        Import-PraGateGraphProxy
         Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Cloud.psm1') -Global -Force
     }
     BeforeEach {
@@ -6072,7 +6104,7 @@ Describe 'Release 3.0.0 - transfer package through the real main (hand-off and i
         $other = Invoke-GateProcess $cloud @{Action='Convert';Mode='Preview';Phase='Cloud';ConfigPath=$cloud.ConfigPath;Batch=$zip}
         $other.ExitCode | Should -Be 1
         ($other.MainResult.Issues.Message -join ' ') | Should -Match "Environment 'SYNTHETIC_GATE'"
-        @(Get-ChildItem -LiteralPath $cloud.State.BackupFolder -Recurse -Force | Where-Object { $_.FullName -notlike '*\Outbox*' }).Count | Should -Be $before
+        @(Get-ChildItem -LiteralPath $cloud.State.BackupFolder -Recurse -Force | Where-Object { $_.FullName -notlike '*\Outbox*' -and $_.FullName -notlike '*\Inbox*' }).Count | Should -Be $before
         @(Get-GateWrites $cloud).Count | Should -Be 0
     }
     It 'Recover -Phase AD -Mode Apply packs the new Recover batch and the original Convert batch; the cloud server runs from the package' {
@@ -6652,10 +6684,10 @@ Describe 'Release 3.0.0 - optional forced Active Directory replication (Director
             try {
                 InModuleScope PRA.Directory -Parameters @{ Enabled = $Enabled; Targets = $Targets; Fail = $Fail; Values = $Values; Mode = $Mode; Approve = $Approve } {
                     $script:RepCalls = New-Object 'Collections.Generic.List[string]'; $script:RepFail = $Fail; $script:RepValues = $Values
-                    function script:Sync-ADObject { param($Object, $Source, $Destination, $ErrorAction) $script:RepCalls.Add("sync|$Source|$Destination|$Object"); if ($script:RepFail.ContainsKey($Destination)) { throw $script:RepFail[$Destination] } }
-                    function script:Get-ADDomainController { param($Filter, $Server, $Identity, $ErrorAction) $script:RepCalls.Add('list'); @([pscustomobject]@{ HostName = 'dc1.gate.invalid'; IsReadOnly = $false }, [pscustomobject]@{ HostName = 'dc2.gate.invalid'; IsReadOnly = $false },
+                    Mock Sync-ADObject { param($Object, $Source, $Destination, $ErrorAction) $script:RepCalls.Add("sync|$Source|$Destination|$Object"); if ($script:RepFail.ContainsKey($Destination)) { throw $script:RepFail[$Destination] } }
+                    Mock Get-ADDomainController { param($Filter, $Server, $Identity, $ErrorAction) $script:RepCalls.Add('list'); @([pscustomobject]@{ HostName = 'dc1.gate.invalid'; IsReadOnly = $false }, [pscustomobject]@{ HostName = 'dc2.gate.invalid'; IsReadOnly = $false },
                             [pscustomobject]@{ HostName = 'dc3.gate.invalid'; IsReadOnly = $false }, [pscustomobject]@{ HostName = 'rodc.gate.invalid'; IsReadOnly = $true }) }
-                    function script:Get-ADUser { param($Identity, $Properties, $Server, $ErrorAction) $script:RepCalls.Add("read|$Server"); [pscustomobject]@{ ObjectGUID = $Identity; description = $(if ($script:RepValues.ContainsKey($Server)) { $script:RepValues[$Server] } else { 'x' }) } }
+                    Mock Get-ADUser { param($Identity, $Properties, $Server, $ErrorAction) $script:RepCalls.Add("read|$Server"); [pscustomobject]@{ ObjectGUID = $Identity; description = $(if ($script:RepValues.ContainsKey($Server)) { $script:RepValues[$Server] } else { 'x' }) } }
                     $approve = $Approve
                     $ctx = @{ Config = @{ Directory = @{ ForceReplication = $Enabled; ReplicationTargets = $Targets; ReplicationVerifyAttempts = 2; ReplicationVerifyDelaySeconds = 1 } }; Server = 'dc1.gate.invalid'; AllowMutation = ($Mode -eq 'Apply'); Mode = $Mode
                         Warnings = 0; Issues = (New-Object 'Collections.Generic.List[object]'); LogFile = ''; CurrentPhase = 'Replication'; CurrentOperation = ''; CurrentIdentity = ''; StepIndex = 0; Version = 'gate'
@@ -6784,10 +6816,10 @@ Describe 'Release 3.0.0 - licence group replication, staging extraction, phase o
         foreach ($case in @(@{ Stale = ''; Expected = 0 }, @{ Stale = 'dc3.gate.invalid'; Expected = 1 })) {
             $run = InModuleScope PRA.Directory -Parameters @{ Stale = $case.Stale } {
                 $script:Calls = New-Object 'Collections.Generic.List[string]'; $script:StaleDc = $Stale
-                function script:Sync-ADObject { param($Object, $Source, $Destination, $ErrorAction) $script:Calls.Add("sync|$Destination|$Object") }
-                function script:Get-ADDomainController { param($Filter, $Server, $Identity, $ErrorAction) @([pscustomobject]@{ HostName = 'dc1.gate.invalid'; IsReadOnly = $false }, [pscustomobject]@{ HostName = 'dc2.gate.invalid'; IsReadOnly = $false }, [pscustomobject]@{ HostName = 'dc3.gate.invalid'; IsReadOnly = $false }) }
-                function script:Get-ADUser { param($Identity, $Properties, $Server, $ErrorAction) [pscustomobject]@{ ObjectGUID = $Identity; description = 'x' } }
-                function script:Get-ADGroup { param($Identity, $Properties, $Server, $ErrorAction) $script:Calls.Add("group|$Server"); [pscustomobject]@{ member = $(if ($Server -ceq $script:StaleDc) { @() } else { @('CN=u1,DC=gate,DC=invalid') }) } }
+                Mock Sync-ADObject { param($Object, $Source, $Destination, $ErrorAction) $script:Calls.Add("sync|$Destination|$Object") }
+                Mock Get-ADDomainController { param($Filter, $Server, $Identity, $ErrorAction) @([pscustomobject]@{ HostName = 'dc1.gate.invalid'; IsReadOnly = $false }, [pscustomobject]@{ HostName = 'dc2.gate.invalid'; IsReadOnly = $false }, [pscustomobject]@{ HostName = 'dc3.gate.invalid'; IsReadOnly = $false }) }
+                Mock Get-ADUser { param($Identity, $Properties, $Server, $ErrorAction) [pscustomobject]@{ ObjectGUID = $Identity; description = 'x' } }
+                Mock Get-ADGroup { param($Identity, $Properties, $Server, $ErrorAction) $script:Calls.Add("group|$Server"); [pscustomobject]@{ member = $(if ($Server -ceq $script:StaleDc) { @() } else { @('CN=u1,DC=gate,DC=invalid') }) } }
                 $ctx = @{ Config = @{ Directory = @{ ForceReplication = $true; ReplicationTargets = @(); ReplicationVerifyAttempts = 1; ReplicationVerifyDelaySeconds = 1 } }; Server = 'dc1.gate.invalid'; AllowMutation = $true; Mode = 'Apply'
                     Warnings = 0; Issues = (New-Object 'Collections.Generic.List[object]'); LogFile = ''; CurrentPhase = 'Replication'; CurrentOperation = ''; CurrentIdentity = ''; StepIndex = 0; Version = 'gate'
                     Approval = { param($t, $o) $true }; Rows = (New-Object 'Collections.Generic.List[object]'); Action = 'Convert' }
@@ -7008,6 +7040,7 @@ Export-ModuleMember -Function Get-EXOMailbox,Get-EXORecipient,Get-MgUser,Get-MgU
         [IO.File]::WriteAllText($global:PraGate.X500NetworkPath,$networkSource,(New-Object Text.UTF8Encoding($true)))
         Get-Module PRA.Cloud -All | Remove-Module -Force -ErrorAction SilentlyContinue
         Import-Module $global:PraGate.X500NetworkPath -Global -Force
+        Import-PraGateGraphProxy
         Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Cloud.psm1') -Force -Global
         $global:PraGate.X500Legacy='X500:/o=Synthetic/ou=Gate/cn=Recipients/cn=user1'
         $global:PraGate.X500Older='X500:/o=Synthetic/ou=Gate/cn=User'
@@ -7505,7 +7538,7 @@ Describe 'Release 3.1.2 - Entra Connect sync through the real main: stop before 
         $run.Output | Should -Match 'Entra Connect sync will not be possible'
         $run.Output | Should -Match 'Nothing was changed\.'
         @(Get-GateWrites $runtime).Count | Should -Be 0
-        @(Get-ChildItem -LiteralPath $runtime.State.BackupFolder -Directory -ErrorAction SilentlyContinue).Count | Should -Be 0 -Because 'not even a backup is written'
+        @(Get-ChildItem -LiteralPath $runtime.State.BackupFolder -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -cne 'Inbox' }).Count | Should -Be 0 -Because 'not even a backup is written'
         [string]$run.MainResult.TransferPackage | Should -BeExactly ''
     }
     It 'Apply goes on when the account is accepted, and the report says so' {
@@ -7802,7 +7835,7 @@ Describe 'Release 3.1.2 - cloud module versions, hand-over exit code, refused wr
         $apply.Output | Should -Match ([regex]::Escape('Run: Install-Module Microsoft.Graph.Authentication -MinimumVersion 2.41.1 -Scope CurrentUser; Install-Module Microsoft.Graph.Users -MinimumVersion 2.41.1 -Scope CurrentUser'))
         $apply.Output | Should -Match 'Nothing was changed\.'
         @(Get-GateWrites $runtime).Count | Should -Be 0
-        @(Get-ChildItem -LiteralPath $runtime.State.BackupFolder -Directory -ErrorAction SilentlyContinue).Count | Should -Be 0 -Because 'no backup either'
+        @(Get-ChildItem -LiteralPath $runtime.State.BackupFolder -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -cne 'Inbox' }).Count | Should -Be 0 -Because 'no backup either'
         @($apply.Events | Where-Object Operation -Match 'CloudPreflight|CloudPhase').Count | Should -Be 0
         $preview = Invoke-GateProcess $runtime @{Action='Convert';Phase='Both';Mode='Preview';ConfigPath=$runtime.ConfigPath} -TimeoutSeconds 120
         $preview.ExitCode | Should -Be 0 -Because ($preview.Output + $preview.Error)
@@ -8112,6 +8145,7 @@ Export-ModuleMember -Function Get-EXOMailbox,Get-EXORecipient,Get-MgUser,Get-MgU
         [IO.File]::WriteAllText($global:PraGate.X500NetworkPath,$networkSource,(New-Object Text.UTF8Encoding($true)))
         Get-Module PRA.Cloud -All | Remove-Module -Force -ErrorAction SilentlyContinue
         Import-Module $global:PraGate.X500NetworkPath -Global -Force
+        Import-PraGateGraphProxy
         Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Cloud.psm1') -Force -Global
         $global:PraGate.X500Legacy='X500:/o=Synthetic/ou=Gate/cn=Recipients/cn=user1'
         $global:PraGate.X500Oldest='X500:/o=Contoso/ou=First Administrative Group/cn=Recipients/cn=user1'
@@ -8418,6 +8452,7 @@ Export-ModuleMember -Function Get-EXOMailbox,Get-EXORecipient,Get-ConnectionInfo
         [IO.File]::WriteAllText($global:PraGate.X500NetworkPath,$networkSource,(New-Object Text.UTF8Encoding($true)))
         Get-Module PRA.Cloud -All | Remove-Module -Force -ErrorAction SilentlyContinue
         Import-Module $global:PraGate.X500NetworkPath -Global -Force
+        Import-PraGateGraphProxy
         Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Cloud.psm1') -Force -Global
     }
     BeforeEach {
@@ -9696,12 +9731,12 @@ AfterAll {
     $env:PSModulePath=$global:PraGate.OriginalModulePath
     $env:PRA_GATE_NONET=$global:PraGate.OriginalNonet
     $env:PRA_GATE_STATE=$global:PraGate.OriginalState
-    Remove-Module ActiveDirectory,ADSync,PRA.Directory,PRA.Backup,PRA.Common,PRA.Gui -Force -ErrorAction SilentlyContinue
+    Remove-Module ActiveDirectory,ADSync,PRA.Directory,PRA.Backup,PRA.Common,PRA.Gui,Microsoft.Graph.Users,Microsoft.Graph.Authentication -Force -ErrorAction SilentlyContinue
     if ($env:PRA_GATE_EVIDENCE) {
         [IO.File]::WriteAllText((Join-Path $env:PRA_GATE_EVIDENCE 'fixture-provenance.txt'),"SYNTHETIC ONLY. AD and ADSync from temporary PSModulePath; production main/Common/Directory copied unchanged. Main Cloud replaced by declared synthetic barrier. No real AD/EXO/Graph/ADSync executed. Temporary fixture root: $($global:PraGate.Root)")
     }
     if ([IO.Directory]::Exists($global:PraGate.Root)) { [IO.Directory]::Delete($global:PraGate.Root,$true) }
-    foreach ($name in @('Read-PraGlobalReportData','New-GateUser','New-GateRuntime','New-GateContext','Get-GateEvents','Set-GateConfigText','Get-GateWrites','Save-GateDeltaEvidence','Invoke-GateProcess','New-GateSourceBundles','Get-GateCodec','Get-GateExpectedNodes','Assert-GateWireSnapshot','Save-GateOomEvidence')) { Remove-Item -LiteralPath ('Function:\'+$name) -ErrorAction SilentlyContinue }
+    foreach ($name in @('Read-PraGlobalReportData','Import-PraGateGraphProxy','Register-PraTestProxy','New-GateUser','New-GateRuntime','New-GateContext','Get-GateEvents','Set-GateConfigText','Get-GateWrites','Save-GateDeltaEvidence','Invoke-GateProcess','New-GateSourceBundles','Get-GateCodec','Get-GateExpectedNodes','Assert-GateWireSnapshot','Save-GateOomEvidence')) { Remove-Item -LiteralPath ('Function:\'+$name) -ErrorAction SilentlyContinue }
     Remove-Variable PraGateAd,PraGate -Scope Global -ErrorAction SilentlyContinue
 }
 
@@ -10933,6 +10968,7 @@ Export-ModuleMember -Function Get-EXOMailbox,Get-EXORecipient,Get-MgUser,Get-MgU
         [IO.File]::WriteAllText($global:PraGate.R7NetworkPath, $networkSource, (New-Object Text.UTF8Encoding($true)))
         Get-Module PRA.Cloud -All | Remove-Module -Force -ErrorAction SilentlyContinue
         Import-Module $global:PraGate.R7NetworkPath -Global -Force
+        Import-PraGateGraphProxy
         Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Cloud.psm1') -Force -Global
         function global:New-R7Anchor { param([string]$Guid) [Convert]::ToBase64String(([guid]$Guid).ToByteArray()) }
         function global:New-R7Row {
@@ -11611,6 +11647,7 @@ Export-ModuleMember -Function Get-EXOMailbox,Get-EXORecipient,Get-MgUser,Get-MgU
         [IO.File]::WriteAllText($global:PraGate.R9NetworkPath, $networkSource, (New-Object Text.UTF8Encoding($true)))
         Get-Module PRA.Cloud -All | Remove-Module -Force -ErrorAction SilentlyContinue
         Import-Module $global:PraGate.R9NetworkPath -Global -Force
+        Import-PraGateGraphProxy
         Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Cloud.psm1') -Force -Global
         function global:New-R9Anchor { param([string]$Guid) [Convert]::ToBase64String(([guid]$Guid).ToByteArray()) }
         function global:New-R9Row {
@@ -12274,6 +12311,7 @@ Export-ModuleMember -Function Get-EXORecipient, Get-EXOMailbox, Get-Mailbox, Get
         [IO.File]::WriteAllText($global:PraGate.R10Path, $networkSource, (New-Object Text.UTF8Encoding($true)))
         Get-Module PRA.Cloud, PraGateR9Network -All | Remove-Module -Force -ErrorAction SilentlyContinue
         Import-Module $global:PraGate.R10Path -Global -Force
+        Import-PraGateGraphProxy
         Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Cloud.psm1') -Force -Global
         $global:PraGate.R10Runtime = New-GateRuntime -Name 'cloud-writes-320c'
         function global:New-R10Anchor { param([string]$Guid) [Convert]::ToBase64String(([guid]$Guid).ToByteArray()) }
@@ -14066,6 +14104,10 @@ Describe 'Release 3.2.0 - shared mailbox permissions: a Deny entry is reported, 
         $message | Should -Match 'SendAs trustee1@gate\.invalid'
         $message | Should -Match 'FullAccess trustee2@gate\.invalid'
         $message | Should -Match 'remove it there after the conversion if they must stay denied\.$'
+        @($context.DenyReport).Count | Should -Be 1
+        $context.DenyReport[0] | Should -Match '^user1: SendAs to S-1-5-21-100-200-300-3001, FullAccess to S-1-5-21-100-200-300-3002 \(granted anyway: .*SendAs trustee1@gate\.invalid'
+        & (Get-Module PRA.Directory) { param($c, $p) Write-PraAdDelta -Context $c -Plan $p } $context $plan
+        @($context.DenyReport).Count | Should -Be 1
     }
     It 'a mailbox without a Deny entry has no such warning, and an account that every mailbox ignores (BUILTIN, Domain Admins) is never named' {
         $global:PraGateAd.DenySid = 'S-1-5-21-100-200-300-512'
@@ -15302,7 +15344,7 @@ Describe 'Release 3.2.0 - the retention gate asks Exchange Online first and read
         $fromProof = Invoke-GateProcess $plain @{Action='Recover';Mode='Apply';Phase='AD';Force=$true;ConfigPath=$plain.ConfigPath;Batch=$plainBundles.Source}
         $fromProof.ExitCode | Should -BeIn @(0, 2)
         $fromProof.Output | Should -Match 'Retention: accepted from the retention proof'
-        ([regex]::Matches($fromProof.Output, 'Exchange Online has no mailbox for this object')).Count | Should -Be 2
+        ([regex]::Matches($fromProof.Output, '(?m)^\s+\S+\s+user\d@gate\.invalid: Exchange Online has no mailbox for this object')).Count | Should -Be 2
         @($fromProof.MainResult.Warnings | Where-Object { [string]$_.Message -match 'have no mailbox in Exchange Online' }).Count | Should -Be 1
     }
     It 'a retention proof that cannot be written says why, and the Next steps give the folder to check and the Check to run again' {
@@ -16485,5 +16527,957 @@ Describe 'Release 3.2.0 - a Convert batch folder shows whether it wrote to Activ
         [IO.File]::WriteAllText($journal, (($lines -join "`r`n") + "`r`n"))
         Get-PraBatchApplyState -Folder $folder -BatchId $id | Should -BeExactly 'Applied'
         { [IO.File]::Open($journal, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None).Dispose() } | Should -Not -Throw -Because 'the engine appends to this journal'
+    }
+}
+
+Describe 'Release 3.3.0 - limits of the transfer package, documented as they are today (production Common module, synthetic folders)' -Tag 'Release330a' {
+    BeforeAll {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        $script:L330Root = Join-Path $global:PraGate.Root ('limits-package-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $null = New-Item -ItemType Directory -Path $script:L330Root -Force
+        $script:L330Counter = 0
+        function script:New-L330Work { $script:L330Counter++; $path = Join-Path $script:L330Root ('w' + $script:L330Counter); $null = New-Item -ItemType Directory -Path $path -Force; $path }
+        # A batch folder with a JSON file, its checksum file and a raw file, as a hand-off folder holds them.
+        function script:New-L330Folder([string]$Parent, [string]$Name, [string]$Json) {
+            $folder = Join-Path $Parent $Name
+            $null = New-Item -ItemType Directory -Path $folder -Force
+            $utf8 = New-Object Text.UTF8Encoding($false)
+            [IO.File]::WriteAllText((Join-Path $folder 'Convert-x.json'), $Json, $utf8)
+            [IO.File]::WriteAllText((Join-Path $folder 'Convert-x.json.sha256'), (Get-FileHash -LiteralPath (Join-Path $folder 'Convert-x.json') -Algorithm SHA256).Hash.ToLowerInvariant(), $utf8)
+            [IO.File]::WriteAllBytes((Join-Path $folder 'raw.clixml'), [byte[]](1..200 | ForEach-Object { [byte]($_ % 251) }))
+            $folder
+        }
+    }
+    It 'documents a known limit: a Convert package that someone rewrote, with its checksum files and its manifest made again, is accepted and imported, and nothing in the package tells it from the genuine one' {
+        $work = New-L330Work
+        $id = 'aaaaaaaa11111111aaaaaaaa11111111'
+        $genuineFolder = New-L330Folder (Join-Path $work 'genuine-src') "Batch-$id" '{"SharedPermissions":["alice@contoso.invalid"]}'
+        $genuine = New-PraTransferPackage -Kind Convert -Environment LAB -BatchId $id -Folders $genuineFolder -OutboxFolder (Join-Path $work 'genuine-out') -ToolVersion '3.2.0'
+        $forgedFolder = New-L330Folder (Join-Path $work 'forged-src') "Batch-$id" '{"SharedPermissions":["alice@contoso.invalid","mallory@fabrikam.invalid"]}'
+        $forged = New-PraTransferPackage -Kind Convert -Environment LAB -BatchId $id -Folders $forgedFolder -OutboxFolder (Join-Path $work 'forged-out') -ToolVersion '3.2.0'
+        $genuineInfo = Get-PraTransferPackage -Path $genuine.Path -Environment LAB
+        $forgedInfo = Get-PraTransferPackage -Path $forged.Path -Environment LAB
+        $genuineInfo.Valid | Should -BeTrue -Because $genuineInfo.Error
+        $forgedInfo.Valid | Should -BeTrue -Because $forgedInfo.Error
+        (Get-PraTransferPackage -Path $forged.Path -Environment 'lab').Valid | Should -BeTrue -Because 'the Environment is not case sensitive'
+        $forgedInfo.Sha256 | Should -Not -BeExactly $genuineInfo.Sha256
+        ($forgedInfo.PSObject.Properties.Name -join ',') | Should -BeExactly 'Path,Name,Valid,Error,Kind,Environment,CreatedUtc,ToolVersion,BatchId,SizeBytes,EntryCount,Sha256,Direction,Folders,NextCommand' -Because 'the report of a package has no field that says who made it'
+        ($genuineInfo.PSObject.Properties.Name -join ',') | Should -BeExactly ($forgedInfo.PSObject.Properties.Name -join ',')
+        ($forgedInfo.PSObject.Properties.Name | Where-Object { $_ -match 'Author|Signature|Fingerprint|Authentic|Origin' }) | Should -BeNullOrEmpty
+        $backups = Join-Path $work 'Backups'
+        $imported = Import-PraTransferPackage -Path $forged.Path -BackupFolder $backups -Environment LAB -ExpectedKind Convert
+        $imported.Created.Count | Should -Be 1
+        [IO.File]::ReadAllText((Join-Path $backups "Batch-$id\Convert-x.json")) | Should -Match 'mallory@fabrikam\.invalid'
+    }
+    It 'documents a known limit: a Finalize package with a rewritten value, its checksum files and its manifest made again is accepted and imported on the Active Directory server' {
+        $work = New-L330Work
+        $id = 'bbbbbbbb22222222bbbbbbbb22222222'
+        $genuineFolder = New-L330Folder (Join-Path $work 'genuine-src') "Finalize-$id" '{"Items":[{"ObjectGuid":"00000000-0000-0000-0000-000000000001","RestoreTag":true}]}'
+        $genuine = New-PraTransferPackage -Kind Finalize -Environment LAB -BatchId $id -Folders $genuineFolder -OutboxFolder (Join-Path $work 'genuine-out')
+        $forgedFolder = New-L330Folder (Join-Path $work 'forged-src') "Finalize-$id" '{"Items":[{"ObjectGuid":"00000000-0000-0000-0000-000000000001","RestoreTag":true},{"ObjectGuid":"00000000-0000-0000-0000-000000000002","RestoreShared":true}]}'
+        $forged = New-PraTransferPackage -Kind Finalize -Environment LAB -BatchId $id -Folders $forgedFolder -OutboxFolder (Join-Path $work 'forged-out')
+        (Get-PraTransferPackage -Path $genuine.Path -Environment LAB).Valid | Should -BeTrue
+        $info = Get-PraTransferPackage -Path $forged.Path -Environment LAB
+        $info.Valid | Should -BeTrue -Because $info.Error
+        $info.Direction | Should -BeExactly 'ToAD'
+        $imported = Import-PraTransferPackage -Path $forged.Path -BackupFolder (Join-Path $work 'Backups') -Environment LAB -ExpectedKind Finalize
+        $imported.Created.Count | Should -Be 1
+        [IO.File]::ReadAllText((Join-Path $work "Backups\Finalize-$id\Convert-x.json")) | Should -Match '00000000-0000-0000-0000-000000000002'
+    }
+    It 'keeps the next command of a package as it was written (a line break, a semicolon, an escape character and markup included), and the console and the log show it with the control characters replaced' {
+        $work = New-L330Work
+        $id = 'cccccccc33333333cccccccc33333333'
+        $folder = New-L330Folder (Join-Path $work 'src') "Batch-$id" '{"a":1}'
+        $hostile = ".\Invoke-PraRemoteMailbox.ps1 -Batch x`r`n; whoami; `e[31m<b>x</b>"
+        $package = New-PraTransferPackage -Kind Convert -Environment LAB -BatchId $id -Folders $folder -OutboxFolder (Join-Path $work 'out') -NextCommand $hostile
+        $info = Get-PraTransferPackage -Path $package.Path -Environment LAB
+        $info.Valid | Should -BeTrue -Because $info.Error
+        $info.NextCommand | Should -BeExactly $hostile
+        $shown = InModuleScope PRA.Common -Parameters @{ Text = $info.NextCommand } { param($Text) ConvertTo-PraSafeText $Text }
+        $shown | Should -Not -Match '[\x00-\x08\x0A-\x1F]'
+        $shown | Should -Match ([regex]::Escape('<0x0D><0x0A>; whoami; <0x1B>[31m<b>x</b>'))
+    }
+}
+
+Describe 'Release 3.3.0 - limits of the retention proof, documented as they are today (production Common module, synthetic files)' -Tag 'Release330a' {
+    BeforeAll {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        $script:L330Batch = 'ABCDEF0123456789ABCDEF0123456789'
+        function script:New-L330ProofFolder { $path = Join-Path $global:PraGate.Root ('limits-proof-' + [guid]::NewGuid().ToString('N').Substring(0, 8)); $null = New-Item -ItemType Directory -Path $path -Force; $path }
+        function script:New-L330Rows([int]$Count) { , @(1..$Count | ForEach-Object { [pscustomobject]@{ ObjectGuid = ('00000000-0000-0000-0000-{0:000000000000}' -f $_); UserPrincipalName = "user$_@contoso.invalid" } }) }
+        function script:New-L330Objects([int]$Count) { , @(1..$Count | ForEach-Object { [pscustomobject]@{ ObjectGuid = ('00000000-0000-0000-0000-{0:000000000000}' -f $_); Upn = "User$_@Contoso.Invalid"; Verdict = 'Covered' } }) }
+        # A proof written by hand at a chosen time, with its checksum file made from the content.
+        function script:New-L330ProofFile([string]$Folder, [datetime]$CreatedUtc, [string]$SourceBackupHash, [object[]]$Objects) {
+            $entries = @(foreach ($item in $Objects) { [ordered]@{ ObjectGuid = [string]$item.ObjectGuid; Upn = [string]$item.Upn; Verdict = 'Covered'; Covered = $true; NoMailbox = $false } })
+            $record = [ordered]@{ SchemaVersion = 1; Kind = 'RetentionProof'; BatchId = $script:L330Batch.ToLowerInvariant(); SourceBackupHash = $SourceBackupHash; Environment = 'PROD'; CreatedUtc = $CreatedUtc.ToString('o')
+                PolicyGuid = @(); ObjectCount = $entries.Count; CoveredCount = $entries.Count; Objects = $entries }
+            $path = Join-Path $Folder ('RetentionProof-{0}-{1}.json' -f $script:L330Batch.ToLowerInvariant(), $CreatedUtc.ToString('yyyyMMddHHmmssfff', [Globalization.CultureInfo]::InvariantCulture))
+            $utf8 = New-Object Text.UTF8Encoding($false)
+            [IO.File]::WriteAllText($path, ($record | ConvertTo-Json -Depth 6), $utf8)
+            [IO.File]::WriteAllText($path + '.sha256', (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant(), $utf8)
+            $path
+        }
+    }
+    It 'documents a known limit: a proof that nobody made from Exchange Online, written with the module and the hash of the batch file read from its checksum file, is accepted as complete' {
+        $folder = New-L330ProofFolder
+        $batchFile = Join-Path $folder 'Convert-x.json'
+        [IO.File]::WriteAllText($batchFile, '{"a":1}', (New-Object Text.UTF8Encoding($false)))
+        $hash = (Get-FileHash -LiteralPath $batchFile -Algorithm SHA256).Hash.ToLowerInvariant()
+        [IO.File]::WriteAllText($batchFile + '.sha256', $hash, (New-Object Text.UTF8Encoding($false)))
+        $sourceHash = [IO.File]::ReadAllText($batchFile + '.sha256').Trim()
+        $null = Write-PraRetentionProof -Folder $folder -BatchId $script:L330Batch -SourceBackupHash $sourceHash -Environment 'PROD' -Object (New-L330Objects 3)
+        $answer = Get-PraRetentionProof -Folder @($folder) -BatchId $script:L330Batch.ToLowerInvariant() -Environment 'prod' -MaxAgeHours 24 -Row (New-L330Rows 3) -SourceBackupHash $sourceHash.ToUpperInvariant()
+        $answer.Found | Should -BeTrue -Because $answer.Reason
+        $answer.Complete | Should -BeTrue
+        $answer.Missing.Count | Should -Be 0
+        ($answer.PSObject.Properties.Name | Where-Object { $_ -match 'Author|Signature|Fingerprint|Authentic|Origin|Issuer' }) | Should -BeNullOrEmpty -Because 'the answer has no field that says who wrote the proof'
+    }
+    It 'documents a known limit: a genuine proof is replayed as long as it is younger than Retention.ProofMaxAgeHours, and refused after it' {
+        $folder = New-L330ProofFolder
+        $null = New-L330ProofFile -Folder $folder -CreatedUtc ([DateTime]::UtcNow.AddHours(-20)) -SourceBackupHash '' -Objects (New-L330Objects 2)
+        $inside = Get-PraRetentionProof -Folder @($folder) -BatchId $script:L330Batch -Environment 'PROD' -MaxAgeHours 24 -Row (New-L330Rows 2)
+        $inside.Found | Should -BeTrue -Because $inside.Reason
+        $inside.Complete | Should -BeTrue
+        $inside.AgeHours | Should -BeGreaterThan 19
+        $inside.AgeHours | Should -BeLessThan 21
+        $outside = Get-PraRetentionProof -Folder @($folder) -BatchId $script:L330Batch -Environment 'PROD' -MaxAgeHours 12 -Row (New-L330Rows 2)
+        $outside.Found | Should -BeFalse
+        $outside.Reason | Should -Match 'hours old, the limit is 12'
+    }
+    It 'documents a known limit: a proof is matched to the policy only when Retention.PolicyGuid is set; an empty setting accepts a proof that names any policy' {
+        $folder = New-L330ProofFolder
+        $null = New-L330ProofFile -Folder $folder -CreatedUtc ([DateTime]::UtcNow.AddHours(-1)) -SourceBackupHash '' -Objects (New-L330Objects 1)
+        (Get-PraRetentionProof -Folder @($folder) -BatchId $script:L330Batch -Environment 'PROD' -MaxAgeHours 24 -Row (New-L330Rows 1)).Found | Should -BeTrue
+        (Get-PraRetentionProof -Folder @($folder) -BatchId $script:L330Batch -Environment 'PROD' -MaxAgeHours 24 -Row (New-L330Rows 1) -PolicyGuid '40000000-0000-0000-0000-000000000004').Found | Should -BeFalse -Because 'a policy that is set is compared'
+    }
+}
+
+Describe 'Release 3.3.0 - hostile directory text: the log and the console replace control characters, the CSV guards a formula after spaces, the report encodes markup (production Common module)' -Tag 'Release330a' {
+    BeforeAll { Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global }
+    It 'neutralises a leading = + - @ TAB or CR in a CSV cell, also after leading spaces; a control or bidirectional character in front is still written as it is' {
+        foreach ($text in @('=cmd', '+1', '-1', '@sum', "`t=cmd", "`r=cmd", ' =cmd', '  +1', " `t=cmd", "$([char]0xA0)-1")) { (ConvertTo-PraCsvCell $text) | Should -BeExactly ("'" + $text) }
+        foreach ($text in @("$([char]0x202E)=cmd", "$([char]27)[31m=cmd", 'plain', 'a =b')) { (ConvertTo-PraCsvCell $text) | Should -BeExactly $text }
+        $row = [pscustomobject]@{ DisplayName = ' =HYPERLINK("x")'; Mail = '=1+1'; Count = 3; Ok = $true }
+        $safe = InModuleScope PRA.Common -Parameters @{ Row = $row } { param($Row) ConvertTo-PraCsvRow $Row }
+        $safe.DisplayName | Should -BeExactly "' =HYPERLINK(""x"")"
+        $safe.Mail | Should -BeExactly "'=1+1"
+        $safe.Count | Should -Be 3
+        $safe.Ok | Should -BeTrue
+    }
+    It 'writes one log line for a text with line breaks, and replaces an escape character and the other controls by a visible placeholder' {
+        $log = Join-Path $global:PraGate.Root ('limits-log-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.log')
+        $context = @{ LogFile = $log }
+        $hostile = "Display`r`nname$([char]27)[31m red$([char]7)$([char]0x202E) <b>x</b> =cmd"
+        InModuleScope PRA.Common -Parameters @{ Context = $context; Text = $hostile } { param($Context, $Text) Write-PraLogFile -Context $Context -Level 'Info' -Message $Text }
+        $lines = @([IO.File]::ReadAllLines($log))
+        $lines.Count | Should -Be 1
+        $lines[0] | Should -Match 'Display \| name'
+        $text = [IO.File]::ReadAllText($log)
+        $text.Contains([string][char]27) | Should -BeFalse
+        $text.Contains([string][char]7) | Should -BeFalse
+        $text.Contains([string][char]0x202E) | Should -BeFalse
+        $lines[0] | Should -Match ([regex]::Escape('<0x1B>[31m red<0x07><0x202E> <b>x</b> =cmd'))
+    }
+    It 'encodes markup in a text of the report, and a text for an error message is limited to printable ASCII' {
+        (InModuleScope PRA.Common { ConvertTo-PraHtmlText '<script>alert("x")</script> & "q"' }) | Should -BeExactly '&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &quot;q&quot;'
+        (InModuleScope PRA.Common -Parameters @{ Text = "a$([char]27)[31mb$([char]0x202E)c`r`nd" } { param($Text) Get-PraSafeText $Text }) | Should -BeExactly 'a?[31mb?c??d'
+    }
+}
+
+Describe 'Release 3.3.0 - an existing folder keeps the rights it has and the exposure check reports it (production Common module, synthetic folders)' -Tag 'Release330a' {
+    BeforeAll { Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global }
+    It 'leaves an Inbox that someone made before, with rights for Everyone, as it is, reports it in the exposure check, and reads a proof put in it' {
+        $backups = Join-Path $global:PraGate.Root ('limits-inbox-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $inbox = Join-Path $backups 'Inbox'
+        $null = New-Item -ItemType Directory -Path $inbox -Force
+        $info = New-Object IO.DirectoryInfo $inbox
+        $acl = [IO.FileSystemAclExtensions]::GetAccessControl($info)
+        $everyone = New-Object Security.Principal.SecurityIdentifier('S-1-1-0')
+        $null = $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($everyone, [Security.AccessControl.FileSystemRights]::Modify, ([Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'), [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow)))
+        [IO.FileSystemAclExtensions]::SetAccessControl($info, $acl)
+        $output = @(Initialize-PraPrivateFolder -Path $inbox 3>&1 4>&1 5>&1 6>&1)
+        $output.Count | Should -Be 0
+        $after = [IO.FileSystemAclExtensions]::GetAccessControl((New-Object IO.DirectoryInfo $inbox))
+        $everyoneRules = @($after.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq 'S-1-1-0' -and $_.AccessControlType -eq 'Allow' })
+        $everyoneRules.Count | Should -BeGreaterThan 0
+        $after.AreAccessRulesProtected | Should -BeFalse
+        $exposure = Get-PraFolderExposure -Root $backups -Config @{ Storage = @{ BackupFolder = $backups }; Security = @{ AcceptedWriterSids = @() } } -Available @() -PowerShellHome (Join-Path $global:PraGate.Root 'none')
+        @($exposure.Findings | Where-Object { $_.Role -ceq 'Inbox folder' -and $_.Kind -ceq 'Write' -and $_.Sids -contains 'S-1-1-0' }).Count | Should -Be 1
+        $batchId = 'dddddddd44444444dddddddd44444444'
+        $null = Write-PraRetentionProof -Folder $inbox -BatchId $batchId -SourceBackupHash '' -Environment 'PROD' -Object @([pscustomobject]@{ ObjectGuid = '00000000-0000-0000-0000-000000000001'; Upn = 'user1@contoso.invalid'; Verdict = 'Covered' })
+        $answer = Get-PraRetentionProof -Folder @($inbox) -BatchId $batchId -Environment 'PROD' -MaxAgeHours 24 -Row @([pscustomobject]@{ ObjectGuid = '00000000-0000-0000-0000-000000000001'; UserPrincipalName = 'user1@contoso.invalid' })
+        $answer.Found | Should -BeTrue -Because $answer.Reason
+    }
+}
+
+Describe 'Release 3.3.0 - the journal and the phase events when a file is cut or written by someone else, documented as they are today (production Directory and Common modules, synthetic folders)' -Tag 'Release330a' {
+    BeforeAll { Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global }
+    It 'documents a known limit: a journal line that was cut by a crash and a line of garbage are the same one skipped line, and a complete line that someone inserted counts as a write of its object' {
+        $first = '{"RunId":"r","Utc":"u","Target":"AAAAAAAA-0000-0000-0000-000000000001","Operation":"Set-ADUser","Status":"Started","Detail":""}'
+        $torn = '{"RunId":"r","Utc":"u","Target":"AAAAAAAA-0000-0000-0000-000000000002","Operation":"Set-ADUser","Sta'
+        $inserted = '{"RunId":"forged","Utc":"u","Target":"AAAAAAAA-0000-0000-0000-000000000003","Operation":"Set-ADUser","Status":"Started","Detail":""}'
+        $cases = [ordered]@{
+            Torn = @($first, $torn)
+            Garbage = @($first, 'not a journal line at all')
+            Inserted = @($first, $inserted)
+        }
+        $results = @{}
+        try {
+            foreach ($name in $cases.Keys) {
+                $path = Join-Path $global:PraGate.Root ('limits-journal-' + $name + '-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.jsonl')
+                [IO.File]::WriteAllText($path, (($cases[$name] -join "`r`n") + "`r`n"), (New-Object Text.UTF8Encoding($false)))
+                $global:PraGate.L330Journal = $path
+                $results[$name] = InModuleScope PRA.Directory {
+                    $skipped = 0
+                    $set = Get-PraJournalTouchedObject -Path $global:PraGate.L330Journal -SkippedCount ([ref]$skipped)
+                    @{ Set = (@($set | Sort-Object) -join ','); Skipped = $skipped }
+                }
+            }
+        }
+        finally { $global:PraGate.Remove('L330Journal') }
+        $results.Torn.Skipped | Should -Be 1
+        $results.Garbage.Skipped | Should -Be $results.Torn.Skipped -Because 'a cut line and a line of garbage are not told apart'
+        $results.Torn.Set | Should -BeExactly 'AAAAAAAA-0000-0000-0000-000000000001'
+        $results.Inserted.Skipped | Should -Be 0
+        $results.Inserted.Set | Should -BeExactly 'AAAAAAAA-0000-0000-0000-000000000001,AAAAAAAA-0000-0000-0000-000000000003' -Because 'a complete line is believed whoever wrote it'
+    }
+    It 'reads a phase record whose events file was cut without the checksums being made again as a record without steps, and documents a known limit: an events file cut at a line, with every checksum made again, is read without a word' {
+        $root = Join-Path $global:PraGate.Root ('limits-phase-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $folder = Join-Path $root 'batch'; $null = New-Item -ItemType Directory -Path $folder -Force
+        $context = @{ Root = $global:PraGate.Package; Version = '3.2.0'; RunId = ((Get-Date -Format 'yyyyMMdd_HHmmss') + '-' + [guid]::NewGuid().ToString('N')); StartTime = Get-Date; Action = 'Convert'; Mode = 'Apply'; Phase = 'AD'
+            CurrentPhase = 'Start'; CurrentOperation = ''; CurrentIdentity = ''; StepIndex = 0; StepTotal = 0; Warnings = 0; Issues = (New-Object 'Collections.Generic.List[object]'); Rows = (New-Object 'Collections.Generic.List[object]')
+            Server = 'dc01.contoso.invalid'; Config = @{ Environment = 'GATE' }; AllowMutation = $true; ReportFolder = (Join-Path $root 'reports'); NoReport = $true; BatchId = 'abcd1234'; LogFile = ''; NextSteps = @(); ExitCode = 0; CloudConnectFailed = $false; ResultStatus = ''; PhaseFolders = @(); ConfigOverrides = @{} }
+        $guid = [guid]::NewGuid().ToString()
+        $context.Rows.Add([pscustomobject]@{ ObjectGuid = $guid; SamAccountName = 'alice'; UserPrincipalName = 'alice@contoso.invalid'; Action = 'Convert'; IsShared = $false; ADApplied = $true; ADVerified = $true; BackupPath = 'D:\x.json'; CloudStatus = 'N/A'; CloudDetail = ''; FinalStatus = 'Pending'; Detail = 'd'; Warnings = 0 })
+        Register-PraObjectName $context $guid 'alice@contoso.invalid'
+        $context.CurrentIdentity = $guid
+        Write-PraStep -Context $context -Title 'Backup and Active Directory changes' | Out-Null
+        foreach ($i in 1..12) { Write-PraItem -Context $context -Status Ok -Text ('step {0}' -f $i) }
+        $dataFile = Save-PraPhaseData -Context $context -Folder $folder
+        $eventsFile = Join-Path $folder (([IO.Path]::GetFileName($dataFile)) -replace '^PhaseData-', 'PhaseEvents-' -replace '\.json$', '.jsonl')
+        $whole = Read-PraPhaseData -Folder @($folder) -Environment 'GATE'
+        $whole.Problems.Count | Should -Be 0
+        $stepsOf = { param($Read) @(@($Read.Phases[0].Objects)[0].Steps).Count }
+        $all = & $stepsOf $whole
+        $all | Should -BeGreaterThan 4
+        $utf8 = New-Object Text.UTF8Encoding($false)
+        $lines = @([IO.File]::ReadAllLines($eventsFile))
+        $original = [IO.File]::ReadAllBytes($eventsFile)
+        [IO.File]::WriteAllBytes($eventsFile, $original[0..([int]($original.Length * 0.6))])
+        $cut = Read-PraPhaseData -Folder @($folder) -Environment 'GATE'
+        $cut.Phases.Count | Should -Be 1
+        [string]$cut.Phases[0].EventsProblem | Should -Match 'checksum of the events file does not match'
+        $keep = [int][Math]::Floor($lines.Count / 2)
+        [IO.File]::WriteAllText($eventsFile, (($lines[0..($keep - 1)] -join "`n") + "`n"), $utf8)
+        $newHash = (Get-FileHash -LiteralPath $eventsFile -Algorithm SHA256).Hash.ToLowerInvariant()
+        [IO.File]::WriteAllText($eventsFile + '.sha256', $newHash, $utf8)
+        $header = [IO.File]::ReadAllText($dataFile)
+        $oldHash = [regex]::Match($header, '"Events":\{[^}]*"Sha256":"([0-9a-f]{64})"').Groups[1].Value
+        $oldHash.Length | Should -Be 64
+        [IO.File]::WriteAllText($dataFile, $header.Replace($oldHash, $newHash), $utf8)
+        [IO.File]::WriteAllText($dataFile + '.sha256', (Get-FileHash -LiteralPath $dataFile -Algorithm SHA256).Hash.ToLowerInvariant(), $utf8)
+        $forged = Read-PraPhaseData -Folder @($folder) -Environment 'GATE'
+        $forged.Problems.Count | Should -Be 0
+        [string]$forged.Phases[0].EventsProblem | Should -BeExactly ''
+        (& $stepsOf $forged) | Should -BeLessThan $all
+        $forged.Phases[0].EventLinesSkipped | Should -Be 0
+    }
+}
+
+Describe 'Release 3.3.0 - the command line applies the configuration of the moment and says nothing about a change since the Preview, documented as it is today (real main, synthetic AD and cloud barrier)' -Tag 'Release330a' {
+    It 'documents a known limit: a Preview, a change of the configuration file, then an Apply from the command line: the Apply runs with the changed file and no line says that the file changed' {
+        $runtime = New-GateRuntime -Name 'limits-config'
+        $preview = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Preview';ConfigPath=$runtime.ConfigPath} -TimeoutSeconds 120
+        $preview.ExitCode | Should -BeIn @(0, 2)
+        @(Get-GateWrites $runtime).Count | Should -Be 0
+        Set-GateConfigText $runtime { param($text) $text.Replace("Value='Converted'", "Value='ChangedAfterPreview'") }
+        $apply = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath} -TimeoutSeconds 120
+        $apply.ExitCode | Should -BeIn @(0, 2)
+        @(Get-GateWrites $runtime).Count | Should -BeGreaterThan 0
+        $apply.Output | Should -Not -Match '(?i)configuration[^.]{0,60}(changed|modified)|(changed|modified)[^.]{0,60}since the preview'
+        (@($apply.MainResult.Issues | ForEach-Object { [string]$_.Message }) -join ' ') | Should -Not -Match '(?i)(changed|modified)'
+    }
+}
+
+Describe 'Release 3.3.0 - the runtime report: versions and paths in the log and the report, one warning below PowerShell 7.6 or for an old patch level, never a refusal (production Common module)' -Tag 'Release330B' {
+    BeforeAll {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        Register-PraTestProxy PRA.Common 'Get-PraRuntimeReport'
+        $script:Installed = @(
+            [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; Version = [version]'3.10.1'; ModuleBase = 'C:\Synthetic\Modules\ExchangeOnlineManagement\3.10.1' }
+            [pscustomobject]@{ Name = 'Microsoft.Graph.Authentication'; Version = [version]'2.41.1'; ModuleBase = 'C:\Synthetic\Modules\Microsoft.Graph.Authentication\2.41.1' }
+            [pscustomobject]@{ Name = 'Microsoft.Graph.Users'; Version = [version]'2.41.1'; ModuleBase = 'C:\Synthetic\Modules\Microsoft.Graph.Users\2.41.1' }
+        )
+        $script:NewRunContext = {
+            param([string]$LogFile)
+            @{ StepIndex = 0; StepTotal = 4; Issues = (New-Object 'Collections.Generic.List[object]'); Warnings = 0; LogFile = $LogFile; Action = 'Convert'; CurrentPhase = ''; Config = @{ Exo = @{ MinModuleVersion = '3.10.1' } } }
+        }
+    }
+    It 'records the version and the path of PowerShell and of the three modules, and warns about nothing on a current PowerShell 7.6' {
+        $report = Get-PraRuntimeReport -PowerShellVersion ([version]'7.6.9') -PowerShellHome 'C:\Synthetic\PowerShell\7' -Available $script:Installed -CloudStep
+        @($report.Lines).Count | Should -Be 4
+        $report.Lines[0] | Should -BeExactly 'PowerShell 7.6.9 (C:\Synthetic\PowerShell\7)'
+        $report.Lines[1] | Should -BeExactly 'ExchangeOnlineManagement 3.10.1 (C:\Synthetic\Modules\ExchangeOnlineManagement\3.10.1)'
+        $report.Lines[2] | Should -BeExactly 'Microsoft.Graph.Authentication 2.41.1 (C:\Synthetic\Modules\Microsoft.Graph.Authentication\2.41.1)'
+        $report.Lines[3] | Should -BeExactly 'Microsoft.Graph.Users 2.41.1 (C:\Synthetic\Modules\Microsoft.Graph.Users\2.41.1)'
+        @($report.Warnings).Count | Should -Be 0
+    }
+    It 'says <Expect> warning(s) for PowerShell <Version> with Exchange Online <Exo> (cloud step: <Cloud>), by version comparison' -ForEach @(
+        @{ Version = '7.5.13'; Exo = '3.10.1'; Cloud = $true; Expect = 2; Match = @('older than 7.6 LTS', 'out of support since 2026-11-10', 'not supported by Microsoft on PowerShell 7.5.13; upgrade to PowerShell 7.6 LTS') }
+        @{ Version = '7.5.13'; Exo = '3.10.1'; Cloud = $false; Expect = 1; Match = @('older than 7.6 LTS') }
+        @{ Version = '7.5.13'; Exo = '3.9.0'; Cloud = $true; Expect = 1; Match = @('older than 7.6 LTS') }
+        @{ Version = '7.5.12'; Exo = '3.10.1'; Cloud = $true; Expect = 2; Match = @('older than 7.6 LTS') }
+        @{ Version = '7.5.11'; Exo = '3.10.1'; Cloud = $true; Expect = 3; Match = @('older than 7.5.12, the first 7.5 release with a published security fix') }
+        @{ Version = '7.6.7'; Exo = '3.10.1'; Cloud = $true; Expect = 1; Match = @('older than 7.6.8, the first 7.6 release with a published security fix') }
+        @{ Version = '7.6.0'; Exo = '3.10.1'; Cloud = $true; Expect = 1; Match = @('older than 7.6.8') }
+        @{ Version = '7.6.8'; Exo = '3.10.1'; Cloud = $true; Expect = 0; Match = @() }
+        @{ Version = '7.7.0'; Exo = '3.10.1'; Cloud = $true; Expect = 0; Match = @() }
+    ) {
+        $modules = @($script:Installed | ForEach-Object { if ($_.Name -ceq 'ExchangeOnlineManagement') { [pscustomobject]@{ Name = $_.Name; Version = [version]$Exo; ModuleBase = $_.ModuleBase } } else { $_ } })
+        $report = Get-PraRuntimeReport -PowerShellVersion ([version]$Version) -PowerShellHome 'C:\Synthetic\PowerShell\7' -Available $modules -CloudStep:$Cloud
+        @($report.Warnings).Count | Should -Be $Expect -Because (@($report.Warnings) -join ' | ')
+        foreach ($fragment in $Match) { (@($report.Warnings) -join ' | ') | Should -BeLike ('*' + $fragment + '*') }
+    }
+    It 'names a module that is not installed and still raises no warning for it' {
+        $report = Get-PraRuntimeReport -PowerShellVersion ([version]'7.5.13') -PowerShellHome 'C:\Synthetic\PowerShell\7' -Available @() -CloudStep
+        $report.Lines[1] | Should -BeExactly 'ExchangeOnlineManagement: not installed'
+        @($report.Warnings).Count | Should -Be 1
+    }
+    It 'keeps the thresholds in one table: the recommended line, the Exchange Online rule and the first fixed release of each line' {
+        $policy = InModuleScope PRA.Common { $script:PraRuntimePolicy }
+        $policy.Recommended | Should -BeExactly '7.6.0'
+        $policy.ExoNeedsPowerShell.ExoFrom | Should -BeExactly '3.10.0'
+        (@($policy.Lines | ForEach-Object { $_.Line + '=' + $_.FixedFrom }) -join ',') | Should -BeExactly '7.5=7.5.12,7.6=7.6.8'
+    }
+    It 'gives the same texts under a French culture' {
+        $before = [Threading.Thread]::CurrentThread.CurrentCulture
+        try {
+            [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('fr-FR')
+            $report = Get-PraRuntimeReport -PowerShellVersion ([version]'7.5.11') -PowerShellHome 'C:\Synthetic\PowerShell\7' -Available $script:Installed -CloudStep
+            @($report.Warnings).Count | Should -Be 3
+            $report.Lines[0] | Should -BeExactly 'PowerShell 7.5.11 (C:\Synthetic\PowerShell\7)'
+        }
+        finally { [Threading.Thread]::CurrentThread.CurrentCulture = $before }
+    }
+    It 'writes the lines in the log header, keeps them for the report footer and raises ONE warning that does not change the exit code' {
+        $log = Join-Path $global:PraGate.Root ('runtime-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.log')
+        $context = & $script:NewRunContext $log
+        $null = Write-PraRuntimeReport -Context $context -CloudStep -Available $script:Installed 6>$null
+        $text = [IO.File]::ReadAllText($log)
+        $text | Should -Match 'Runtime: PowerShell \d+\.\d+\.\d+ \('
+        $text | Should -Match 'Runtime: ExchangeOnlineManagement 3\.10\.1 \(C:\\Synthetic\\Modules\\ExchangeOnlineManagement\\3\.10\.1\)'
+        @($context.RuntimeLines).Count | Should -Be 4
+        $context.Warnings | Should -BeLessOrEqual 1
+        $context.Issues.Count | Should -Be 0
+    }
+}
+
+Describe 'Release 3.3.0 - how the run was started: -Verbose, -Debug and SYSTEM are told once, a configuration value of a doubtful shape is a warning and never a refusal (production Common module)' -Tag 'Release330B' {
+    BeforeAll {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        $script:NewRunContext = {
+            @{ StepIndex = 0; StepTotal = 4; Issues = (New-Object 'Collections.Generic.List[object]'); Warnings = 0; LogFile = ''; Action = 'Convert'; CurrentPhase = '' }
+        }
+        $script:WriteConfig = {
+            param([string]$Body)
+            $path = Join-Path $global:PraGate.Root ('shape-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.psd1')
+            [IO.File]::WriteAllText($path, "@{ Scope = @{ Mode = 'Auto' }`n $(if ($Body -notmatch 'Licensing') { 'Licensing = @{ Enabled = $false }; ' }) $Body }", (New-Object Text.UTF8Encoding($true)))
+            $path
+        }
+    }
+    It 'warns once when -Verbose or -Debug is on, and for an unattended run as SYSTEM (S-1-5-18, in any letter case)' -ForEach @(
+        @{ Diagnostic = $true; Sid = 'S-1-5-21-1-2-3-1001'; Expect = 1; Match = '*do not share*' }
+        @{ Diagnostic = $false; Sid = 'S-1-5-18'; Expect = 1; Match = '*started as SYSTEM*' }
+        @{ Diagnostic = $true; Sid = 's-1-5-18'; Expect = 2; Match = '*started as SYSTEM*' }
+        @{ Diagnostic = $false; Sid = 'S-1-5-21-1-2-3-1001'; Expect = 0; Match = '*' }
+    ) {
+        $context = & $script:NewRunContext
+        Write-PraRunWarning -Context $context -DiagnosticOutput $Diagnostic -AccountSid $Sid 6>$null
+        $context.Warnings | Should -Be $Expect
+        if ($Expect) { (@($context.WarningList | ForEach-Object { $_.Message }) -join ' ') | Should -BeLike $Match }
+        $context.Issues.Count | Should -Be 0
+    }
+    It 'accepts the configuration of 3.2.0 as it is, and turns a doubtful tenant, organization or thumbprint into a warning' {
+        $good = Import-PraConfiguration -Path (& $script:WriteConfig '') -Root $global:PraGate.Package
+        @($good['_ShapeWarnings']).Count | Should -Be 0
+        $good.Security.RequireProtectedFolders | Should -BeFalse
+        @($good.Security.AcceptedWriterSids).Count | Should -Be 0
+        $good.Console.NetworkProbes | Should -BeExactly 'Auto'
+        $odd = Import-PraConfiguration -Path (& $script:WriteConfig "Cloud = @{ Organization = 'tenant'; TenantId = 'not-a-guid' }; Licensing = @{ Enabled = `$false; GroupDN = 'license group' }") -Root $global:PraGate.Package
+        $notes = @($odd['_ShapeWarnings']) -join ' | '
+        $notes | Should -BeLike '*Cloud.Organization (tenant)*'
+        $notes | Should -BeLike '*Cloud.TenantId (not-a-guid) is not a GUID*'
+        $notes | Should -Not -BeLike '*GroupDN*' -Because 'a group can be given by its name, its GUID or its SID'
+        $thumb = Import-PraConfiguration -Path (& $script:WriteConfig "Cloud = @{ TenantId = '11111111-2222-3333-4444-555555555555'; Organization = 'contoso.onmicrosoft.com'; AppId = '22222222-3333-4444-5555-666666666666'; CertificateThumbprint = 'ABC' }") -Root $global:PraGate.Package
+        $thumb.Cloud.CertificateThumbprint | Should -BeExactly 'ABC'
+        @($thumb['_ShapeWarnings']).Count | Should -Be 1
+        $thumb['_ShapeWarnings'][0] | Should -BeLike 'Cloud.CertificateThumbprint does not look like a certificate thumbprint*3 characters long*'
+    }
+    It 'accepts a thumbprint of 40 or 64 hexadecimal characters in any letter case, without a note' -ForEach @(@{ Value = 'abcdef0123456789ABCDEF0123456789abcdef01' }, @{ Value = ('aB' * 32) }) {
+        $config = Import-PraConfiguration -Path (& $script:WriteConfig "Cloud = @{ TenantId = '11111111-2222-3333-4444-555555555555'; Organization = 'contoso.onmicrosoft.com'; AppId = '22222222-3333-4444-5555-666666666666'; CertificateThumbprint = '$Value' }") -Root $global:PraGate.Package
+        @($config['_ShapeWarnings']).Count | Should -Be 0
+    }
+    It 'checks the shape of the shared permissions of a stored record and rejects nothing' {
+        $record = [pscustomobject]@{ SharedPermissions = [pscustomobject]@{ FullAccess = @('a@contoso.invalid', 'not a upn', ('x' * 330 + '@contoso.invalid')); SendAs = @('b@contoso.invalid'); SendOnBehalf = @() } }
+        $notes = @(InModuleScope PRA.Directory -Parameters @{ Record = $record } { param($Record) Get-PraStoredPermissionShapeWarning -Record $Record })
+        $notes.Count | Should -Be 1
+        $notes[0] | Should -BeLike 'FullAccess: 2 of 3 entries do not look like a UPN*'
+        @(InModuleScope PRA.Directory -Parameters @{ Record = [pscustomobject]@{ UserPrincipalName = 'x' } } { param($Record) Get-PraStoredPermissionShapeWarning -Record $Record }).Count | Should -Be 0
+        $many = [pscustomobject]@{ SharedPermissions = [pscustomobject]@{ FullAccess = @(1..5001 | ForEach-Object { 'u' + $_ + '@contoso.invalid' }); SendAs = @(); SendOnBehalf = @() } }
+        (@(InModuleScope PRA.Directory -Parameters @{ Record = $many } { param($Record) Get-PraStoredPermissionShapeWarning -Record $Record }) -join ' ') | Should -BeLike '*holds 5001 entries (more than 5000)*'
+    }
+}
+
+Describe 'Release 3.3.0 - the new settings: Security and Console, in any letter case, unknown keys still refused (production Common module)' -Tag 'Release330B' {
+    BeforeAll {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        $script:Load = {
+            param([string]$Body)
+            $path = Join-Path $global:PraGate.Root ('settings-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.psd1')
+            [IO.File]::WriteAllText($path, "@{ Scope = @{ Mode = 'Auto' }`n $(if ($Body -notmatch 'Licensing') { 'Licensing = @{ Enabled = $false }; ' }) $Body }", (New-Object Text.UTF8Encoding($true)))
+            Import-PraConfiguration -Path $path -Root $global:PraGate.Package
+        }
+    }
+    It 'reads Console.NetworkProbes whatever the letter case and gives the official spelling' -ForEach @(@{ Value = 'off'; Expect = 'Off' }, @{ Value = 'OFF'; Expect = 'Off' }, @{ Value = 'auto'; Expect = 'Auto' }, @{ Value = 'AuTo'; Expect = 'Auto' }) {
+        (& $script:Load "Console = @{ NetworkProbes = '$Value' }").Console.NetworkProbes | Should -BeExactly $Expect
+    }
+    It 'refuses a Console.NetworkProbes value that is not Auto or Off, and an unknown key of the new sections' {
+        { & $script:Load "Console = @{ NetworkProbes = 'Never' }" } | Should -Throw '*Console.NetworkProbes must be Auto or Off*'
+        { & $script:Load "Console = @{ Probes = 'Off' }" } | Should -Throw '*unknown setting Console.Probes*'
+        { & $script:Load "Security = @{ RequireFolders = `$true }" } | Should -Throw '*unknown setting Security.RequireFolders*'
+        { & $script:Load "Security = @{ RequireProtectedFolders = 'yes' }" } | Should -Throw '*Security.RequireProtectedFolders must be `$true or `$false*'
+    }
+    It 'normalises the accepted SIDs and refuses a name, which would depend on the language of Windows' {
+        $config = & $script:Load "Security = @{ RequireProtectedFolders = `$true; AcceptedWriterSids = @('s-1-5-32-549', ' S-1-5-21-1-2-3-1105 ') }"
+        $config.Security.RequireProtectedFolders | Should -BeTrue
+        ($config.Security.AcceptedWriterSids -join ',') | Should -BeExactly 'S-1-5-32-549,S-1-5-21-1-2-3-1105'
+        { & $script:Load "Security = @{ AcceptedWriterSids = @('BUILTIN\Server Operators') }" } | Should -Throw '*Security.AcceptedWriterSids must be a list of SIDs*'
+        { & $script:Load "Security = @{ AcceptedWriterSids = 'S-1-5-32-549' }" } | Should -Throw '*Security.AcceptedWriterSids must be a list*'
+    }
+    It 'ships both sections in the configuration file, with the defaults of the code, commented' {
+        $shipped = Get-Content -LiteralPath (Join-Path $global:PraGate.Package 'config\PraRemoteMailbox.config.psd1') -Raw
+        $shipped | Should -Match '(?s)#\s+RequireProtectedFolders = \$true.*?Security = @\{\s+RequireProtectedFolders = \$false\s+AcceptedWriterSids\s+= @\(\)'
+        $shipped | Should -Match "(?s)#\s+NetworkProbes = Auto.*?Console = @\{\s+NetworkProbes = 'Auto'"
+        $defaults = InModuleScope PRA.Common { Get-PraDefaultConfiguration }
+        $defaults.Security.RequireProtectedFolders | Should -BeFalse
+        $defaults.Console.NetworkProbes | Should -BeExactly 'Auto'
+    }
+}
+
+Describe 'Release 3.3.0 - who can change or read the folders of the tool: read only, by SID, one warning with the fix, never a stop unless the operator asks (production Common module, synthetic folders)' -Tag 'Release330B' {
+    BeforeAll {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        Register-PraTestProxy PRA.Common 'Get-PraPathExposure', 'Get-PraExposureFix', 'Get-PraSidDisplayName'
+        $script:AddAce = {
+            param([string]$Path, [string]$Sid, [string]$Rights = 'Modify', [string]$Type = 'Allow')
+            $directory = [IO.Directory]::Exists($Path)
+            $info = if ($directory) { New-Object IO.DirectoryInfo $Path } else { New-Object IO.FileInfo $Path }
+            $acl = [IO.FileSystemAclExtensions]::GetAccessControl($info)
+            $inherit = if ($directory) { [Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit' } else { [Security.AccessControl.InheritanceFlags]::None }
+            $null = $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier($Sid)), [Security.AccessControl.FileSystemRights]$Rights, $inherit, [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]$Type)))
+            [IO.FileSystemAclExtensions]::SetAccessControl($info, $acl)
+        }
+        $script:NewFolder = { param([string]$Prefix) $path = Join-Path $global:PraGate.Root ($Prefix + '-' + [guid]::NewGuid().ToString('N').Substring(0, 6)); Initialize-PraPrivateFolder -Path $path; $path }
+        $script:Me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $script:NewRunContext = { param([string]$LogFile) @{ StepIndex = 0; StepTotal = 4; Issues = (New-Object 'Collections.Generic.List[object]'); Warnings = 0; LogFile = $LogFile; Action = 'Convert'; CurrentPhase = '' } }
+        $script:Rule = { param([string]$Sid, [int64]$Rights, [bool]$Allow = $true, [bool]$Inherited = $false, [bool]$InheritOnly = $false) [pscustomobject]@{ Sid = $Sid; Allow = $Allow; Rights = $Rights; Inherited = $Inherited; InheritOnly = $InheritOnly } }
+    }
+    It 'reports an account that can write, by SID, with the icacls command written with *SID; the name is for display only' {
+        $folder = & $script:NewFolder 'exposed'
+        & $script:AddAce $folder 'S-1-5-32-545' 'Modify'
+        $result = Get-PraPathExposure -Path $folder -CurrentSid $script:Me
+        @($result.Write | ForEach-Object { $_.Sid }) | Should -Contain 'S-1-5-32-545'
+        $fix = Get-PraExposureFix -Path $folder -Sid @('S-1-5-32-545') -Inherited $false
+        $fix | Should -BeExactly ('icacls "{0}" /remove:g *S-1-5-32-545' -f $folder)
+        (Get-PraExposureFix -Path $folder -Sid @('S-1-5-32-545', 'S-1-1-0') -Inherited $true) | Should -BeExactly ('icacls "{0}" /inheritance:d && icacls "{0}" /remove:g *S-1-5-32-545 && icacls "{0}" /remove:g *S-1-1-0' -f $folder)
+        Get-PraSidDisplayName 'S-1-5-32-545' | Should -BeExactly 'Users'
+        Get-PraSidDisplayName 'S-1-5-21-1-2-3-513' | Should -BeExactly 'Domain Users'
+        Get-PraSidDisplayName 'S-1-5-21-1-2-3-1105' | Should -BeExactly ''
+    }
+    It 'reports nothing for a folder that the tool made private, and nothing for the trusted accounts of a synthetic ACL' {
+        $private = Join-Path (& $script:NewFolder 'private') 'Inbox'
+        Initialize-PraPrivateFolder -Path $private
+        $result = Get-PraPathExposure -Path $private -CurrentSid $script:Me
+        @($result.Write).Count | Should -Be 0
+        @($result.Read).Count | Should -Be 0
+        $rules = @(
+            (& $script:Rule 'S-1-5-18' 0x1F01FF), (& $script:Rule 'S-1-5-32-544' 0x1F01FF), (& $script:Rule 'S-1-3-0' 0x1F01FF), (& $script:Rule $script:Me 0x1F01FF)
+            (& $script:Rule 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464' 0x1F01FF), (& $script:Rule 'S-1-5-21-111-222-333-512' 0x1F01FF), (& $script:Rule 'S-1-5-21-111-222-333-519' 0x1F01FF)
+            (& $script:Rule 'S-1-5-32-545' 0x1200A9 $true $true $true)
+        )
+        $synthetic = Get-PraPathExposure -Path $private -CurrentSid $script:Me -ReadAcl ({ param($p) $rules }.GetNewClosure())
+        @($synthetic.Write).Count | Should -Be 0
+        @($synthetic.Read).Count | Should -Be 0
+    }
+    It 'tests the access mask, not the name of a right: a write right of any kind is found, a read right alone is not a write' -ForEach @(
+        @{ Rights = 0x2; Write = $true }, @{ Rights = 0x4; Write = $true }, @{ Rights = 0x40; Write = $true }, @{ Rights = 0x10000; Write = $true }, @{ Rights = 0x40000; Write = $true }
+        @{ Rights = 0x80000; Write = $true }, @{ Rights = 0x10000000; Write = $true }, @{ Rights = 0x40000000; Write = $true }, @{ Rights = 0x1200A9; Write = $false }, @{ Rights = 0x1; Write = $false }
+    ) {
+        $path = Join-Path $global:PraGate.Root 'mask'
+        $rules = @(& $script:Rule 'S-1-5-11' ([int64]$Rights))
+        $result = Get-PraPathExposure -Path $path -CurrentSid $script:Me -ReadAcl ({ param($p) $rules }.GetNewClosure())
+        (@($result.Write).Count -gt 0) | Should -Be $Write
+    }
+    It 'lets a Deny entry of the same SID take its rights off, and lets Security.AcceptedWriterSids silence a group, in any letter case' {
+        $folder = & $script:NewFolder 'deny'
+        & $script:AddAce $folder 'S-1-5-32-549' 'Modify' 'Allow'
+        & $script:AddAce $folder 'S-1-5-32-549' 'Modify' 'Deny'
+        @((Get-PraPathExposure -Path $folder -CurrentSid $script:Me).Write).Count | Should -Be 0
+        $other = & $script:NewFolder 'accepted'
+        & $script:AddAce $other 'S-1-5-32-550' 'Modify'
+        @((Get-PraPathExposure -Path $other -CurrentSid $script:Me).Write).Count | Should -Be 1
+        @((Get-PraPathExposure -Path $other -CurrentSid $script:Me -Accepted @('s-1-5-32-550')).Write).Count | Should -Be 0
+    }
+    It 'checks every location, only warns about the folders of PowerShell and of the modules, and works the same under a French culture' {
+        $before = [Threading.Thread]::CurrentThread.CurrentCulture
+        try {
+            [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('fr-FR')
+            $package = & $script:NewFolder 'pkg'
+            foreach ($name in 'module', 'config') { $null = New-Item -ItemType Directory -Path (Join-Path $package $name) -Force }
+            $backups = Join-Path $package 'Backups'
+            Initialize-PraPrivateFolder -Path $backups
+            $inbox = Join-Path $backups 'Inbox'; $null = New-Item -ItemType Directory -Path $inbox -Force
+            & $script:AddAce $inbox 'S-1-5-32-545' 'Modify'
+            $moduleFolder = & $script:NewFolder 'mod'; & $script:AddAce $moduleFolder 'S-1-1-0' 'Modify'
+            $powerShellFolder = & $script:NewFolder 'pshome'; & $script:AddAce $powerShellFolder 'S-1-1-0' 'Modify'
+            $config = @{ Storage = @{ BackupFolder = $backups }; Logging = @{ Folder = (Join-Path $package 'logs') }; Report = @{ Folder = (Join-Path $package 'reports') }; Security = @{ AcceptedWriterSids = @() } }
+            $installed = @([pscustomobject]@{ Name = 'ExchangeOnlineManagement'; Version = [version]'3.10.1'; ModuleBase = $moduleFolder })
+            $exposure = Get-PraFolderExposure -Root $package -Config $config -Available $installed -CurrentSid $script:Me -PowerShellHome $powerShellFolder
+            $exposure.Checked | Should -BeGreaterThan 4
+            $roles = @($exposure.Findings | ForEach-Object { $_.Role + ':' + $_.Class + ':' + $_.Kind })
+            $roles | Should -Contain 'Inbox folder:Data:Write'
+            $roles | Should -Contain 'PowerShell module ExchangeOnlineManagement:Module:Write'
+            $roles | Should -Contain 'PowerShell folder:Module:Write'
+            @($exposure.Blocking | ForEach-Object { $_.Role }) | Should -Be @('Inbox folder')
+            $exposure.Blocking[0].Sids | Should -Contain 'S-1-5-32-545'
+        }
+        finally { [Threading.Thread]::CurrentThread.CurrentCulture = $before }
+    }
+    It 'reports a data folder that other accounts can read, and not a package folder that they can only read' {
+        $package = & $script:NewFolder 'readers'
+        $backups = Join-Path $package 'Backups'
+        $null = New-Item -ItemType Directory -Path $backups -Force
+        & $script:AddAce $backups 'S-1-5-11' 'ReadAndExecute'
+        & $script:AddAce $package 'S-1-5-11' 'ReadAndExecute'
+        $config = @{ Storage = @{ BackupFolder = $backups }; Logging = @{ Folder = (Join-Path $package 'logs') }; Report = @{ Folder = (Join-Path $package 'reports') }; Security = @{ AcceptedWriterSids = @() } }
+        $exposure = Get-PraFolderExposure -Root $package -Config $config -Available @() -CurrentSid $script:Me -PowerShellHome (Join-Path $package 'none')
+        @($exposure.Findings | Where-Object { $_.Kind -ceq 'Read' } | ForEach-Object { $_.Role }) | Should -Be @('backup folder')
+        @($exposure.Findings | Where-Object { $_.Kind -ceq 'Write' }).Count | Should -Be 0
+    }
+    It 'raises ONE warning with the first fix, writes every finding to the log, changes nothing and leaves the exit code alone' {
+        $folder = & $script:NewFolder 'warn'; & $script:AddAce $folder 'S-1-5-32-545' 'Modify'
+        $other = & $script:NewFolder 'warn2'; & $script:AddAce $other 'S-1-1-0' 'Modify'
+        $before = (Get-Acl -LiteralPath $folder).Sddl
+        $findings = @(
+            [pscustomobject]@{ Role = 'package folder'; Path = $folder; Class = 'Package'; Kind = 'Write'; Sids = [string[]]@('S-1-5-32-545'); Names = [string[]]@('Users'); Inherited = $false; Fix = (Get-PraExposureFix -Path $folder -Sid @('S-1-5-32-545') -Inherited $false) }
+            [pscustomobject]@{ Role = 'log folder'; Path = $other; Class = 'Data'; Kind = 'Write'; Sids = [string[]]@('S-1-1-0'); Names = [string[]]@('Everyone'); Inherited = $false; Fix = (Get-PraExposureFix -Path $other -Sid @('S-1-1-0') -Inherited $false) }
+        )
+        $result = [pscustomobject]@{ Findings = $findings; NotAssessed = [string[]]@(); Checked = 2; Blocking = $findings }
+        $log = Join-Path $global:PraGate.Root ('exposure-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.log')
+        $context = & $script:NewRunContext $log
+        Write-PraFolderExposure -Context $context -Result $result 6>$null
+        $context.Warnings | Should -Be 1
+        $context.Issues.Count | Should -Be 0
+        $message = [string]$context.WarningList[0].Message
+        $message | Should -BeLike '*Folder permissions: 2 location(s) can be changed*package folder*S-1-5-32-545 (Users)*'
+        $message | Should -BeLike ('*icacls "{0}" /remove:g *S-1-5-32-545*' -f $folder)
+        $message | Should -BeLike '*no right was changed*Security.AcceptedWriterSids*'
+        $text = [IO.File]::ReadAllText($log)
+        ([regex]::Matches($text, 'FOLDER EXPOSURE \|')).Count | Should -Be 2
+        (Get-Acl -LiteralPath $folder).Sddl | Should -BeExactly $before
+        $refusal = Format-PraExposureRefusal -Result $result
+        $refusal | Should -BeLike 'Security.RequireProtectedFolders is on and 2 location(s) are not protected*Nothing was written*/remove:g *S-1-5-32-545*'
+    }
+    It 'says once that a network share is not assessed from here' {
+        $result = [pscustomobject]@{ Findings = @(); NotAssessed = [string[]]@('backup folder \\files.contoso.invalid\pra: share ACL not assessable from here'); Checked = 1; Blocking = @() }
+        $context = & $script:NewRunContext ''
+        Write-PraFolderExposure -Context $context -Result $result 6>$null
+        $context.Warnings | Should -Be 0
+        $context.Issues.Count | Should -Be 0
+    }
+}
+
+Describe 'Release 3.3.0 - the Inbox folder is created private when it is missing and an existing one is left as it is (production Common module, synthetic folders)' -Tag 'Release330B' {
+    BeforeAll { Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global }
+    It 'creates Backups and Backups\Inbox with the private ACL of the backups, and does nothing the second time' {
+        $backups = Join-Path $global:PraGate.Root ('inbox-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '\Backups')
+        $context = @{ BackupFolder = $backups; Warnings = 0; Issues = (New-Object 'Collections.Generic.List[object]'); LogFile = '' }
+        (Initialize-PraInboxFolder -Context $context) | Should -BeTrue
+        foreach ($folder in @($backups, (Join-Path $backups 'Inbox'))) {
+            $security = [IO.FileSystemAclExtensions]::GetAccessControl((New-Object IO.DirectoryInfo $folder))
+            $security.AreAccessRulesProtected | Should -BeTrue -Because $folder
+            @($security.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique).Count | Should -BeLessOrEqual 3
+        }
+        (Initialize-PraInboxFolder -Context $context) | Should -BeFalse
+    }
+    It 'leaves an Inbox that exists exactly as it is' {
+        $backups = Join-Path $global:PraGate.Root ('inbox-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $inbox = Join-Path $backups 'Inbox'
+        $null = New-Item -ItemType Directory -Path $inbox -Force
+        $before = (Get-Acl -LiteralPath $inbox).Sddl
+        $context = @{ BackupFolder = $backups; Warnings = 0; Issues = (New-Object 'Collections.Generic.List[object]'); LogFile = '' }
+        (Initialize-PraInboxFolder -Context $context) | Should -BeFalse
+        (Get-Acl -LiteralPath $inbox).Sddl | Should -BeExactly $before
+    }
+    It 'warns and goes on when the folder cannot be created' {
+        $file = Join-Path $global:PraGate.Root ('inbox-file-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        [IO.File]::WriteAllText($file, 'x')
+        $context = @{ BackupFolder = $file; Warnings = 0; Issues = (New-Object 'Collections.Generic.List[object]'); LogFile = '' }
+        (Initialize-PraInboxFolder -Context $context 6>$null) | Should -BeFalse
+        $context.Warnings | Should -Be 1
+        $context.Issues.Count | Should -Be 0
+        [string]$context.WarningList[0].Message | Should -BeLike '*cannot be created*Create it yourself*'
+    }
+}
+
+Describe 'Release 3.3.0 - what this run will use, with the source of each value (production Common module)' -Tag 'Release330B' {
+    BeforeAll {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        Register-PraTestProxy PRA.Common 'Get-PraRunSetting'
+        $script:Config = {
+            param([string]$Body)
+            $path = Join-Path $global:PraGate.Root ('use-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.psd1')
+            [IO.File]::WriteAllText($path, "@{ Scope = @{ Mode = 'OU'; SearchBase = 'OU=Wave1,DC=contoso,DC=invalid' }`n $(if ($Body -notmatch 'Licensing') { 'Licensing = @{ Enabled = $false }; ' }) $Body }", (New-Object Text.UTF8Encoding($true)))
+            Import-PraConfiguration -Path $path -Root $global:PraGate.Package
+        }
+    }
+    It 'lists the values that steer a privileged action, each with its source' {
+        $config = & $script:Config "Licensing = @{ Enabled = `$true; GroupDN = 'CN=Licence,OU=Groups,DC=contoso,DC=invalid' }; SharedMailbox = @{ PermissionSource = 'None'; ExcludeTrusteeSamAccountNames = @('Administrateur') }; DomainController = 'dc1.contoso.invalid'"
+        $rows = @(Get-PraRunSetting -Config $config -Source @{ 'Scope.Mode' = 'command line'; 'Scope.SearchBase' = 'command line'; 'DomainController' = 'console' } -BaseConfigPath 'C:\Synthetic\base.psd1')
+        $byName = @{}; foreach ($row in $rows) { $byName[$row.Name] = $row }
+        foreach ($name in 'Configuration file', 'Base configuration file', 'Environment', 'Domain controller', 'Mailbox scope', 'Licence group', 'Permission source', 'Trustee exclusions', 'Identity check', 'Retention check before a Recover', 'Retention proof age limit', 'Entra Connect', 'Tenant', 'Application', 'Backup folder', 'Log folder', 'Report folder', 'Protected folders required') {
+            $byName.ContainsKey($name) | Should -BeTrue -Because $name
+        }
+        $byName['Mailbox scope'].Value | Should -BeExactly 'OU OU=Wave1,DC=contoso,DC=invalid'
+        $byName['Mailbox scope'].Source | Should -BeExactly 'command line'
+        $byName['Domain controller'].Value | Should -BeExactly 'dc1.contoso.invalid'
+        $byName['Domain controller'].Source | Should -BeExactly 'console'
+        $byName['Licence group'].Value | Should -BeExactly 'CN=Licence,OU=Groups,DC=contoso,DC=invalid'
+        $byName['Licence group'].Source | Should -BeExactly 'configuration file'
+        $byName['Trustee exclusions'].Value | Should -BeExactly 'Administrateur'
+        $byName['Retention check before a Recover'].Value | Should -BeExactly 'on'
+        $byName['Application'].Value | Should -BeExactly 'interactive sign-in'
+        $byName['Protected folders required'].Value | Should -BeExactly 'off'
+    }
+    It 'shows the application of a certificate sign-in without the thumbprint, and neutralises a control character in a value' {
+        $config = & $script:Config "Cloud = @{ TenantId = '11111111-2222-3333-4444-555555555555'; Organization = 'contoso.onmicrosoft.com'; AppId = '22222222-3333-4444-5555-666666666666'; CertificateThumbprint = 'ABCDEF0123456789ABCDEF0123456789ABCDEF01' }"
+        $config.Environment = "PROD$([char]27)[31m"
+        $rows = @(Get-PraRunSetting -Config $config)
+        (@($rows | ForEach-Object { $_.Value }) -join ' | ') | Should -Not -BeLike '*ABCDEF0123456789*'
+        ($rows | Where-Object Name -ceq 'Application').Value | Should -BeExactly 'certificate sign-in, application 22222222-3333-4444-5555-666666666666'
+        ($rows | Where-Object Name -ceq 'Environment').Value | Should -BeExactly 'PROD<0x1B>[31m'
+    }
+    It 'shows the block once per run, keeps it for the report header, and -Silent only keeps it' {
+        $config = & $script:Config ''
+        $context = @{ StepIndex = 0; StepTotal = 4; Issues = (New-Object 'Collections.Generic.List[object]'); Warnings = 0; LogFile = ''; Config = $config }
+        Write-PraRunSetting -Context $context -Silent 6>&1 | Should -BeNullOrEmpty
+        @($context.RunSettings).Count | Should -BeGreaterThan 10
+        $first = @(Write-PraRunSetting -Context $context 6>&1 | ForEach-Object { [string]$_ })
+        ($first -join "`n") | Should -BeLike '*What this run will use:*Mailbox scope*'
+        @(Write-PraRunSetting -Context $context 6>&1).Count | Should -Be 0
+        $context.RunSettings[0] | Should -BeLike 'Configuration file: *'
+    }
+}
+
+Describe 'Release 3.3.0 - control characters reach neither the console nor the log, a spreadsheet formula is neutralised after leading spaces (production Common module)' -Tag 'Release330B' {
+    BeforeAll { Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global; Register-PraTestProxy PRA.Common 'ConvertTo-PraSafeText' }
+    It 'replaces every control character but the tab, line breaks included, by a visible placeholder, and leaves printable text alone' {
+        (ConvertTo-PraSafeText "a$([char]27)[31mb") | Should -BeExactly 'a<0x1B>[31mb'
+        (ConvertTo-PraSafeText "bell$([char]7) null$([char]0) back$([char]8) del$([char]0x7F) cr`r lf`n c1$([char]0x85) rlo$([char]0x202E)") | Should -BeExactly 'bell<0x07> null<0x00> back<0x08> del<0x7F> cr<0x0D> lf<0x0A> c1<0x85> rlo<0x202E>'
+        (ConvertTo-PraSafeText "tab`tline`nfeed") | Should -BeExactly "tab`tline<0x0A>feed"
+        (ConvertTo-PraSafeText ('Jos' + [char]0xE9 + ' O''Brien <b> & "x"')) | Should -Not -BeLike '*<0x*'
+        (ConvertTo-PraSafeText "caf$([char]0xE9) $([char]0x4E2D)$([char]0x6587)") | Should -BeExactly "caf$([char]0xE9) $([char]0x4E2D)$([char]0x6587)"
+        (ConvertTo-PraSafeText $null) | Should -BeExactly ''
+    }
+    It 'writes the placeholder on the console and in the log for a text from the directory, and never an escape sequence' {
+        $log = Join-Path $global:PraGate.Root ('safe-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.log')
+        $context = @{ StepIndex = 0; StepTotal = 4; Issues = (New-Object 'Collections.Generic.List[object]'); Warnings = 0; LogFile = $log; Action = 'Convert'; CurrentPhase = '' }
+        $hostile = "Display$([char]27)[2J name$([char]7)"
+        $output = @(Write-PraItem -Context $context -Status Warn -Text $hostile 6>&1 | ForEach-Object { [string]$_ })
+        ($output -join '') | Should -Match ([regex]::Escape('Display<0x1B>[2J name<0x07>'))
+        ($output -join '').Contains([string][char]27) | Should -BeFalse
+        $output2 = @(Write-PraLog -Context $context -Message $hostile -Level Info 6>&1 | ForEach-Object { [string]$_ })
+        ($output2 -join '').Contains([string][char]27) | Should -BeFalse
+        $text = [IO.File]::ReadAllText($log)
+        $text.Contains([string][char]27) | Should -BeFalse
+        $text | Should -Match ([regex]::Escape('Display<0x1B>[2J name<0x07>'))
+    }
+    It 'adds the apostrophe after leading whitespace in the CSV of a run and in the global CSV, and leaves other text alone' {
+        $path = Join-Path $global:PraGate.Root ('csv-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.csv')
+        $rows = New-Object 'Collections.Generic.List[string[]]'
+        $rows.Add([string[]]@('=cmd', ' +1', "  `t@sum", 'a =b', ' text', '"quoted"'))
+        InModuleScope PRA.Common -Parameters @{ Path = $path; Rows = $rows } { param($Path, $Rows) Write-PraCsvFile -Path $Path -Fields @('A', 'B', 'C', 'D', 'E', 'F') -Rows $Rows }
+        $line = @([IO.File]::ReadAllLines($path))[1]
+        $line | Should -BeExactly "`"'=cmd`";`"' +1`";`"'  `t@sum`";`"a =b`";`" text`";`"`"`"quoted`"`"`""
+    }
+}
+
+Describe 'Release 3.3.0 - the shipped report pages guard a spreadsheet formula after leading whitespace, and the report footer and header carry the runtime and the settings (runtime files)' -Tag 'Release330B' {
+    It 'has the same guard in both report templates as in the CSV writers' {
+        foreach ($name in 'Report.template.html', 'GlobalReport.template.html') {
+            [IO.File]::ReadAllText((Join-Path $global:PraGate.Package ('templates\' + $name))) | Should -Match ([regex]::Escape('if (/^(?:[=+\-@\t\r]|\s+[=+\-@])/.test(s)) s = "''" + s;'))
+        }
+        [IO.File]::ReadAllText((Join-Path $global:PraGate.Package 'templates\Report.template.html')) | Should -Match '\{\{RUNTIME\}\}</footer>'
+    }
+}
+
+Describe 'Release 3.3.0 - a built-in account that the exclusion list does not name is a warning, the plan is unchanged (production Directory module)' -Tag 'Release330B' {
+    BeforeAll {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Directory.psm1') -Force -Global
+    }
+    It 'warns once per account for the RID <Rid> that the list of names does not catch, and not for an account the list names in any letter case' -ForEach @(
+        @{ Rid = 500; Name = 'Administrateur'; Excluded = @('Administrator'); Expect = 1 }
+        @{ Rid = 500; Name = 'Administrateur'; Excluded = @('ADMINISTRATEUR'); Expect = 0 }
+        @{ Rid = 516; Name = 'Domain Controllers'; Excluded = @(); Expect = 1 }
+        @{ Rid = 521; Name = 'Read-only Domain Controllers'; Excluded = @(); Expect = 1 }
+        @{ Rid = 527; Name = 'Enterprise Key Admins'; Excluded = @(); Expect = 1 }
+        @{ Rid = 1105; Name = 'user1'; Excluded = @(); Expect = 0 }
+        @{ Rid = 501; Name = 'Guest'; Excluded = @(); Expect = 0 }
+    ) {
+        $context = @{ Warnings = 0; Issues = (New-Object 'Collections.Generic.List[object]'); LogFile = ''; Config = @{ SharedMailbox = @{ ExcludeTrusteeSamAccountNames = $Excluded } } }
+        $sid = New-Object Security.Principal.SecurityIdentifier ('S-1-5-21-111-222-333-' + $Rid)
+        $object = [pscustomobject]@{ sAMAccountName = $Name; objectClass = 'user' }
+        InModuleScope PRA.Directory -Parameters @{ Context = $context; Sid = $sid; Object = $object } { param($Context, $Sid, $Object) Write-PraTrusteeRidWarning -Context $Context -Sid $Sid -Object $Object 6>$null; Write-PraTrusteeRidWarning -Context $Context -Sid $Sid -Object $Object 6>$null }
+        $context.Warnings | Should -Be $Expect
+        $context.Issues.Count | Should -Be 0
+        if ($Expect) { [string]$context.WarningList[0].Message | Should -BeLike ('*is a built-in account of the domain*' + $Name + '*The plan is unchanged.') }
+    }
+    It 'never warns for a well-known group of another domain-independent SID' {
+        $context = @{ Warnings = 0; Issues = (New-Object 'Collections.Generic.List[object]'); LogFile = ''; Config = @{ SharedMailbox = @{ ExcludeTrusteeSamAccountNames = @() } } }
+        InModuleScope PRA.Directory -Parameters @{ Context = $context } { param($Context) Write-PraTrusteeRidWarning -Context $Context -Sid (New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544') -Object ([pscustomobject]@{ sAMAccountName = 'Administrators' }) 6>$null }
+        $context.Warnings | Should -Be 0
+    }
+}
+
+Describe 'Release 3.3.0 - the application certificate: a key that can be exported, or a key file open to other accounts, is one warning (production Common module, synthetic certificates)' -Tag 'Release330B' {
+    BeforeAll {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        Register-PraTestProxy PRA.Common 'Get-PraCertificateKeyExposure'
+        $script:NewCertificate = {
+            # A self-signed certificate made with .NET only (no PKI module), imported into CurrentUser\My with a persisted key that can be exported or not.
+            param([string]$Policy)
+            $rsa = [Security.Cryptography.RSA]::Create(2048)
+            try {
+                $request = New-Object Security.Cryptography.X509Certificates.CertificateRequest(('CN=SYNTHETIC-PRA-' + [guid]::NewGuid().ToString('N').Substring(0, 8)), $rsa, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+                $ephemeral = $request.CreateSelfSigned([DateTimeOffset]::UtcNow.AddMinutes(-5), [DateTimeOffset]::UtcNow.AddDays(2))
+                $pfx = $ephemeral.Export([Security.Cryptography.X509Certificates.X509ContentType]::Pfx, 'synthetic')
+                $ephemeral.Dispose()
+            }
+            finally { $rsa.Dispose() }
+            $flags = [Security.Cryptography.X509Certificates.X509KeyStorageFlags]'UserKeySet,PersistKeySet'
+            if ($Policy -ceq 'Exportable') { $flags = $flags -bor [Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable }
+            $certificate = New-Object Security.Cryptography.X509Certificates.X509Certificate2($pfx, 'synthetic', $flags)
+            $store = New-Object Security.Cryptography.X509Certificates.X509Store('My', 'CurrentUser')
+            try { $store.Open('ReadWrite'); $store.Add($certificate) } finally { $store.Dispose() }
+            $certificate
+        }
+    }
+    It 'finds an exportable key and a key that cannot be exported, and nothing for a thumbprint that is not in the store' {
+        $created = @()
+        try {
+            $exportable = & $script:NewCertificate 'Exportable'; $created += $exportable
+            $fixed = & $script:NewCertificate 'NonExportable'; $created += $fixed
+            (Get-PraCertificateKeyExposure -Thumbprint $exportable.Thumbprint).Exportable | Should -BeTrue
+            (Get-PraCertificateKeyExposure -Thumbprint $fixed.Thumbprint.ToLowerInvariant()).Exportable | Should -BeFalse
+            (Get-PraCertificateKeyExposure -Thumbprint $fixed.Thumbprint).Found | Should -BeTrue
+            (Get-PraCertificateKeyExposure -Thumbprint ('0' * 40)).Found | Should -BeFalse
+            $everyone = @([pscustomobject]@{ Sid = 'S-1-1-0'; Allow = $true; Rights = 1; Inherited = $false; InheritOnly = $false }, [pscustomobject]@{ Sid = 'S-1-5-18'; Allow = $true; Rights = 1; Inherited = $false; InheritOnly = $false })
+            $exposure = Get-PraCertificateKeyExposure -Thumbprint $fixed.Thumbprint -ReadAcl ({ param($p) $everyone }.GetNewClosure())
+            if ($exposure.KeyFile) { @($exposure.Sids) | Should -Be @('S-1-1-0') }
+        }
+        finally { foreach ($certificate in $created) { Remove-Item -LiteralPath ('Cert:\CurrentUser\My\' + $certificate.Thumbprint) -Force -ErrorAction SilentlyContinue } }
+    }
+    It 'raises one warning for an exportable key, with the way to create the certificate again, and none for a missing certificate' {
+        $created = @()
+        try {
+            $exportable = & $script:NewCertificate 'Exportable'; $created += $exportable
+            $context = @{ StepIndex = 0; StepTotal = 4; Issues = (New-Object 'Collections.Generic.List[object]'); Warnings = 0; LogFile = ''; Action = 'Convert'; CurrentPhase = '' }
+            Write-PraCertificateWarning -Context $context -Thumbprint $exportable.Thumbprint 6>$null
+            $context.Warnings | Should -Be 1
+            [string]$context.WarningList[0].Message | Should -BeLike '*can be exported*-KeyExportPolicy NonExportable*'
+            $none = @{ StepIndex = 0; StepTotal = 4; Issues = (New-Object 'Collections.Generic.List[object]'); Warnings = 0; LogFile = ''; Action = 'Convert'; CurrentPhase = '' }
+            Write-PraCertificateWarning -Context $none -Thumbprint ('0' * 40) 6>$null
+            $none.Warnings | Should -Be 0
+        }
+        finally { foreach ($certificate in $created) { Remove-Item -LiteralPath ('Cert:\CurrentUser\My\' + $certificate.Thumbprint) -Force -ErrorAction SilentlyContinue } }
+    }
+}
+
+Describe 'Release 3.3.0 - the entry script: folder exposure, the Inbox folder and the block of settings (real main, synthetic AD and cloud barrier)' -Tag 'Release330B' {
+    BeforeAll {
+        $script:Expose = {
+            param($Runtime)
+            # The folders of the run keep only the trusted accounts (the ACL of the temporary folder of a computer can hold other accounts), then the backup folder is opened to Users.
+            $private = New-Object Security.AccessControl.DirectorySecurity
+            $private.SetAccessRuleProtection($true, $false)
+            foreach ($sid in @([Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-18', 'S-1-5-32-544')) {
+                $null = $private.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier($sid)), [Security.AccessControl.FileSystemRights]::FullControl, ([Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'), [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow)))
+            }
+            [IO.FileSystemAclExtensions]::SetAccessControl((New-Object IO.DirectoryInfo $Runtime.Root), $private)
+            $folder = $Runtime.State.BackupFolder
+            $null = New-Item -ItemType Directory -Path $folder -Force
+            $info = New-Object IO.DirectoryInfo $folder
+            $acl = [IO.FileSystemAclExtensions]::GetAccessControl($info)
+            $null = $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier('S-1-5-32-545')), [Security.AccessControl.FileSystemRights]::Modify, ([Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'), [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow)))
+            [IO.FileSystemAclExtensions]::SetAccessControl($info, $acl)
+        }
+        $script:Require = { param($Runtime) Set-GateConfigText $Runtime { param($text) $text.Replace("Execution=@{Phase='Both'}", "Execution=@{Phase='Both'}`n Security=@{RequireProtectedFolders=`$true}") } }
+    }
+    It 'warns once with the fix, shows what the run will use with its sources, and creates nothing in a Preview' {
+        $runtime = New-GateRuntime -Name 'b-exposure-preview'
+        & $script:Expose $runtime
+        $result = Invoke-GateProcess $runtime @{ Action = 'Convert'; Phase = 'AD'; Mode = 'Preview'; ConfigPath = $runtime.ConfigPath; SearchBase = 'OU=Gate,DC=gate,DC=invalid' } -TimeoutSeconds 120
+        $result.ExitCode | Should -BeIn @(0, 2)
+        $result.Output | Should -BeLike '*Folder permissions:*backup folder*S-1-5-32-545 (Users)*/remove:g *S-1-5-32-545*'
+        $result.Output | Should -BeLike '*What this run will use:*'
+        $result.Output | Should -Match 'Mailbox scope\s+OU OU=Gate,DC=gate,DC=invalid\s+\[command line\]'
+        $result.Output | Should -Match 'Environment\s+\S+\s+\[configuration file\]'
+        Test-Path -LiteralPath (Join-Path $runtime.State.BackupFolder 'Inbox') | Should -BeFalse
+        @(Get-GateWrites $runtime).Count | Should -Be 0
+    }
+    It 'creates the Inbox folder private in an Apply, goes on with the warning when the option is off, and records the runtime in the log' {
+        $runtime = New-GateRuntime -Name 'b-exposure-apply'
+        & $script:Expose $runtime
+        $result = Invoke-GateProcess $runtime @{ Action = 'Convert'; Phase = 'AD'; Mode = 'Apply'; Force = $true; ConfigPath = $runtime.ConfigPath } -TimeoutSeconds 120
+        $result.ExitCode | Should -BeIn @(0, 2)
+        @(Get-GateWrites $runtime).Count | Should -BeGreaterThan 0
+        $inbox = Join-Path $runtime.State.BackupFolder 'Inbox'
+        Test-Path -LiteralPath $inbox -PathType Container | Should -BeTrue
+        [IO.FileSystemAclExtensions]::GetAccessControl((New-Object IO.DirectoryInfo $inbox)).AreAccessRulesProtected | Should -BeTrue
+        $result.Output | Should -BeLike '*Folder permissions:*'
+        $logText = [IO.File]::ReadAllText([string]$result.MainResult.LogFile)
+        $logText | Should -Match 'Runtime: PowerShell \d+\.\d+\.\d+ \('
+        $logText | Should -Match 'FOLDER EXPOSURE \| changeable by backup folder'
+        $htmlPath = [string]$result.MainResult.HtmlReport
+        [IO.File]::ReadAllText($htmlPath) | Should -Match 'PowerShell \d+\.\d+\.\d+ \(.+?\)'
+    }
+    It 'with Security.RequireProtectedFolders, a Preview says that an Apply would stop and an Apply stops before it writes anything, with the fix' {
+        $runtime = New-GateRuntime -Name 'b-exposure-require'
+        & $script:Expose $runtime
+        & $script:Require $runtime
+        $preview = Invoke-GateProcess $runtime @{ Action = 'Convert'; Phase = 'AD'; Mode = 'Preview'; ConfigPath = $runtime.ConfigPath } -TimeoutSeconds 120
+        $preview.ExitCode | Should -BeIn @(0, 2)
+        $preview.Output | Should -BeLike '*an Apply of this run would stop before it writes anything*'
+        @(Get-GateWrites $runtime).Count | Should -Be 0
+        $apply = Invoke-GateProcess $runtime @{ Action = 'Convert'; Phase = 'AD'; Mode = 'Apply'; Force = $true; ConfigPath = $runtime.ConfigPath } -TimeoutSeconds 120
+        $apply.ExitCode | Should -Be 1
+        @(Get-GateWrites $runtime).Count | Should -Be 0
+        Test-Path -LiteralPath (Join-Path $runtime.State.BackupFolder 'Inbox') | Should -BeFalse -Because 'the check comes before the first folder the run creates'
+        $apply.Output | Should -BeLike '*Security.RequireProtectedFolders is on and*not protected*Nothing was written*icacls*/remove:g *S-1-5-32-545*'
+        $apply.Output | Should -BeLike '*then start the same command again*'
+        @(Get-ChildItem -LiteralPath $runtime.State.BackupFolder -Filter 'Convert-*.json' -Recurse -ErrorAction SilentlyContinue).Count | Should -Be 0
+    }
+}
+
+Describe 'Release 3.3.0 - the generated folders of the package are found in any letter case, and the Active Directory calls name their module (production Common and Directory modules, runtime files)' -Tag 'Release330B' {
+    BeforeAll { Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global; Register-PraTestProxy PRA.Common 'Assert-PraOutputFolder' }
+    It 'accepts an existing backup folder written backups, LOGS or Reports at the root of the package, and still refuses another folder of the package' -ForEach @(
+        @{ Folder = 'backups'; Name = 'Storage.BackupFolder'; Canonical = 'Backups' }
+        @{ Folder = 'LOGS'; Name = 'Logging.Folder'; Canonical = 'logs' }
+        @{ Folder = 'Reports'; Name = 'Report.Folder'; Canonical = 'reports' }
+    ) {
+        $root = Join-Path $global:PraGate.Root ('case-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $null = New-Item -ItemType Directory -Path (Join-Path $root $Folder) -Force
+        $returned = Assert-PraOutputFolder -Path (Join-Path $root $Folder) -Name $Name -Canonical $Canonical -Root $root
+        $returned | Should -BeExactly (Join-Path (Get-PraPhysicalPath $root) $Folder)
+        $null = New-Item -ItemType Directory -Path (Join-Path $root 'Other') -Force
+        { Assert-PraOutputFolder -Path (Join-Path $root 'Other') -Name $Name -Canonical $Canonical -Root $root } | Should -Throw '*is not the*folder*'
+    }
+    It 'calls every Active Directory cmdlet with the name of its module, so that a function or an alias of the same name cannot answer' {
+        $cmdlets = 'Get-ADDomainController', 'Get-ADRootDSE', 'Get-ADUser', 'Get-ADGroup', 'Get-ADGroupMember', 'Get-ADObject', 'Get-ADOrganizationalUnit', 'Set-ADUser', 'Add-ADGroupMember', 'Remove-ADGroupMember', 'Sync-ADObject'
+        foreach ($relative in 'module\PRA.Directory.psm1', 'module\PRA.Gui.Directory.ps1', 'module\PRA.Backup.psm1', 'module\PRA.Common.psm1', 'module\PRA.Gui.psm1', 'Invoke-PraRemoteMailbox.ps1') {
+            $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $global:PraGate.Package $relative), [ref]$null, [ref]$null)
+            $calls = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { [string]$_.GetCommandName() } | Where-Object { $_ })
+            foreach ($cmdlet in $cmdlets) { @($calls | Where-Object { $_ -ceq $cmdlet }).Count | Should -Be 0 -Because ($relative + ' calls ' + $cmdlet + ' without its module') }
+        }
+        $directory = [IO.File]::ReadAllText((Join-Path $global:PraGate.Package 'module\PRA.Directory.psm1'))
+        ([regex]::Matches($directory, 'ActiveDirectory\\(Get|Set|Add|Remove|Sync)-AD\w+')).Count | Should -BeGreaterThan 20
+    }
+}
+
+Describe 'Release 3.3.0 - the folder check reads the owner, takes a Deny entry off only when it comes first, quotes a drive root, looks at the newest Finalize folders and at the base configuration file (production Common module, synthetic ACLs)' -Tag 'Release330B' {
+    BeforeAll {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        Register-PraTestProxy PRA.Common 'Get-PraPathExposure', 'Get-PraExposureFix', 'Get-PraRefusedReparseTag'
+        $script:Me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $script:Rule = { param([string]$Sid, [int64]$Rights, [bool]$Allow = $true, [bool]$Inherited = $false) [pscustomobject]@{ Sid = $Sid; Allow = $Allow; Rights = $Rights; Inherited = $Inherited; InheritOnly = $false } }
+        $script:Path = Join-Path $global:PraGate.Root 'order'
+    }
+    It 'reports an owner outside the trusted set with the command that gives the folder to Administrators, unless an OWNER RIGHTS entry limits it or the SID is accepted' {
+        $rules = @(& $script:Rule 'S-1-5-18' 0x1F01FF)
+        $stranger = 'S-1-5-21-1-2-3-1105'
+        $owner = { param($path) 'S-1-5-21-1-2-3-1105' }
+        $found = Get-PraPathExposure -Path $script:Path -CurrentSid $script:Me -ReadAcl ({ param($p) $rules }.GetNewClosure()) -ReadOwner $owner
+        @($found.Write | ForEach-Object { $_.Sid + ':' + $_.Owner }) | Should -Be @($stranger + ':True')
+        (Get-PraExposureFix -Path $script:Path -Sid @($stranger) -Inherited $false -OwnerSid @($stranger)) | Should -BeLike '*/remove:g *S-1-5-21-1-2-3-1105 && icacls "*" /setowner *S-1-5-32-544'
+        $limited = @($rules + (& $script:Rule 'S-1-3-4' 0x20000))
+        @((Get-PraPathExposure -Path $script:Path -CurrentSid $script:Me -ReadAcl ({ param($p) $limited }.GetNewClosure()) -ReadOwner $owner).Write).Count | Should -Be 0
+        @((Get-PraPathExposure -Path $script:Path -CurrentSid $script:Me -ReadAcl ({ param($p) $rules }.GetNewClosure()) -ReadOwner $owner -Accepted @('s-1-5-21-1-2-3-1105')).Write).Count | Should -Be 0
+        @((Get-PraPathExposure -Path $script:Path -CurrentSid $script:Me -ReadAcl ({ param($p) $rules }.GetNewClosure()) -ReadOwner { param($path) 'S-1-5-32-544' }).Write).Count | Should -Be 0
+        $withEntry = @($rules + (& $script:Rule $stranger 0x1F01FF))
+        @((Get-PraPathExposure -Path $script:Path -CurrentSid $script:Me -ReadAcl ({ param($p) $withEntry }.GetNewClosure()) -ReadOwner $owner).Write).Count | Should -Be 1
+    }
+    It 'subtracts a Deny entry only from the Allow entries that come after it: <Name>' -ForEach @(
+        @{ Name = 'an explicit Deny, then an explicit Allow'; Flagged = $false; Entries = @(@('S-1-5-32-550', 0x1F01FF, $false, $false), @('S-1-5-32-550', 0x1F01FF, $true, $false)) }
+        @{ Name = 'an explicit Allow, then an inherited Deny'; Flagged = $true; Entries = @(@('S-1-5-32-550', 0x1F01FF, $true, $false), @('S-1-5-32-550', 0x1F01FF, $false, $true)) }
+        @{ Name = 'an inherited Deny, then an inherited Allow'; Flagged = $false; Entries = @(@('S-1-5-32-550', 0x1F01FF, $false, $true), @('S-1-5-32-550', 0x1F01FF, $true, $true)) }
+        @{ Name = 'an Allow, then a Deny of the same level'; Flagged = $true; Entries = @(@('S-1-5-32-550', 0x1F01FF, $true, $true), @('S-1-5-32-550', 0x1F01FF, $false, $true)) }
+        @{ Name = 'a Deny of another SID'; Flagged = $true; Entries = @(@('S-1-5-32-551', 0x1F01FF, $false, $false), @('S-1-5-32-550', 0x1F01FF, $true, $false)) }
+    ) {
+        $rules = @(foreach ($entry in $Entries) { & $script:Rule $entry[0] ([int64]$entry[1]) $entry[2] $entry[3] })
+        $found = Get-PraPathExposure -Path $script:Path -CurrentSid $script:Me -ReadAcl ({ param($p) $rules }.GetNewClosure()) -ReadOwner { param($path) 'S-1-5-32-544' }
+        (@($found.Write).Count -gt 0) | Should -Be $Flagged
+    }
+    It 'writes a drive root and a path that ends in a backslash so that the closing quote is not escaped' {
+        (Get-PraExposureFix -Path 'D:\' -Sid @('S-1-1-0') -Inherited $false) | Should -BeExactly 'icacls "D:\\" /remove:g *S-1-1-0'
+        (Get-PraExposureFix -Path 'D:\PRA\Backups' -Sid @('S-1-1-0') -Inherited $false) | Should -BeExactly 'icacls "D:\PRA\Backups" /remove:g *S-1-1-0'
+    }
+    It 'checks the 50 newest Finalize folders, and the base configuration file wherever it is' {
+        $package = Join-Path $global:PraGate.Root ('fin-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $backups = Join-Path $package 'Backups'
+        $null = New-Item -ItemType Directory -Path $backups -Force
+        for ($i = 0; $i -lt 52; $i++) {
+            $folder = Join-Path $backups ('Finalize-' + $i.ToString('00'))
+            $null = New-Item -ItemType Directory -Path $folder
+            [IO.Directory]::SetLastWriteTimeUtc($folder, [datetime]::UtcNow.AddHours(-$i))
+        }
+        $base = Join-Path $global:PraGate.Root ('base-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.psd1')
+        [IO.File]::WriteAllText($base, '@{}')
+        $config = @{ Storage = @{ BackupFolder = $backups }; Logging = @{ Folder = (Join-Path $package 'logs') }; Report = @{ Folder = (Join-Path $package 'reports') }; Security = @{ AcceptedWriterSids = @() } }
+        $everyone = @([pscustomobject]@{ Sid = 'S-1-1-0'; Allow = $true; Rights = [int64]0x1F01FF; Inherited = $false; InheritOnly = $false })
+        $exposure = Get-PraFolderExposure -Root $package -Config $config -Available @() -CurrentSid $script:Me -PowerShellHome (Join-Path $package 'none') -BaseFile @($base) -ReadAcl ({ param($p) $everyone }.GetNewClosure()) -ReadOwner { param($path) 'S-1-5-32-544' }
+        $names = @($exposure.Findings | Where-Object { $_.Role -ceq 'Finalize folder' } | ForEach-Object { Split-Path $_.Path -Leaf })
+        $names.Count | Should -Be 50
+        $names | Should -Contain 'Finalize-00'
+        $names | Should -Not -Contain 'Finalize-51'
+        $names | Should -Not -Contain 'Finalize-50'
+        @($exposure.Findings | Where-Object { $_.Role -ceq 'base configuration file' }).Count | Should -Be 1
+    }
+    It 'applies the tag rule of the integrity check to the folders of the configuration: a OneDrive tag is accepted, a junction is refused (<Tag>)' -ForEach @(@{ Tag = '9000001A'; Refused = $false }, @{ Tag = '80000013'; Refused = $false }, @{ Tag = 'A0000003'; Refused = $true }) {
+        $root = Join-Path $global:PraGate.Root ('tag-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $real = Join-Path $root 'Backups\real'; $link = Join-Path $root 'Backups\link'
+        $null = New-Item -ItemType Directory -Path $real -Force
+        $null = New-Item -ItemType Junction -Path $link -Target $real
+        try {
+            $answer = InModuleScope PRA.Common -Parameters @{ Root = $root; Link = $link; Tag = [Convert]::ToInt64($Tag, 16) } {
+                param($Root, $Link, $Tag)
+                Mock Get-PraReparseTag { $Tag }
+                try { [pscustomobject]@{ Refused = $false; Text = [string](Assert-PraOutputFolder -Path $Link -Name 'Storage.BackupFolder' -Canonical 'Backups' -Root $Root); Tag = (Get-PraRefusedReparseTag (Get-Item -LiteralPath $Link -Force)) } }
+                catch { [pscustomobject]@{ Refused = $true; Text = $_.Exception.Message; Tag = (Get-PraRefusedReparseTag (Get-Item -LiteralPath $Link -Force)) } }
+            }
+            $answer.Refused | Should -Be $Refused -Because $answer.Text
+            if ($Refused) { $answer.Text | Should -BeLike '*goes through a reparse point inside the package*' } else { $answer.Tag | Should -BeNullOrEmpty }
+        }
+        finally { [IO.Directory]::Delete($link); Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+Describe 'Release 3.3.0 - -Verbose:$false is not a reason to warn (real main, synthetic AD and cloud barrier)' -Tag 'Release330B' {
+    It 'warns when -Verbose is given and not when -Verbose:$false is given' -ForEach @(@{ Verbose = $true; Warned = $true }, @{ Verbose = $false; Warned = $false }) {
+        $runtime = New-GateRuntime -Name 'b-verbose'
+        $result = Invoke-GateProcess $runtime @{ Action = 'Convert'; Phase = 'AD'; Mode = 'Preview'; ConfigPath = $runtime.ConfigPath; Verbose = $Verbose } -TimeoutSeconds 120
+        $result.ExitCode | Should -BeIn @(0, 2)
+        ($result.Output -match 'Verbose or -Debug is on') | Should -Be $Warned
     }
 }

@@ -1,0 +1,46 @@
+name: Dependency watch
+
+# Monthly, on the 16th (Patch Tuesday is never later than the 14th). The run reads public data only and reports.
+# A failed run is the alert: it notifies the account that last edited the schedule. The workflow opens no issue and no pull request.
+on:
+  schedule:
+    - cron: '23 6 16 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dependency-watch-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    name: Watch the pinned and declared dependencies
+    if: ${{ github.repository == 'Nico77600/PraRemoteMailbox' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out the revision without persistent credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare the pins and the declared minimums with the public sources
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          & ./.github/scripts/Invoke-DependencyWatch.ps1 -OutputDirectory (Join-Path $env:RUNNER_TEMP 'dependency-watch')
+          exit $LASTEXITCODE
+
+      - name: Keep the complete result of the watch
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dependency-watch
+          path: |
+            ${{ runner.temp }}/dependency-watch/dependency-watch.json
+            ${{ runner.temp }}/dependency-watch/dependency-watch.md
+          if-no-files-found: warn
+          retention-days: 90

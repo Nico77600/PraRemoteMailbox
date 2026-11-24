@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "powerShell": [
+    {
+      "role": "primary",
+      "line": "7.6",
+      "version": "7.6.10",
+      "dotNetRuntime": "10.0.15",
+      "sha256": "7D871531806EB1646264E4BBABD9F0C30C23355591BC756BB9909448C29AE166",
+      "source": "https://github.com/PowerShell/PowerShell/releases/tag/v7.6.10",
+      "hashSource": "https://github.com/PowerShell/PowerShell/releases/download/v7.6.10/hashes.sha256",
+      "supportEnds": "2028-11-14",
+      "supportSource": "https://learn.microsoft.com/powershell/scripting/install/powershell-support-lifecycle"
+    },
+    {
+      "role": "floor",
+      "line": "7.5",
+      "version": "7.5.13",
+      "dotNetRuntime": "9.0.22",
+      "sha256": "120B8F0B04F3B3F6E8C351DDBE568BF596CDCA15EEB2ECB7E724060051A36D65",
+      "source": "https://github.com/PowerShell/PowerShell/releases/tag/v7.5.13",
+      "hashSource": "https://github.com/PowerShell/PowerShell/releases/download/v7.5.13/hashes.sha256",
+      "supportEnds": "2026-11-10",
+      "supportSource": "https://learn.microsoft.com/powershell/scripting/install/powershell-support-lifecycle"
+    }
+  ],
+  "signingCertificate": {
+    "thumbprint": "0F28E442889F17B5F4D251E8F96E7CC6E2C9C6D6",
+    "notAfter": "2027-10-13",
+    "warnDays": 90
+  },
+  "modules": [
+    {
+      "name": "Pester",
+      "version": "6.1.0",
+      "sha256": "0207A75EA09F81B27C1DED44898B2BB3C845BAFA02045BD64A39E26A53CA41B4",
+      "sha512Base64": "GK3Db7arrcdZ4Z/i/VMptAzZccIpftsTOR1fgVlMETmSFZkbsD759KhlxGhlyolj0K9/7axmlFo5iozx3ikM0A==",
+      "size": 420319,
+      "source": "https://www.powershellgallery.com/packages/Pester/6.1.0",
+      "hashSource": "https://www.powershellgallery.com/api/v2/Packages(Id='Pester',Version='6.1.0')"
+    },
+    {
+      "name": "PSScriptAnalyzer",
+      "version": "1.25.0",
+      "sha256": "14E634C828EB98EFB9F40B2918BA90F139ED5ECCDF663A2A747736D996995D60",
+      "sha512Base64": "5/tXMmLmBLqymRSuYpIdJLl8L4i1GbQSd7QD72zhY/FLfRs23HNEmmjlrlqNlQKJGxDCZBMf0YE63ym/ExwWYw==",
+      "size": 14658674,
+      "source": "https://www.powershellgallery.com/packages/PSScriptAnalyzer/1.25.0",
+      "hashSource": "https://www.powershellgallery.com/api/v2/Packages(Id='PSScriptAnalyzer',Version='1.25.0')"
+    }
+  ]
+}

@@ -34,11 +34,47 @@ $ErrorActionPreference = 'Stop'
 # It authenticates module\Test-PackageIntegrity.ps1 before running it; there is no unsigned or bypass path.
 & {
     param([Parameter(Mandatory)][string]$PackageRoot)
+    # A reparse point is judged by its tag, not by the attribute. Accepted: the cloud files of OneDrive, data deduplication and WOF (they do not redirect); refused: every tag that
+    # redirects (name-surrogate bit 0x20000000: symbolic links, junctions, mount points), every unknown tag and a tag that cannot be read. The tag is read with FindFirstFileW
+    # (dwReserved0), declared with Reflection.Emit because this runs before the engine exists; a cloud placeholder is not downloaded.
+    function Get-PathReparseTag {
+        param([Parameter(Mandatory)][string]$Path)
+        $api = [AppDomain]::CurrentDomain.GetData('PRA.FindFileApi')
+        if ($null -eq $api) {
+            $module = [Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly([Reflection.AssemblyName]::new('PraReparseTag'), [Reflection.Emit.AssemblyBuilderAccess]::Run).DefineDynamicModule('PraReparseTag')
+            $native = $module.DefineType('Native', 'Public, Abstract, Sealed')
+            foreach ($call in @(@('FindFirstFileW', [IntPtr], @([string], [IntPtr])), @('FindClose', [bool], @([IntPtr])))) {
+                $method = $native.DefinePInvokeMethod($call[0], 'kernel32.dll', $call[0], 'Public, Static, PinvokeImpl', 'Standard', $call[1], [type[]]$call[2], 'Winapi', 'Unicode')
+                $method.SetImplementationFlags('PreserveSig')
+            }
+            $api = $native.CreateType()
+            [AppDomain]::CurrentDomain.SetData('PRA.FindFileApi', $api)
+        }
+        $full = [IO.Path]::GetFullPath($Path)
+        $full = if ($full.StartsWith('\\?\', [StringComparison]::Ordinal)) { $full } elseif ($full.StartsWith('\\', [StringComparison]::Ordinal)) { '\\?\UNC\' + $full.Substring(2) } else { '\\?\' + $full }
+        $data = [Runtime.InteropServices.Marshal]::AllocHGlobal(592)
+        try {
+            $handle = $api::FindFirstFileW($full, $data)
+            if ($handle -eq [IntPtr]::new(-1)) { throw "the reparse tag cannot be read (Windows error $([Runtime.InteropServices.Marshal]::GetLastSystemError()))" }
+            [void]$api::FindClose($handle)
+            if (([Runtime.InteropServices.Marshal]::ReadInt32($data, 0) -band 0x400) -eq 0) { return $null }
+            return [uint32]([long][Runtime.InteropServices.Marshal]::ReadInt32($data, 36) -band 0xFFFFFFFFL)
+        }
+        finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($data) }
+    }
+    function Get-RefusedReparseTag {
+        param([Parameter(Mandatory)]$Item)
+        if (-not ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $null }
+        try { $tag = [long](Get-PathReparseTag $Item.FullName) } catch { return 'UNREADABLE' }
+        if (-not ($tag -band 0x20000000L) -and ((($tag -band 0xFFFF0FFFL) -eq 0x9000001AL) -or $tag -eq 0x80000013L -or $tag -eq 0x80000017L)) { return $null }
+        return $tag.ToString('X8')
+    }
     $verifier = [IO.Path]::GetFullPath([IO.Path]::Combine($PackageRoot, 'module', 'Test-PackageIntegrity.ps1'))
     $cursor = $verifier
     while ($cursor) {
         $item = Microsoft.PowerShell.Management\Get-Item -LiteralPath $cursor -Force -ErrorAction Stop
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Package integrity: reparse point: $cursor" }
+        $refused = Get-RefusedReparseTag $item
+        if ($refused) { throw "Package integrity: reparse point that is not accepted (tag 0x$refused): $cursor" }
         $cursor = [IO.Path]::GetDirectoryName($cursor)
     }
     $signature = Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $verifier -ErrorAction Stop
@@ -510,22 +546,22 @@ function Initialize-PraDirectory {
         throw 'The RSAT ActiveDirectory module is not installed on this server: the Active Directory part cannot run here (install the RSAT feature Active Directory module, or run the AD part on a server that has it).'
     }
     if ([string]::IsNullOrWhiteSpace($Context.Server)) {
-        $dc = Get-ADDomainController -Discover -Writable -ErrorAction Stop
+        $dc = ActiveDirectory\Get-ADDomainController -Discover -Writable -ErrorAction Stop
         $names = @($dc.HostName | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
         if ($names.Count -ne 1) { throw 'Domain controller discovery: no name or several names returned.' }
         $Context.Server = [string]$names[0]
     }
     $server = $Context.Server
-    $dc = @(Invoke-PraRead $Context 'Get-ADDomainController' $server { Get-ADDomainController -Identity $server -Server $server -ErrorAction Stop })
+    $dc = @(Invoke-PraRead $Context 'Get-ADDomainController' $server { ActiveDirectory\Get-ADDomainController -Identity $server -Server $server -ErrorAction Stop })
     if ($dc.Count -ne 1 -or (Get-PraValue $dc[0] 'IsReadOnly' $true)) { throw "Writable domain controller not confirmed: $server" }
-    $root = @(Invoke-PraRead $Context 'Get-ADRootDSE' $server { Get-ADRootDSE -Server $server -ErrorAction Stop })
+    $root = @(Invoke-PraRead $Context 'Get-ADRootDSE' $server { ActiveDirectory\Get-ADRootDSE -Server $server -ErrorAction Stop })
     if ($root.Count -ne 1 -or -not (Get-PraValue $root[0] 'defaultNamingContext' '')) { throw 'AD domain partition not found.' }
     $Context.NamingContext = [string]$root[0].defaultNamingContext
     Write-PraItem -Context $Context -Status Ok -Icon Directory -Text ("{0} {1} {2} {1} account {3}" -f $server, [char]0x00B7, $Context.NamingContext, [Security.Principal.WindowsIdentity]::GetCurrent().Name)
     if ($ValidateScope -and $Context.Config.Scope.SearchBase) {
         $base = [string]$Context.Config.Scope.SearchBase
         Assert-PraDomain $Context $base
-        $null = Invoke-PraRead $Context 'Get-ADObject/SearchBase' $base { Get-ADObject -Identity $base -Server $server -ErrorAction Stop }
+        $null = Invoke-PraRead $Context 'Get-ADObject/SearchBase' $base { ActiveDirectory\Get-ADObject -Identity $base -Server $server -ErrorAction Stop }
     }
 }
 
@@ -556,9 +592,9 @@ function Get-PraUser {
     if ($Identity -match '@' -and $Identity -notmatch '^(CN|OU|DC)=') {
         # -Identity does not search the UPN: use an exact, escaped LDAP filter.
         $filter = '(userPrincipalName=' + (ConvertTo-PraLdapValue $Identity) + ')'
-        $users = @(Invoke-PraRead $Context 'Get-ADUser/UPN' $Identity { Get-ADUser -LDAPFilter $filter -Properties $properties -Server $server -ErrorAction Stop })
+        $users = @(Invoke-PraRead $Context 'Get-ADUser/UPN' $Identity { ActiveDirectory\Get-ADUser -LDAPFilter $filter -Properties $properties -Server $server -ErrorAction Stop })
     }
-    else { $users = @(Invoke-PraRead $Context 'Get-ADUser/Identity' $Identity { Get-ADUser -Identity $Identity -Properties $properties -Server $server -ErrorAction Stop }) }
+    else { $users = @(Invoke-PraRead $Context 'Get-ADUser/Identity' $Identity { ActiveDirectory\Get-ADUser -Identity $Identity -Properties $properties -Server $server -ErrorAction Stop }) }
     if ($users.Count -ne 1) { throw "AD object '$Identity' not found or not unique: $($users.Count) result(s) on $server." }
     $user = $users[0]
     $guid = [guid](Get-PraValue $user 'ObjectGUID' ([guid]::Empty))
@@ -583,7 +619,7 @@ function Get-PraGroup {
     $server = $Context.Server
     $parameters = @{ Identity=$Identity; Server=$server; ErrorAction='Stop' }
     if (-not $WithoutMembers) { $parameters.Properties = @('member') }
-    $groups = @(Invoke-PraRead $Context 'Get-ADGroup' $Identity { Get-ADGroup @parameters })
+    $groups = @(Invoke-PraRead $Context 'Get-ADGroup' $Identity { ActiveDirectory\Get-ADGroup @parameters })
     if ($groups.Count -ne 1) { throw "Group not found or not unique: $Identity" }
     Assert-PraDomain $Context ([string]$groups[0].DistinguishedName)
     if ([guid]$groups[0].ObjectGUID -eq [guid]::Empty) { throw "Group without GUID: $Identity" }
@@ -601,7 +637,7 @@ function Resolve-PraGroup {
     $server = $Context.Server
     $escaped = ConvertTo-PraLdapValue $text
     $filter = if ($text -match '^(CN|OU|DC)=') { "(&(objectCategory=group)(distinguishedName=$escaped))" } else { "(&(objectCategory=group)(|(sAMAccountName=$escaped)(cn=$escaped)))" }
-    $groups = @(Invoke-PraRead $Context 'Get-ADGroup/Name' $text { Get-ADGroup -LDAPFilter $filter -Properties 'member' -Server $server -ErrorAction Stop })
+    $groups = @(Invoke-PraRead $Context 'Get-ADGroup/Name' $text { ActiveDirectory\Get-ADGroup -LDAPFilter $filter -Properties 'member' -Server $server -ErrorAction Stop })
     if (-not $groups.Count) { throw ("The group '{0}' was not found in Active Directory (checked on {1}). Give its name (sAMAccountName or CN) or its distinguished name." -f $text, $server) }
     if ($groups.Count -gt 1) {
         $listed = @($groups | Select-Object -First 5 | ForEach-Object { [string]$_.DistinguishedName })
@@ -896,7 +932,7 @@ function Get-PraGroupMember {
     $groupDn = [string]$Group.DistinguishedName
     $filter = '(&(memberOf:1.2.840.113556.1.4.1941:={0})(!(objectClass=group)))' -f (ConvertTo-PraLdapValue $groupDn)
     $members = @(Invoke-PraRead $Context 'Get-ADObject/GroupMembers' $groupDn {
-            Get-ADObject -LDAPFilter $filter -Properties @('objectClass', 'sAMAccountName', 'name') -Server $server -ErrorAction Stop })
+            ActiveDirectory\Get-ADObject -LDAPFilter $filter -Properties @('objectClass', 'sAMAccountName', 'name') -Server $server -ErrorAction Stop })
     return @($members | Where-Object { -not (Test-PraOrdinalIgnoreCaseEqual ([string](Get-PraValue $_ 'objectClass' '')) 'group') })
 }
 
@@ -963,7 +999,7 @@ function Get-PraTarget {
         $filter = '(&(homeMDB=*)(|' + (($types | ForEach-Object { "(msExchRecipientTypeDetails=$_)" }) -join '') + '))'
         $parameters = @{ LDAPFilter=$filter; Properties=@('homeMDB','msExchRecipientTypeDetails','DisplayName'); Server=$server; ErrorAction='Stop' }
         if ($scope.SearchBase) { $parameters.SearchBase = $scope.SearchBase }
-        foreach ($user in @(Invoke-PraRead $Context 'Get-ADUser/Scope' ([string]$scope.SearchBase) { Get-ADUser @parameters })) { $users.Add($user) }
+        foreach ($user in @(Invoke-PraRead $Context 'Get-ADUser/Scope' ([string]$scope.SearchBase) { ActiveDirectory\Get-ADUser @parameters })) { $users.Add($user) }
     }
     $seen = @{}; $selected = New-Object 'Collections.Generic.List[object]'
     $alreadyRemote = New-Object 'Collections.Generic.List[string]'
@@ -1284,6 +1320,9 @@ function Write-PraAdDelta {
         if ($null -ne $denied -and (Test-PraOrdinalIgnoreCaseEqual $Stage 'Planned')) {
             $deniedList = @($denied.Entries)
             $grantedList = @($denied.Granted)
+            $denyEntry = '{0}: {1}{2}' -f $record.SamAccountName, ($deniedList -join ', '), $(if ($grantedList.Count) { ' (granted anyway: ' + ($grantedList -join ', ') + ')' } else { '' })
+            if (-not $Context.ContainsKey('_PraDenySeen')) { $Context['_PraDenySeen'] = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase); $Context['DenyReport'] = New-Object 'Collections.Generic.List[string]' }
+            if ($Context['_PraDenySeen'].Add($denyEntry)) { $Context['DenyReport'].Add($denyEntry) }
             Write-PraLog -Context $Context -Level Warning -Message ('{0}: {1} Deny entr{2} on premises ({3}). Exchange Online is given Allow entries only, so {4} not reproduced.{5}' -f
                 $record.SamAccountName, $deniedList.Count, $(if ($deniedList.Count -gt 1) { 'ies' } else { 'y' }), ($deniedList -join '; '), $(if ($deniedList.Count -gt 1) { 'they are' } else { 'it is' }),
                 $(if ($grantedList.Count) { ' Denied here and granted anyway (directly or through a group): {0}. They get access in Exchange Online: remove it there after the conversion if they must stay denied.' -f ($grantedList -join ', ') } else { '' }))
@@ -1452,8 +1491,8 @@ function Test-PraConsistencyGuidSchema {
     if ($Context.ContainsKey('_PraConsistencyGuidSchema')) { return [bool]$Context['_PraConsistencyGuidSchema'] }
     $available = $false
     try {
-        $schema = [string](Get-ADRootDSE -Server $Context.Server -ErrorAction Stop).schemaNamingContext
-        if ($schema) { $available = (@(Get-ADObject -SearchBase $schema -LDAPFilter '(&(objectClass=attributeSchema)(lDAPDisplayName=mS-DS-ConsistencyGuid))' -Server $Context.Server -ErrorAction Stop).Count -eq 1) }
+        $schema = [string](ActiveDirectory\Get-ADRootDSE -Server $Context.Server -ErrorAction Stop).schemaNamingContext
+        if ($schema) { $available = (@(ActiveDirectory\Get-ADObject -SearchBase $schema -LDAPFilter '(&(objectClass=attributeSchema)(lDAPDisplayName=mS-DS-ConsistencyGuid))' -Server $Context.Server -ErrorAction Stop).Count -eq 1) }
         else { $Context['_PraConsistencyGuidSchemaUnreadable'] = $true }
     }
     catch {
@@ -1502,7 +1541,7 @@ function Expand-PraTrustee {
     $upns = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     Write-PraLog -Context $Context -Message ("PERMISSIONS GROUP BEGIN | DC=$($Context.Server) | $($Object.DistinguishedName)") -Level Debug
     # Members are streamed: the whole member list of a large group is never kept in memory.
-    Get-ADGroupMember -Identity $Object.DistinguishedName -Recursive -Server $Context.Server -ErrorAction Stop | ForEach-Object {
+    ActiveDirectory\Get-ADGroupMember -Identity $Object.DistinguishedName -Recursive -Server $Context.Server -ErrorAction Stop | ForEach-Object {
         $member = $_
         if ((Test-PraOrdinalIgnoreCaseEqual $member.objectClass 'user') -and $seen.Add([string]$member.DistinguishedName)) {
             $memberKey = 'user:' + ([string]$member.DistinguishedName).ToLowerInvariant()
@@ -1511,7 +1550,7 @@ function Expand-PraTrustee {
             }
             else {
                 $memberProperties = @('userPrincipalName', 'sAMAccountName') + @(if (Test-PraConsistencyGuidSchema -Context $Context) { 'mS-DS-ConsistencyGuid' })
-                $user = Get-ADUser -Identity $member.DistinguishedName -Properties $memberProperties -Server $Context.Server -ErrorAction Stop
+                $user = ActiveDirectory\Get-ADUser -Identity $member.DistinguishedName -Properties $memberProperties -Server $Context.Server -ErrorAction Stop
                 $memberUpns = @()
                 if (-not (Test-PraOrdinalIn -IgnoreCase $user.SamAccountName $excluded)) {
                     if (-not $user.UserPrincipalName) { throw "Trustee without UPN: $($member.DistinguishedName)" }
@@ -1558,7 +1597,7 @@ function Resolve-PraAclTrustee {
     $Context.CurrentOperation = 'Resolve-PermissionTrustee'; $Context.CurrentIdentity = $sid.Value
     Write-PraLog -Context $Context -Message ("PERMISSIONS TRUSTEE | DC=$($Context.Server) | SID=$($sid.Value)") -Level Debug
     $trusteeProperties = @('objectClass', 'userPrincipalName', 'sAMAccountName') + @(if (Test-PraConsistencyGuidSchema -Context $Context) { 'mS-DS-ConsistencyGuid' })
-    $objects = @(Get-ADObject -Filter "objectSid -eq '$($sid.Value)'" -Properties $trusteeProperties -Server $Context.Server -ErrorAction Stop)
+    $objects = @(ActiveDirectory\Get-ADObject -Filter "objectSid -eq '$($sid.Value)'" -Properties $trusteeProperties -Server $Context.Server -ErrorAction Stop)
     if ($objects.Count -eq 0) {
         if ($null -eq $Unknown) { throw "Permission trustee not found in AD: $($sid.Value)" }
         Write-PraLog -Context $Context -Message ("PERMISSIONS TRUSTEE | SID=$($sid.Value) | not found in AD (deleted account or another domain): ignored") -Level Detail
@@ -1577,9 +1616,23 @@ function Resolve-PraAclTrustee {
         Add-PraPermissionCache -Context $Context -Key $key -Upns @()
         return
     }
+    Write-PraTrusteeRidWarning -Context $Context -Sid $sid -Object $objects[0]
     $result = [string[]]@(Expand-PraTrustee -Context $Context -Object $objects[0])
     Add-PraPermissionCache -Context $Context -Key $key -Upns $result
     return $result
+}
+
+function Write-PraTrusteeRidWarning {
+    <# A trustee that is a built-in account or group of the domain (by RID: 500, 516, 517, 520, 521, 526, 527) that the exclusion list does not name: one warning per account. The plan is unchanged. #>
+    [CmdletBinding()]
+    param([hashtable]$Context, [Security.Principal.SecurityIdentifier]$Sid, $Object)
+    if ($Sid.Value -notmatch '^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-([0-9]+)\z') { return }
+    if (-not (Test-PraOrdinalIn $Matches[1] @('500', '516', '517', '520', '521', '526', '527'))) { return }
+    $name = [string](Get-PraValue $Object 'sAMAccountName' '')
+    if (Test-PraOrdinalIn -IgnoreCase $name @($Context.Config.SharedMailbox.ExcludeTrusteeSamAccountNames)) { return }
+    if (-not $Context.ContainsKey('_PraRidWarned')) { $Context['_PraRidWarned'] = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase) }
+    if (-not $Context['_PraRidWarned'].Add($Sid.Value)) { return }
+    Write-PraLog -Context $Context -Level Warning -Message ("Trustee {0} ({1}) is a built-in account of the domain: it is given access in Exchange Online, because SharedMailbox.ExcludeTrusteeSamAccountNames does not name it. That list holds account names, and the name of a built-in account depends on the language of the domain; add '{0}' to the list if it must not receive access. The plan is unchanged." -f $name, $Sid.Value)
 }
 
 function Get-PraDeniedTrustee {
@@ -1706,7 +1759,7 @@ function Get-PraSharedPermission {
             $attr = [string]$settings.CustomAttribute
             if ($attr -notmatch '^extensionAttribute([1-9]|1[0-5])\z') { throw 'SharedMailbox.CustomAttribute is invalid.' }
             $filters = @(@((Get-PraValue $User 'mailNickname' ''), $User.SamAccountName, (Get-PraValue $User 'DisplayName' '')) | Where-Object { $_ } | Get-PraOrdinalUnique | ForEach-Object { "($attr=$(ConvertTo-PraLdapValue $_))" })
-            $groups = @(Get-ADGroup -LDAPFilter ('(|' + ($filters -join '') + ')') -Server $Context.Server -ErrorAction Stop)
+            $groups = @(ActiveDirectory\Get-ADGroup -LDAPFilter ('(|' + ($filters -join '') + ')') -Server $Context.Server -ErrorAction Stop)
             if ($groups.Count -ne 1) { throw "Permission group not found or not unique for $($User.SamAccountName) ($attr)." }
             foreach ($upn in @(Expand-PraTrustee -Context $Context -Object $groups[0])) { [void]$full.Add($upn); [void]$send.Add($upn) }
         }
@@ -1724,7 +1777,7 @@ function Get-PraSharedPermission {
             else {
                 $Context.CurrentOperation = 'Resolve-PublicDelegate'; $Context.CurrentIdentity = [string]$dn
                 $delegateProperties = @('objectClass', 'userPrincipalName', 'sAMAccountName') + @(if (Test-PraConsistencyGuidSchema -Context $Context) { 'mS-DS-ConsistencyGuid' })
-                $delegate = Get-ADObject -Identity $dn -Properties $delegateProperties -Server $Context.Server -ErrorAction Stop
+                $delegate = ActiveDirectory\Get-ADObject -Identity $dn -Properties $delegateProperties -Server $Context.Server -ErrorAction Stop
                 if (-not (Test-PraOrdinalIn ([string]$delegate.objectClass) @('user', 'group') -IgnoreCase)) {
                     $unknownBehalf.Add(('{0} ({1})' -f $dn, $delegate.objectClass))
                     Write-PraLog -Context $Context -Message ("PERMISSIONS DELEGATE | $dn | $($delegate.objectClass), not a user or a group: ignored") -Level Detail
@@ -1943,6 +1996,20 @@ function New-PraPlan {
 
 #region 6. Backups and proofs -------------------------------------------------------------------
 
+function Get-PraStoredPermissionShapeWarning {
+    <# What looks wrong in the shared-permission values of a stored record: more than 5000 entries for a right, or an entry that is not a UPN-like text of at most 320 characters. Notes only: the record is never rejected for it. #>
+    [CmdletBinding()]
+    param($Record)
+    $permissions = Get-PraValue $Record 'SharedPermissions' $null
+    if ($null -eq $permissions) { return }
+    foreach ($right in @('FullAccess', 'SendAs', 'SendOnBehalf')) {
+        $values = @(Get-PraList $permissions $right)
+        if ($values.Count -gt 5000) { '{0} holds {1} entries (more than 5000)' -f $right, $values.Count }
+        $odd = @($values | Where-Object { $_ -isnot [string] -or $_.Length -gt 320 -or $_ -notmatch '^[^\s@\x00-\x1f\x7f]+@[^\s@\x00-\x1f\x7f]+\z' })
+        if ($odd.Count) { '{0}: {1} of {2} entries do not look like a UPN (text of at most 320 characters, one @, no space or control character)' -f $right, $odd.Count, $values.Count }
+    }
+}
+
 function Assert-PraStoredRecord {
     <# One record of a backup file is complete and correctly typed (never trusted blindly). #>
     [CmdletBinding()]
@@ -2047,11 +2114,16 @@ function Import-PraBackup {
     $records = @($data.Records)
     if (-not $records.Count -or $null -eq $records[0]) { throw 'Backup without any record.' }
     $seen = @{}
+    $shapeNotes = New-Object 'Collections.Generic.List[string]'
     foreach ($record in $records) {
         Assert-PraStoredRecord $record -Legacy:($version -eq 1)
         if ($version -ge 2) { Assert-PraStoredRecord $record -Planned }
         $key = ([guid]$record.ObjectGuid).ToString()
         if ($seen.ContainsKey($key)) { throw "Same GUID twice in the backup: $key" }; $seen[$key] = $true
+        foreach ($note in @(Get-PraStoredPermissionShapeWarning -Record $record)) { $shapeNotes.Add(('{0}: {1}' -f [string]$record.SamAccountName, $note)) }
+    }
+    if ($shapeNotes.Count) {
+        Write-PraLog -Context $Context -Level Warning -Message ('The backup {0} holds permission values of an unusual shape ({1} note(s)); they are kept and used as they are. First notes: {2}' -f (Split-Path -Leaf $pathResolved), $shapeNotes.Count, (@($shapeNotes | Select-Object -First 3) -join '; '))
     }
     $grant = Get-PraValue $data 'GrantSettings' $null
     if ($null -ne $grant) {
@@ -2345,14 +2417,14 @@ function Invoke-PraAdBatch {
                 if ($changed) {
                     $parameters = @{ Identity=[guid]$plan.Record.ObjectGuid; Server=$Context.Server; ErrorAction='Stop'; Confirm=$false }
                     if ($replace.Count) { $parameters.Replace = $replace }; if ($clear.Count) { $parameters.Clear = $clear.ToArray() }
-                    Invoke-PraAdWrite $Context $receipt $plan 'Set-ADUser' { Set-ADUser @parameters }
+                    Invoke-PraAdWrite $Context $receipt $plan 'Set-ADUser' { ActiveDirectory\Set-ADUser @parameters }
                     Assert-PraCurrentState $Context $plan $plan.Desired $groupState.WasMember -AcceptNewVersion
                     Write-PraJournal $Context $plan.Record.ObjectGuid 'Set-ADUser' 'Verified'
                 }
                 if ($groupState.Enabled -and (-not (Test-PraOrdinalIgnoreCaseEqual $groupState.WasMember $groupState.DesiredMember))) {
                     $parameters = @{ Identity=[guid]$groupState.GroupGuid; Members=[guid]$plan.Record.ObjectGuid; Server=$Context.Server; ErrorAction='Stop'; Confirm=$false }
-                    if ($groupState.DesiredMember) { Invoke-PraAdWrite $Context $receipt $plan 'Add-ADGroupMember' { Add-ADGroupMember @parameters }; $plan.Row.GroupAction = 'Added' }
-                    else { Invoke-PraAdWrite $Context $receipt $plan 'Remove-ADGroupMember' { Remove-ADGroupMember @parameters }; $plan.Row.GroupAction = 'Removed' }
+                    if ($groupState.DesiredMember) { Invoke-PraAdWrite $Context $receipt $plan 'Add-ADGroupMember' { ActiveDirectory\Add-ADGroupMember @parameters }; $plan.Row.GroupAction = 'Added' }
+                    else { Invoke-PraAdWrite $Context $receipt $plan 'Remove-ADGroupMember' { ActiveDirectory\Remove-ADGroupMember @parameters }; $plan.Row.GroupAction = 'Removed' }
                     $changed = $true
                 }
                 else { $plan.Row.GroupAction = if ($groupState.Enabled) { 'Preserved' } else { 'N/A' } }
@@ -2646,7 +2718,7 @@ function Invoke-PraAdReplication {
     $targets = @(@(Get-PraList $settings 'ReplicationTargets') | Where-Object { $_ } | Get-PraOrdinalUnique -IgnoreCase | Where-Object { -not (Test-PraOrdinalIgnoreCaseEqual $_ $source) })
     if (-not $targets.Count) {
         try {
-            $controllers = @(Invoke-PraRead $Context 'Get-ADDomainController/All' $source { Get-ADDomainController -Filter * -Server $source -ErrorAction Stop })
+            $controllers = @(Invoke-PraRead $Context 'Get-ADDomainController/All' $source { ActiveDirectory\Get-ADDomainController -Filter * -Server $source -ErrorAction Stop })
             $targets = @($controllers | Where-Object { -not [bool](Get-PraValue $_ 'IsReadOnly' $false) } | ForEach-Object { [string](Get-PraValue $_ 'HostName' '') } |
                     Where-Object { $_ -and -not (Test-PraOrdinalIgnoreCaseEqual $_ $source) } | Get-PraOrdinalUnique -IgnoreCase)
         }
@@ -2674,7 +2746,7 @@ function Invoke-PraAdReplication {
             $Context.CurrentOperation = 'Sync-ADObject'; $Context.CurrentIdentity = [string]$plan.Record.ObjectGuid
             try {
                 Write-PraLog -Context $Context -Message ("AD REPLICATE | {0} -> {1} | {2}" -f $source, $destination, $plan.Record.ObjectGuid) -Level Detail
-                Sync-ADObject -Object ([string]$plan.Record.DistinguishedName) -Source $source -Destination $destination -ErrorAction Stop | Out-Null
+                ActiveDirectory\Sync-ADObject -Object ([string]$plan.Record.DistinguishedName) -Source $source -Destination $destination -ErrorAction Stop | Out-Null
             }
             catch {
                 $failed.Add([string]$plan.Record.ObjectGuid)
@@ -2689,7 +2761,7 @@ function Invoke-PraAdReplication {
             $Context.CurrentOperation = 'Sync-ADObject'; $Context.CurrentIdentity = ''
             try {
                 Write-PraLog -Context $Context -Message ("AD REPLICATE | {0} -> {1} | licence group {2}" -f $source, $destination, $groupDn) -Level Detail
-                Sync-ADObject -Object $groupDn -Source $source -Destination $destination -ErrorAction Stop | Out-Null
+                ActiveDirectory\Sync-ADObject -Object $groupDn -Source $source -Destination $destination -ErrorAction Stop | Out-Null
             }
             catch {
                 foreach ($member in @($groupPlans | Where-Object { Test-PraOrdinalIgnoreCaseEqual ([string]$_.Record.Licensing.GroupDN) $groupDn })) { if (-not $failed.Contains([string]$member.Record.ObjectGuid)) { $failed.Add([string]$member.Record.ObjectGuid) } }
@@ -2707,7 +2779,7 @@ function Invoke-PraAdReplication {
                 $match = $false
                 try {
                     $names = @($plan.Kinds.Keys)
-                    $user = @(Get-ADUser -Identity ([guid]$plan.Record.ObjectGuid) -Properties $names -Server $destination -ErrorAction Stop)
+                    $user = @(ActiveDirectory\Get-ADUser -Identity ([guid]$plan.Record.ObjectGuid) -Properties $names -Server $destination -ErrorAction Stop)
                     if ($user.Count -eq 1) {
                         $actual = Get-PraAttributeState $user[0] $plan.Kinds
                         $match = $true
@@ -2716,7 +2788,7 @@ function Invoke-PraAdReplication {
                             $groupKey = [string]$plan.Record.Licensing.GroupGuid
                             $destinationSet = $null
                             if (-not $destinationGroups.TryGetValue($groupKey, [ref]$destinationSet)) {
-                                $group = @(Get-ADGroup -Identity ([guid]$groupKey) -Properties member -Server $destination -ErrorAction Stop)
+                                $group = @(ActiveDirectory\Get-ADGroup -Identity ([guid]$groupKey) -Properties member -Server $destination -ErrorAction Stop)
                                 $destinationSet = $null
                                 if ($group.Count -eq 1) {
                                     $destinationSet = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)

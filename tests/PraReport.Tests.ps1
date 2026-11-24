@@ -192,3 +192,32 @@ Describe 'High-volume reports (report-only, synthetic)' {
         if ($script:Evidence) { ($script:Measurements | ConvertTo-Json -Depth 5) | Set-Content -LiteralPath (Join-Path $script:Evidence 'generation-measurements.json') -Encoding UTF8 }
     }
 }
+
+Describe 'Release 3.3.0 - the report header lists what the run used and the Deny entries, the footer lists the versions and paths, and a run without them is unchanged' -Tag 'Release330B' {
+    BeforeAll {
+        $script:HtmlOf = {
+            param($Context)
+            $outcome = & (Get-Module PRA.Common) { param($c) Get-PraOutcome $c } $Context
+            & (Get-Module PRA.Common) { param($c, $o) Get-PraReportHtml -Context $c -Outcome $o } $Context $outcome
+        }
+    }
+    It 'writes the settings with their sources, the Deny entries and the runtime lines, all encoded' {
+        $context = New-PraSyntheticContext -PackageRoot $script:Package -Rows 3
+        $context.RuntimeLines = @('PowerShell 7.6.9 (C:\Synthetic\PowerShell\7)', 'ExchangeOnlineManagement 3.10.1 (C:\Synthetic <b>x</b> & Co)')
+        $context.RunSettings = @('Mailbox scope: OU=Wave1 (command line)', 'Backup folder: D:\PRA\Backups (configuration file)')
+        $context.DenyReport = @('shared1: SendAs to S-1-5-21-1-2-3-3999 (granted anyway: SendAs a@contoso.invalid)')
+        $text = & $script:HtmlOf $context
+        $text | Should -Match 'every detail\.<br>PowerShell 7\.6\.9 \(C:\\Synthetic\\PowerShell\\7\)<br>ExchangeOnlineManagement 3\.10\.1 \(C:\\Synthetic &lt;b&gt;x&lt;/b&gt; &amp; Co\)</footer>'
+        $text | Should -Match '<span>Settings used</span>Mailbox scope: OU=Wave1 \(command line\); Backup folder: D:\\PRA\\Backups \(configuration file\)'
+        $text | Should -Match '<span>Deny entries</span>shared1: SendAs to S-1-5-21-1-2-3-3999 \(granted anyway: SendAs a@contoso\.invalid\)'
+        $text | Should -Not -Match '<b>x</b>'
+    }
+    It 'leaves the report of an older run as it was: no row for a missing list and nothing after the footer text' {
+        $context = New-PraSyntheticContext -PackageRoot $script:Package -Rows 3
+        $text = & $script:HtmlOf $context
+        $text | Should -Not -Match '<span>Settings used</span>'
+        $text | Should -Not -Match '<span>Deny entries</span>'
+        $text | Should -Match 'hold every detail\.</footer>'
+        $text | Should -Not -Match '\{\{[A-Z_]+\}\}'
+    }
+}

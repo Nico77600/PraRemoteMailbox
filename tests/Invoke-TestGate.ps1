@@ -131,7 +131,7 @@ try {
     if ($pester.Version.Major -lt 5) { throw 'Pester >= 5 is mandatory.' }
     $summary.PesterVersion=[string]$pester.Version; $summary.PesterPath=$pester.Path
     $configuration=New-PesterConfiguration
-    $configuration.Run.Path=@((Join-Path $PSScriptRoot 'PraRemoteMailbox.Tests.ps1'),(Join-Path $PSScriptRoot 'PraRemoteMailbox.Gui.Tests.ps1'),(Join-Path $PSScriptRoot 'PackageIntegrity.Tests.ps1'),(Join-Path $PSScriptRoot 'PraReport.Tests.ps1'),(Join-Path $PSScriptRoot 'PraLegacyFixtures.Tests.ps1'),(Join-Path $PSScriptRoot 'PraDocumentation.Tests.ps1'))
+    $configuration.Run.Path=@((Join-Path $PSScriptRoot 'PraRemoteMailbox.Tests.ps1'),(Join-Path $PSScriptRoot 'PraRemoteMailbox.Gui.Tests.ps1'),(Join-Path $PSScriptRoot 'PackageIntegrity.Tests.ps1'),(Join-Path $PSScriptRoot 'PraReport.Tests.ps1'),(Join-Path $PSScriptRoot 'PraLegacyFixtures.Tests.ps1'),(Join-Path $PSScriptRoot 'PraDocumentation.Tests.ps1'),(Join-Path $PSScriptRoot 'PraRepository.Tests.ps1'))
     $configuration.Run.PassThru=$true
     $configuration.Run.Exit=$false
     $configuration.Output.Verbosity='Detailed'

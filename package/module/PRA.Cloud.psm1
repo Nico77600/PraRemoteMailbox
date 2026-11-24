@@ -54,11 +54,47 @@ $ErrorActionPreference = 'Stop'
 # It authenticates module\Test-PackageIntegrity.ps1 before running it; there is no unsigned or bypass path.
 & {
     param([Parameter(Mandatory)][string]$PackageRoot)
+    # A reparse point is judged by its tag, not by the attribute. Accepted: the cloud files of OneDrive, data deduplication and WOF (they do not redirect); refused: every tag that
+    # redirects (name-surrogate bit 0x20000000: symbolic links, junctions, mount points), every unknown tag and a tag that cannot be read. The tag is read with FindFirstFileW
+    # (dwReserved0), declared with Reflection.Emit because this runs before the engine exists; a cloud placeholder is not downloaded.
+    function Get-PathReparseTag {
+        param([Parameter(Mandatory)][string]$Path)
+        $api = [AppDomain]::CurrentDomain.GetData('PRA.FindFileApi')
+        if ($null -eq $api) {
+            $module = [Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly([Reflection.AssemblyName]::new('PraReparseTag'), [Reflection.Emit.AssemblyBuilderAccess]::Run).DefineDynamicModule('PraReparseTag')
+            $native = $module.DefineType('Native', 'Public, Abstract, Sealed')
+            foreach ($call in @(@('FindFirstFileW', [IntPtr], @([string], [IntPtr])), @('FindClose', [bool], @([IntPtr])))) {
+                $method = $native.DefinePInvokeMethod($call[0], 'kernel32.dll', $call[0], 'Public, Static, PinvokeImpl', 'Standard', $call[1], [type[]]$call[2], 'Winapi', 'Unicode')
+                $method.SetImplementationFlags('PreserveSig')
+            }
+            $api = $native.CreateType()
+            [AppDomain]::CurrentDomain.SetData('PRA.FindFileApi', $api)
+        }
+        $full = [IO.Path]::GetFullPath($Path)
+        $full = if ($full.StartsWith('\\?\', [StringComparison]::Ordinal)) { $full } elseif ($full.StartsWith('\\', [StringComparison]::Ordinal)) { '\\?\UNC\' + $full.Substring(2) } else { '\\?\' + $full }
+        $data = [Runtime.InteropServices.Marshal]::AllocHGlobal(592)
+        try {
+            $handle = $api::FindFirstFileW($full, $data)
+            if ($handle -eq [IntPtr]::new(-1)) { throw "the reparse tag cannot be read (Windows error $([Runtime.InteropServices.Marshal]::GetLastSystemError()))" }
+            [void]$api::FindClose($handle)
+            if (([Runtime.InteropServices.Marshal]::ReadInt32($data, 0) -band 0x400) -eq 0) { return $null }
+            return [uint32]([long][Runtime.InteropServices.Marshal]::ReadInt32($data, 36) -band 0xFFFFFFFFL)
+        }
+        finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($data) }
+    }
+    function Get-RefusedReparseTag {
+        param([Parameter(Mandatory)]$Item)
+        if (-not ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $null }
+        try { $tag = [long](Get-PathReparseTag $Item.FullName) } catch { return 'UNREADABLE' }
+        if (-not ($tag -band 0x20000000L) -and ((($tag -band 0xFFFF0FFFL) -eq 0x9000001AL) -or $tag -eq 0x80000013L -or $tag -eq 0x80000017L)) { return $null }
+        return $tag.ToString('X8')
+    }
     $verifier = [IO.Path]::GetFullPath([IO.Path]::Combine($PackageRoot, 'module', 'Test-PackageIntegrity.ps1'))
     $cursor = $verifier
     while ($cursor) {
         $item = Microsoft.PowerShell.Management\Get-Item -LiteralPath $cursor -Force -ErrorAction Stop
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Package integrity: reparse point: $cursor" }
+        $refused = Get-RefusedReparseTag $item
+        if ($refused) { throw "Package integrity: reparse point that is not accepted (tag 0x$refused): $cursor" }
         $cursor = [IO.Path]::GetDirectoryName($cursor)
     }
     $signature = Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $verifier -ErrorAction Stop
@@ -883,10 +919,10 @@ function Get-PraEntraAccount {
     $select = @(@('id', 'userPrincipalName', 'onPremisesImmutableId', 'onPremisesSyncEnabled') + @($Property) | Get-PraOrdinalUnique -IgnoreCase)
     if ($Anchor) {
         $filter = "onPremisesImmutableId eq '{0}'" -f $Anchor.Replace("'", "''")
-        $byAnchor = { param($Filter, $Property) Get-MgUser -Filter $Filter -Property $Property -ErrorAction Stop }
+        $byAnchor = { param($Filter, $Property) Microsoft.Graph.Users\Get-MgUser -Filter $Filter -Property $Property -ErrorAction Stop }
         return @(Invoke-PraCloudCall -Context $Context -Call 'Microsoft Graph user by source anchor' -Script $byAnchor -ArgumentList @($filter, $select))
     }
-    $byUpn = { param($UserId, $Property) Get-MgUser -UserId $UserId -Property $Property -ErrorAction Stop }
+    $byUpn = { param($UserId, $Property) Microsoft.Graph.Users\Get-MgUser -UserId $UserId -Property $Property -ErrorAction Stop }
     try { return @(Invoke-PraCloudCall -Context $Context -Call 'Microsoft Graph user' -Script $byUpn -ArgumentList @($Upn, $select)) }
     catch { if ((Get-PraCloudFailureInfo $_).NotFound) { return @() }; throw }
 }
@@ -1217,18 +1253,18 @@ function Connect-PraCloudSession {
         $graphVersion = [version]$modules.Graph.Version
         Import-Module Microsoft.Graph.Authentication -RequiredVersion $graphVersion -ErrorAction Stop
         Import-Module Microsoft.Graph.Users -RequiredVersion $graphVersion -ErrorAction Stop
-        if ($null -ne (Get-MgContext -ErrorAction Stop)) { throw 'A Microsoft Graph session already exists in this console: run the tool in a new PowerShell 7 window.' }
+        if ($null -ne (Microsoft.Graph.Authentication\Get-MgContext -ErrorAction Stop)) { throw 'A Microsoft Graph session already exists in this console: run the tool in a new PowerShell 7 window.' }
         $connect=@{ TenantId=$tenant; ContextScope='Process'; NoWelcome=$true; ErrorAction='Stop' }
         if ($app) { $connect.ClientId=$app; $connect.CertificateThumbprint=$thumb } else { $connect.Scopes=@('User.Read.All') }
         $s.GraphAttempted=$true
-        try { Connect-MgGraph @connect | Out-Null }
+        try { Microsoft.Graph.Authentication\Connect-MgGraph @connect | Out-Null }
         catch {
             if ($_.Exception.Message -match 'does not have an implementation|Could not load (type|file or assembly)|Method not found') {
                 throw ('Microsoft Graph could not load an assembly in this console: close this window and run the tool in a new PowerShell 7 window. Detail: '+$_.Exception.Message)
             }
             throw
         }
-        finally { $s.GraphContext=Get-MgContext -ErrorAction Stop }
+        finally { $s.GraphContext=Microsoft.Graph.Authentication\Get-MgContext -ErrorAction Stop }
         $s.Graph=$true
         Assert-PraGraphSession $Context
         $null = Write-PraLog -Context $Context -Message ('Microsoft Graph connected ({0}, tenant verified)' -f $(if ($app) { 'certificate' } else { [string](Get-PraValue $s.GraphContext 'Account' 'interactive') })) -Level Success
@@ -1276,7 +1312,7 @@ function Connect-PraCloudSession {
 
 function Assert-PraGraphSession {
     param([hashtable]$Context)
-    $s=Get-PraCloudSession $Context; $current=Get-MgContext -ErrorAction Stop
+    $s=Get-PraCloudSession $Context; $current=Microsoft.Graph.Authentication\Get-MgContext -ErrorAction Stop
     $tenant=[string](Get-PraValue (Get-PraValue $Context.Config 'Cloud' @{}) 'TenantId' '')
     if ($null -eq $current -or -not (Test-PraOrdinalIgnoreCaseEqual ([string](Get-PraValue $current 'TenantId' '')) $tenant) -or
         -not (Test-PraOrdinalIgnoreCaseEqual ([string](Get-PraValue $current 'ContextScope' '')) 'Process')) { throw 'Microsoft Graph session missing, on another tenant or not limited to this process.' }
@@ -1309,13 +1345,13 @@ function Close-PraCloudSession {
     }
     if ($s.GraphAttempted) {
         try {
-            $current=Get-MgContext -ErrorAction Stop
+            $current=Microsoft.Graph.Authentication\Get-MgContext -ErrorAction Stop
             if ($null -ne $current) {
                 if ($null -eq (Get-PraValue $s 'GraphContext' $null)) { throw 'The Microsoft Graph session was not opened by the tool: not signed out.' }
                 foreach ($key in @('TenantId','ClientId','Account','AuthType','ContextScope')) {
                     if (-not (Test-PraOrdinalIgnoreCaseEqual ([string](Get-PraValue $current $key '')) ([string](Get-PraValue $s.GraphContext $key '')))) { throw 'The Microsoft Graph session was replaced: not signed out.' }
                 }
-                Disconnect-MgGraph -ErrorAction Stop | Out-Null
+                Microsoft.Graph.Authentication\Disconnect-MgGraph -ErrorAction Stop | Out-Null
             }
             $s.GraphAttempted=$false; $s.Graph=$false
         }
@@ -1403,7 +1439,7 @@ function Initialize-PraCloudPreflight {
             }
             elseif ($needGraph -and -not [bool](Get-PraValue $row 'IsShared' $false)) {
                 Assert-PraGraphSession $Context
-                $readUser={ param($UserId,$Property) Get-MgUser -UserId $UserId -Property $Property -ErrorAction Stop }
+                $readUser={ param($UserId,$Property) Microsoft.Graph.Users\Get-MgUser -UserId $UserId -Property $Property -ErrorAction Stop }
                 $users=@(Invoke-PraCloudCall -Context $Context -Call 'Microsoft Graph user' -Script $readUser -ArgumentList @($upn,@('Id','UserPrincipalName')))
                 $target=Get-PraValue $identities $upn $null
                 if ($users.Count -ne 1 -or -not (Test-PraOrdinalIgnoreCaseEqual ([string](Get-PraValue $users[0] 'Id' '')) ([string](Get-PraValue $target 'ObjectId' ''))) -or
@@ -1570,7 +1606,7 @@ function Get-PraGraphFact {
     $prefetched=($null -ne $Account -and $coversProps -and -not @($props | Where-Object { [object]::ReferenceEquals((Get-PraValue $Account $_ $sentinel),$sentinel) }).Count)
     if ($prefetched) { $users=@($Account) }
     else {
-        $readUser={ param($UserId,$Property) Get-MgUser -UserId $UserId -Property $Property -ErrorAction Stop }
+        $readUser={ param($UserId,$Property) Microsoft.Graph.Users\Get-MgUser -UserId $UserId -Property $Property -ErrorAction Stop }
         $users=@(Invoke-PraCloudCall -Context $Context -Call 'Microsoft Graph user' -Script $readUser -ArgumentList @($lookup,@($props + 'id')))
     }
     if ($users.Count -ne 1 -or $null -eq $users[0]) { throw "Microsoft Graph: user not found or not unique ($Upn)." }
@@ -1595,7 +1631,7 @@ function Get-PraGraphFact {
     if ($Mailbox) { $prov=@($values.provisionedPlans | Where-Object { (Test-PraOrdinalIgnoreCaseEqual (Get-PraValue $_ 'Service' '') 'exchange') -and (Test-PraOrdinalIgnoreCaseEqual (Get-PraValue $_ 'ProvisioningStatus' '') 'Success') }).Count -gt 0 }
     $required=[string](Get-PraValue (Get-PraValue $Context.Config 'Cloud' @{}) 'RequiredSkuPartNumber' '')
     if ($Mailbox -or ($License -and $required)) {
-        $readDetails={ param($UserId) Get-MgUserLicenseDetail -UserId $UserId -All -ErrorAction Stop }
+        $readDetails={ param($UserId) Microsoft.Graph.Users\Get-MgUserLicenseDetail -UserId $UserId -All -ErrorAction Stop }
         $details=@(Invoke-PraCloudCall -Context $Context -Call 'Microsoft Graph licence details' -Script $readDetails -ArgumentList @($lookup))
         foreach ($d in $details) {
             $sku += [string](Get-PraValue $d 'SkuPartNumber' '')

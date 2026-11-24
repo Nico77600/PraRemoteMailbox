@@ -203,11 +203,47 @@ $ProgressPreference = 'SilentlyContinue'
 # It authenticates module\Test-PackageIntegrity.ps1 before running it; there is no unsigned or bypass path.
 & {
     param([Parameter(Mandatory)][string]$PackageRoot)
+    # A reparse point is judged by its tag, not by the attribute. Accepted: the cloud files of OneDrive, data deduplication and WOF (they do not redirect); refused: every tag that
+    # redirects (name-surrogate bit 0x20000000: symbolic links, junctions, mount points), every unknown tag and a tag that cannot be read. The tag is read with FindFirstFileW
+    # (dwReserved0), declared with Reflection.Emit because this runs before the engine exists; a cloud placeholder is not downloaded.
+    function Get-PathReparseTag {
+        param([Parameter(Mandatory)][string]$Path)
+        $api = [AppDomain]::CurrentDomain.GetData('PRA.FindFileApi')
+        if ($null -eq $api) {
+            $module = [Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly([Reflection.AssemblyName]::new('PraReparseTag'), [Reflection.Emit.AssemblyBuilderAccess]::Run).DefineDynamicModule('PraReparseTag')
+            $native = $module.DefineType('Native', 'Public, Abstract, Sealed')
+            foreach ($call in @(@('FindFirstFileW', [IntPtr], @([string], [IntPtr])), @('FindClose', [bool], @([IntPtr])))) {
+                $method = $native.DefinePInvokeMethod($call[0], 'kernel32.dll', $call[0], 'Public, Static, PinvokeImpl', 'Standard', $call[1], [type[]]$call[2], 'Winapi', 'Unicode')
+                $method.SetImplementationFlags('PreserveSig')
+            }
+            $api = $native.CreateType()
+            [AppDomain]::CurrentDomain.SetData('PRA.FindFileApi', $api)
+        }
+        $full = [IO.Path]::GetFullPath($Path)
+        $full = if ($full.StartsWith('\\?\', [StringComparison]::Ordinal)) { $full } elseif ($full.StartsWith('\\', [StringComparison]::Ordinal)) { '\\?\UNC\' + $full.Substring(2) } else { '\\?\' + $full }
+        $data = [Runtime.InteropServices.Marshal]::AllocHGlobal(592)
+        try {
+            $handle = $api::FindFirstFileW($full, $data)
+            if ($handle -eq [IntPtr]::new(-1)) { throw "the reparse tag cannot be read (Windows error $([Runtime.InteropServices.Marshal]::GetLastSystemError()))" }
+            [void]$api::FindClose($handle)
+            if (([Runtime.InteropServices.Marshal]::ReadInt32($data, 0) -band 0x400) -eq 0) { return $null }
+            return [uint32]([long][Runtime.InteropServices.Marshal]::ReadInt32($data, 36) -band 0xFFFFFFFFL)
+        }
+        finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($data) }
+    }
+    function Get-RefusedReparseTag {
+        param([Parameter(Mandatory)]$Item)
+        if (-not ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $null }
+        try { $tag = [long](Get-PathReparseTag $Item.FullName) } catch { return 'UNREADABLE' }
+        if (-not ($tag -band 0x20000000L) -and ((($tag -band 0xFFFF0FFFL) -eq 0x9000001AL) -or $tag -eq 0x80000013L -or $tag -eq 0x80000017L)) { return $null }
+        return $tag.ToString('X8')
+    }
     $verifier = [IO.Path]::GetFullPath([IO.Path]::Combine($PackageRoot, 'module', 'Test-PackageIntegrity.ps1'))
     $cursor = $verifier
     while ($cursor) {
         $item = Microsoft.PowerShell.Management\Get-Item -LiteralPath $cursor -Force -ErrorAction Stop
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Package integrity: reparse point: $cursor" }
+        $refused = Get-RefusedReparseTag $item
+        if ($refused) { throw "Package integrity: reparse point that is not accepted (tag 0x$refused): $cursor" }
         $cursor = [IO.Path]::GetDirectoryName($cursor)
     }
     $signature = Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $verifier -ErrorAction Stop
@@ -1115,6 +1151,7 @@ function Confirm-PraApply {
         After it, the individual writes do not prompt again (unless -Confirm is given explicitly).
     #>
     param([Parameter(Mandatory)][string]$Question)
+    if ($context.AllowMutation -and $context.ContainsKey('Config') -and $context.Config.Count) { Write-PraRunSetting -Context $context -Source $script:RunSettingSource -ConfigPath $ConfigPath -BaseConfigPath $script:BaseConfigPathText }
     if (-not $context.AllowMutation -or $Force -or $script:ConfirmBound) { return }
     $context.CurrentOperation = 'Confirm-Apply'; $context.CurrentIdentity = ''
     Write-Host ''
@@ -1397,6 +1434,8 @@ $script:PreviewPackage = ''
 $script:PackageArgument = ''
 $script:ImportedFolders = @()
 $script:ConfirmBound = $PSBoundParameters.ContainsKey('Confirm')
+$script:RunSettingSource = @{}
+$script:BaseConfigPathText = ''
 # The objects of a partial Convert batch that this run leaves out (not converted by that batch), and what the Next steps need to name them.
 $script:NotConverted = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 $script:PartialContinuation = $null
@@ -1487,6 +1526,26 @@ try {
         Write-PraItem -Context $context -Status Warn -Text '-AcceptRetentionRisk only applies to the Active Directory part of a Recover (-Phase Both or AD): it is ignored in this run.'
     }
 
+    # Start-up checks: they record and warn, and never stop the run.
+    $cloudStep = ((Test-PraOrdinalIn $effectivePhase @('Both','Cloud') -IgnoreCase) -and -not (Test-PraOrdinalIgnoreCaseEqual $Action 'Finalize'))
+    $null = Write-PraRuntimeReport -Context $context -CloudStep:$cloudStep
+    # The value that was given counts: -Verbose:$false is not an output to warn about.
+    $verboseOn = if ($PSBoundParameters.ContainsKey('Verbose')) { [bool]$PSBoundParameters['Verbose'] } else { Test-PraOrdinalIgnoreCaseEqual $VerbosePreference 'Continue' }
+    $debugOn = if ($PSBoundParameters.ContainsKey('Debug')) { [bool]$PSBoundParameters['Debug'] } else { Test-PraOrdinalIn $DebugPreference @('Continue','Inquire','Stop') -IgnoreCase }
+    $diagnosticOutput = ($verboseOn -or $debugOn)
+    Write-PraRunWarning -Context $context -DiagnosticOutput $diagnosticOutput
+    foreach ($shapeWarning in @(Get-PraList $config '_ShapeWarnings')) { Write-PraItem -Context $context -Status Warn -Text ([string]$shapeWarning) }
+    if ($cloudStep -and $config.Cloud.AppId -and $config.Cloud.CertificateThumbprint) { Write-PraCertificateWarning -Context $context -Thumbprint ([string]$config.Cloud.CertificateThumbprint) }
+    # Where each value of "what this run will use" comes from: the command line, the window (the settings that differ from the configuration file), or the configuration file.
+    $script:RunSettingSource = @{}
+    foreach ($difference in $configDifferences) { $script:RunSettingSource[[string]$difference.Key] = 'console' }
+    if ($script:ConfigPathBound) { $script:RunSettingSource['ConfigPath'] = 'command line' }
+    if ($SearchBase) { $script:RunSettingSource['Scope.Mode'] = 'command line'; $script:RunSettingSource['Scope.SearchBase'] = 'command line' }
+    if ($CsvPath) { $script:RunSettingSource['Scope.Mode'] = 'command line'; $script:RunSettingSource['Scope.CsvPath'] = 'command line' }
+    if ($Group) { $script:RunSettingSource['Scope.Mode'] = 'command line'; $script:RunSettingSource['Scope.GroupDN'] = 'command line' }
+    $script:BaseConfigPathText = [string]$BaseConfigPath
+    Write-PraRunSetting -Context $context -Source $script:RunSettingSource -ConfigPath $ConfigPath -BaseConfigPath $script:BaseConfigPathText -Silent
+
     # Steps of this run (numbered x/total in the console).
     $steps = switch ($Action) {
         'Convert' {
@@ -1521,6 +1580,21 @@ try {
     foreach ($forbidden in $config.Storage.ForbiddenBackupRoots) {
         if ($context.AllowMutation -and ($context.BackupFolder.TrimEnd('\') + '\').StartsWith($forbidden, [StringComparison]::OrdinalIgnoreCase)) { throw "Backup folder on a forbidden volume (Storage.ForbiddenBackupRoots): $forbidden" }
     }
+    # Folder exposure (read only), then the Inbox folder of an Apply (created private when it is missing), then what this run will use.
+    $baseFiles = @(if ($BaseConfigPath) { Resolve-PraPath $BaseConfigPath 'BaseConfigPath' $PSScriptRoot })
+    $exposure = Get-PraFolderExposure -Root $PSScriptRoot -Config $config -BaseFile $baseFiles
+    Write-PraFolderExposure -Context $context -Result $exposure
+    if ([bool]$config.Security.RequireProtectedFolders -and @($exposure.Blocking).Count -and -not (Test-PraOrdinalIgnoreCaseEqual $Action 'Check')) {
+        if ($context.AllowMutation) {
+            $typedPhase = if ($Phase) { $Phase } else { '' }
+            $context.NextSteps = @('Remove the rights of the locations above (commands for a window opened as administrator), then start the same command again:') + @(@($exposure.Blocking | ForEach-Object { $_.Fix }) | Select-Object -First 8) + @(Get-PraCommandLine -ActionName $Action -PhaseName $typedPhase -ModeName $effectiveMode -BatchId $(if ($Batch) { $Batch } else { '' }) -KeepFilters)
+            $context.NextOnFailure = $true; $context.NoChangeMade = $true
+            throw (Format-PraExposureRefusal -Result $exposure)
+        }
+        Write-PraItem -Context $context -Status Warn -Text ('Security.RequireProtectedFolders is on: an Apply of this run would stop before it writes anything. ' + (Format-PraExposureRefusal -Result $exposure))
+    }
+    if ($context.AllowMutation) { $null = Initialize-PraInboxFolder -Context $context }
+    else { Write-PraRunSetting -Context $context -Source $script:RunSettingSource -ConfigPath $ConfigPath -BaseConfigPath $script:BaseConfigPathText }
     if ($Batch -and (Test-PraOrdinalIgnoreCaseEqual $Action 'Convert') -and (-not (Test-PraOrdinalIgnoreCaseEqual $effectivePhase 'Cloud'))) {
         # -Phase AD -Batch finishes a batch already converted (synchronisation and transfer package); a new conversion takes its targets from the configuration.
         if (-not (Test-PraOrdinalIgnoreCaseEqual $effectivePhase 'AD')) { throw '-Batch is not used by Convert -Phase Both: the targets come from the configuration (or -Identity). To finish the AD side of a batch already converted, use -Phase AD -Batch <id>; for its Exchange Online part, -Phase Cloud -Batch <id>.' }

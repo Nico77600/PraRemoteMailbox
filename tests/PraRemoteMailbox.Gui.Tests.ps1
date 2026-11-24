@@ -992,9 +992,9 @@ exit 0
                 $box = { param($text) [pscustomobject]@{ Text = $text } }
                 $radio = { param($on) [pscustomobject]@{ IsChecked = $on } }
                 $script:Gui = @{
-                    Defaults = @{ Env = 'PROD'; Dc = 'dc01.example.invalid'; Tenant = 'contoso.onmicrosoft.com'; Org = 'Contoso.onmicrosoft.com'; AppId = 'AAAA'; Thumb = 'ABCDEF'; Repl = $false }
+                    Defaults = @{ Env = 'PROD'; Dc = 'dc01.example.invalid'; Tenant = 'contoso.onmicrosoft.com'; Org = 'Contoso.onmicrosoft.com'; AppId = 'AAAA'; Thumb = 'ABCDEF'; Repl = $false; Req = $false }
                     Controls = @{ F_Env = (& $box 'prod'); F_Dc = (& $box 'DC01.EXAMPLE.INVALID'); F_Tenant = (& $box 'CONTOSO.ONMICROSOFT.COM'); F_Org = (& $box 'contoso.onmicrosoft.com')
-                        F_AppId = (& $box 'aaaa'); F_Thumb = (& $box 'abcdef'); F_Repl = (& $radio $false); S_Signin_Cert = (& $radio $true); S_Signin_Wam = (& $radio $false) } }
+                        F_AppId = (& $box 'aaaa'); F_Thumb = (& $box 'abcdef'); F_Repl = (& $radio $false); F_Req = (& $radio $false); S_Signin_Cert = (& $radio $true); S_Signin_Wam = (& $radio $false) } }
                 $same = Get-PraGuiOverride
                 $modifiedEnv = Test-PraGuiModified 'Env'
                 $script:Gui.Controls.F_Env.Text = 'OTHER'
@@ -2937,5 +2937,164 @@ Describe 'Release 3.2.0 - the console does not keep a batch journal open after i
         finally { Remove-Variable PraGuiJournalCase -Scope Global -ErrorAction SilentlyContinue }
         $completed | Should -BeTrue
         { [IO.File]::Open($journal, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None).Dispose() } | Should -Not -Throw -Because 'the engine appends to this journal'
+    }
+}
+
+Describe 'Release 3.3.0 - console: the paths it opens, the spreadsheet guard, and the lights that the configuration and the exposure check decide (production Gui module, synthetic)' -Tag 'Release330B' {
+    BeforeAll {
+        $script:NewOpenRoot = {
+            $root = Join-Path $script:GuiEvidence ('open-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+            foreach ($folder in 'logs', 'outside') { $null = New-Item -ItemType Directory -Path (Join-Path $root $folder) -Force }
+            Write-GuiTestFile (Join-Path $root 'logs\a.log') 'a'
+            Write-GuiTestFile (Join-Path $root 'logs\b,c.log') 'b'
+            Write-GuiTestFile (Join-Path $root 'outside\secret.log') 's'
+            $root
+        }
+    }
+    It 'compares physical locations: a file inside the folder is opened (in any letter case, with a comma), a junction that leaves the folder is refused' {
+        $root = & $script:NewOpenRoot
+        $logs = Join-Path $root 'logs'
+        $junction = Join-Path $logs 'link'
+        $null = New-Item -ItemType Junction -Path $junction -Target (Join-Path $root 'outside')
+        try {
+            $check = { param($Path, $Folder) InModuleScope PRA.Gui -Parameters @{ Path = $Path; Folder = $Folder } { param($Path, $Folder) Assert-PraGuiUnder $Path $Folder } }
+            (& $check (Join-Path $logs 'a.log') $logs) | Should -BeExactly (Join-Path $logs 'a.log')
+            (& $check (Join-Path $logs 'A.LOG') $logs.ToUpperInvariant()) | Should -BeLike '*a.log'
+            (& $check (Join-Path $logs 'b,c.log') $logs) | Should -BeExactly (Join-Path $logs 'b,c.log')
+            (& $check '' $logs) | Should -BeExactly ''
+            { & $check (Join-Path $junction 'secret.log') $logs } | Should -Throw '*Refused*is not inside*'
+            { & $check (Join-Path $root 'outside\secret.log') $logs } | Should -Throw '*Refused*is not inside*'
+            { & $check (Join-Path $logs 'a.log') '' } | Should -Throw '*nothing is opened*'
+        }
+        finally { [IO.Directory]::Delete($junction) }
+    }
+    It 'starts Explorer and Notepad from the Windows folder, and opens the folder of a file whose path holds a comma instead of selecting it' {
+        (InModuleScope PRA.Gui { Get-PraGuiExplorerArgument 'C:\Data\a.log' }) | Should -BeExactly '/select,"C:\Data\a.log"'
+        (InModuleScope PRA.Gui { Get-PraGuiExplorerArgument 'C:\Data\b,c.log' }) | Should -BeExactly '"C:\Data"'
+        $text = [IO.File]::ReadAllText($script:GuiModule)
+        $text | Should -Not -Match "Process\]::Start\('(explorer|notepad)\.exe'"
+        $text | Should -Match "Join-Path \`$env:SystemRoot 'explorer\.exe'"
+        $text | Should -Match "Join-Path \`$env:SystemRoot 'System32\\notepad\.exe'"
+    }
+    It 'removes the guard of a formula that the CSV of the engine puts after leading spaces, and only that' {
+        foreach ($case in @(@("'=cmd", '=cmd'), @("' +1", ' +1'), @("'  `t@sum", "  `t@sum"), @("'plain", "'plain"), @('=cmd', '=cmd'))) {
+            (InModuleScope PRA.Gui -Parameters @{ Value = $case[0] } { param($Value) Remove-PraGuiCsvGuard $Value }) | Should -BeExactly $case[1]
+        }
+    }
+    It 'does not send a request to Microsoft 365 or to the Entra Connect server when Console.NetworkProbes is Off, in any letter case, and says so in the lights' -ForEach @(@{ Value = 'Off' }, @{ Value = 'oFF' }, @{ Value = 'OFF' }) {
+        $result = InModuleScope PRA.Gui -Parameters @{ Value = $Value } {
+            param($Value)
+            $saved = $script:Gui
+            try {
+                $detect = [pscustomobject]@{ Lights = @([ordered]@{ Name = 'Entra Connect sync'; Status = 'Ok'; Detail = 'configured' }); AD = $true; Cloud = $true; Role = 'Both' }
+                $probe = { throw 'a probe was started' }
+                $script:Gui = @{ State = @{ Config = @{ Console = @{ NetworkProbes = $Value }; EntraConnect = @{ Sync = $true; Server = 'sync.contoso.invalid' } } }; Detect = $detect; NetProbe = $probe; SyncProbe = $probe; NetJob = $null; NetResult = $null; SyncJob = $null; SyncResult = $null }
+                Add-PraGuiNetworkLight
+                Add-PraGuiSyncLight
+                [pscustomobject]@{ Off = (Test-PraGuiProbesOff); Lights = @($detect.Lights | ForEach-Object { $_.Name + '|' + $_.Status + '|' + $_.Detail }) }
+            }
+            finally { $script:Gui = $saved }
+        }
+        $result.Off | Should -BeTrue
+        ($result.Lights -join "`n") | Should -BeLike '*Entra Connect sync|Info|Not tested from this window (Console.NetworkProbes is Off)*sync.contoso.invalid*'
+        ($result.Lights -join "`n") | Should -BeLike '*Microsoft 365 reachable|Info|Not tested (Console.NetworkProbes is Off*'
+    }
+    It 'keeps the tests of Auto: nothing is skipped, and a missing Console section means Auto' {
+        $off = InModuleScope PRA.Gui {
+            $saved = $script:Gui
+            try {
+                $script:Gui = @{ State = @{ Config = @{ Console = @{ NetworkProbes = 'Auto' } } } }; $a = Test-PraGuiProbesOff
+                $script:Gui = @{ State = @{ Config = @{ Environment = 'X' } } }; $b = Test-PraGuiProbesOff
+                $script:Gui = $null; $c = Test-PraGuiProbesOff
+                @($a, $b, $c)
+            }
+            finally { $script:Gui = $saved }
+        }
+        @($off | Where-Object { $_ }).Count | Should -Be 0
+    }
+    It 'adds one light for the folder permissions: green when nothing is exposed, amber with the command that removes the rights, asked once until Refresh' {
+        $lights = InModuleScope PRA.Gui {
+            $saved = $script:Gui
+            try {
+                $calls = [pscustomobject]@{ Count = 0 }
+                $answer = [pscustomobject]@{ Findings = @([pscustomobject]@{ Fix = 'icacls "C:\PRA\Backups" /remove:g *S-1-5-32-545' }); Checked = 5 }
+                $clean = [pscustomobject]@{ Findings = @(); Checked = 5 }
+                $detect = [pscustomobject]@{ Lights = @(); AD = $true; Cloud = $true; Role = 'Both' }
+                $script:Gui = @{ State = @{ Config = @{ Environment = 'X' } }; Root = 'C:\PRA'; Detect = $detect; FolderResult = $null; FolderProbe = { param($Root, $Config) $calls.Count++; $answer }.GetNewClosure() }
+                Add-PraGuiFolderLight; Add-PraGuiFolderLight
+                $first = @($detect.Lights | ForEach-Object { $_.Name + '|' + $_.Status + '|' + $_.Detail })
+                $script:Gui.FolderProbe = { param($Root, $Config) $calls.Count++; $clean }.GetNewClosure()
+                $detect2 = [pscustomobject]@{ Lights = @(); AD = $true; Cloud = $true; Role = 'Both' }; $script:Gui.Detect = $detect2
+                Add-PraGuiFolderLight -Refresh
+                [pscustomobject]@{ First = $first; Calls = $calls.Count; Second = @($detect2.Lights | ForEach-Object { $_.Name + '|' + $_.Status }) }
+            }
+            finally { $script:Gui = $saved }
+        }
+        $lights.First.Count | Should -Be 2
+        $lights.First[0] | Should -BeLike 'Folder permissions|Warn|*icacls "C:\PRA\Backups" /remove:g *S-1-5-32-545*Nothing is blocked*'
+        $lights.Calls | Should -Be 2
+        $lights.Second | Should -Be @('Folder permissions|Ok')
+    }
+    It 'has a checkbox for Security.RequireProtectedFolders like the other run settings: a key, a row, a reset, a default from the configuration file and an override' {
+        $text = [IO.File]::ReadAllText($script:GuiModule)
+        $text | Should -Match "GuiSettingKeys = @\('Env'.*'Repl','Req','ExpConfig'\)"
+        $text | Should -Match 'Req=\[bool\]\$cfg\.Security\.RequireProtectedFolders'
+        $text | Should -Match 'override\.Security=@\{ RequireProtectedFolders='
+        $xaml = [IO.File]::ReadAllText((Join-Path $script:GuiProjectRoot 'module\PRA.Gui.xaml'))
+        foreach ($name in 'Row_Req', 'M_Req', 'R_Req', 'F_Req') { $xaml | Should -Match ('x:Name="' + $name + '"') }
+    }
+    It 'follows the configuration file for the checkbox, marks it when it differs and passes the override to the engine (real window, synthetic probes)' {
+        $runtime = New-GuiTestRoot
+        Write-GuiTestFile $runtime.Config "@{Environment='GuiSynthetic'; Scope=@{Mode='Auto'}; Licensing=@{Enabled=`$false}; EntraConnect=@{Sync=`$true;Server='sync.contoso.invalid'}; Execution=@{Phase='AD'}; Console=@{NetworkProbes='oFf'}; Security=@{RequireProtectedFolders=`$true}}"
+        $probe = Join-Path $runtime.Root 'req-probe.ps1'
+        Write-GuiTestFile $probe @'
+param($Common,$Gui,$Root,$Config)
+$ErrorActionPreference='Stop'
+Import-Module $Common -Force
+Import-Module $Gui -Force
+function Pump([int]$Milliseconds=60){
+ $frame=New-Object Windows.Threading.DispatcherFrame
+ $pump=New-Object Windows.Threading.DispatcherTimer
+ $pump.Interval=[timespan]::FromMilliseconds($Milliseconds);$pump.Tag=$frame
+ $pump.Add_Tick({param($s)$s.Tag.Continue=$false;$s.Stop()})
+ $pump.Start();[Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+function Click($Window,[string]$Name){ $Window.Controls[$Name].RaiseEvent((New-Object Windows.RoutedEventArgs ([Windows.Controls.Button]::ClickEvent))) }
+$detect={ param($Request) [pscustomobject]@{ Lights=@([ordered]@{Name='RSAT ActiveDirectory';Status='Ok';Detail='synthetic'},[ordered]@{Name='Entra Connect sync';Status='Ok';Detail='configured'}); AD=$true; Cloud=$true; Role='Both' } }
+$net={ param($HostName,$Seconds) throw 'a network probe was started' }
+$folders={ param($Root,$Config) [pscustomobject]@{ Findings=@([pscustomobject]@{ Fix='icacls "C:\PRA" /remove:g *S-1-1-0' }); Checked=3 } }
+$g=New-PraGuiWindow -Root $Root -ConfigPath $Config -Version 'Synthetic' -PrerequisiteProbe $detect -NetworkProbe $net -SyncProbe $net -FolderProbe $folders
+$g.Form.Show()
+try {
+ $c=$g.Controls
+ Pump 200
+ if(-not $c.F_Req.IsChecked){throw 'The checkbox does not follow Security.RequireProtectedFolders of the configuration file'}
+ if($c.M_Req.Visibility -ne 'Collapsed'){throw 'The checkbox is marked as modified although it is the value of the file'}
+ $names=@($g.LightRows | ForEach-Object { [string]$_.Name+'|'+[string]$_.Status })
+ if($names -notcontains 'Folder permissions|Warn'){throw ('No amber light for the folders: '+($names -join ';'))}
+ if($names -notcontains 'Microsoft 365 reachable|Info'){throw ('Probes Off: no light that says so: '+($names -join ';'))}
+ Click $g 'BtnChange'
+ $c.F_Req.IsChecked=$false; Pump 100
+ if($c.M_Req.Visibility -ne 'Visible'){throw 'A changed checkbox is not marked'}
+ $override=& (Get-Module PRA.Gui) { Get-PraGuiOverride }
+ if($override.Security.RequireProtectedFolders -ne $false -or $override.Count -ne 1){throw 'The override does not carry the checkbox'}
+ Click $g 'R_Req'; Pump 100
+ if(-not $c.F_Req.IsChecked -or $c.M_Req.Visibility -ne 'Collapsed'){throw 'Reset did not restore the value of the file'}
+ if((& (Get-Module PRA.Gui) { Get-PraGuiOverride }).Count -ne 0){throw 'An override remains after Reset'}
+ [Console]::WriteLine('GUI-REQ-PASS')
+} finally {$g.Form.Close()}
+'@
+        $tokens = @('-NoProfile', '-NonInteractive', '-STA', '-File', $probe, '-Common', $script:GuiCommon, '-Gui', $script:GuiModule, '-Root', $runtime.Root, '-Config', $runtime.Config)
+        $info = New-Object Diagnostics.ProcessStartInfo
+        $info.FileName = (Join-Path $PSHOME 'pwsh.exe'); $info.Arguments = (@($tokens | ForEach-Object { ConvertTo-PraGuiNativeArgument $_ }) -join ' ')
+        $info.UseShellExecute = $false; $info.CreateNoWindow = $true; $info.RedirectStandardOutput = $true; $info.RedirectStandardError = $true
+        $process = [Diagnostics.Process]::Start($info)
+        $out = $process.StandardOutput.ReadToEndAsync(); $err = $process.StandardError.ReadToEndAsync()
+        try {
+            $process.WaitForExit(120000) | Should -BeTrue
+            $process.ExitCode | Should -Be 0 -Because ($out.Result + $err.Result)
+            $out.Result | Should -Match 'GUI-REQ-PASS'
+        }
+        finally { $process.Dispose() }
     }
 }

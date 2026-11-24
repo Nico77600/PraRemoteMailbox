@@ -221,4 +221,27 @@
         Enabled = $true                      # CSV + HTML report of each run
         Folder  = '.\reports'
     }
+
+    # ---------------------------------------------------------------------
+    # Protection of the folders of the run. At every start the tool reads (never changes) who can write to the package folder, the configuration
+    # and list files, the backup folder with Inbox, Outbox and Finalize-*, the log and report folders, the folders of the modules and the PowerShell
+    # folder, and who can read the backup, log and report folders. Anything outside SYSTEM, Administrators, the account that runs the tool and the
+    # domain administrators is one warning with the icacls command that removes it.
+    #   RequireProtectedFolders = $true : an Apply (never a Preview, never a Check) stops before it writes anything when the package, configuration,
+    #                  list, backup, log or report folders are exposed; a Preview says that the Apply would stop. The folders of PowerShell and of the
+    #                  modules are only warned about. The window has a checkbox for one run. OFF by default.
+    #   AcceptedWriterSids : SIDs (S-1-5-...) that you accept as writers or readers, for example a group of your own administrators: they are not reported.
+    # ---------------------------------------------------------------------
+    Security = @{
+        RequireProtectedFolders = $false
+        AcceptedWriterSids      = @()
+    }
+
+    # The window (-Gui).
+    #   NetworkProbes = Auto : the Setup page tests that Microsoft 365 can be reached (HTTPS requests to the sign-in and Exchange Online addresses) and, when
+    #                  an Entra Connect server is set, that it can be used (a remote command). Off : none of these tests is made, the lights say so (use it on
+    #                  an Active Directory server that must stay isolated). Auto or Off, in any letter case.
+    Console = @{
+        NetworkProbes = 'Auto'
+    }
 }

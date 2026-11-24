@@ -129,7 +129,7 @@ $required = @(
 $distributionOnly = @('CHANGELOG.md')
 # Written or edited by the administrator; data, never executed. The operational lists are CSV files of config\.
 $editableFiles = @('config\PraRemoteMailbox.config.psd1')
-# Created at run time, never loaded as code: exact names, at the package root only.
+# Created at run time, never loaded as code: these names (the letter case is not compared, as the file system does not), at the package root only.
 $generatedFolders = @('Backups', 'logs', 'reports')
 $inventory = @($required) + @($distributionOnly)
 # Ordinal comparisons only: on .NET with ICU, -eq/-ceq/-in/-cin ignore zero-weight characters (U+0001, U+200B, ...), so "a" -ceq "a<U+0001>" is true.
@@ -139,17 +139,82 @@ function Test-OrdinalIn([AllowNull()][string]$Value, [string[]]$Set) {
     foreach ($item in $Set) { if ([string]::Equals($Value, $item, [StringComparison]::Ordinal)) { return $true } }
     return $false
 }
+function Test-OrdinalIgnoreCaseIn([AllowNull()][string]$Value, [string[]]$Set) {
+    foreach ($item in $Set) { if ([string]::Equals($Value, $item, [StringComparison]::OrdinalIgnoreCase)) { return $true } }
+    return $false
+}
+# A reparse point is judged by its tag, not by the attribute (the same text is in the bootstrap of every runtime file). Accepted: the cloud files of OneDrive
+# (0x9000001A and its variants, that is the tag with the bits 0x0000F000 cleared), data deduplication 0x80000013 and WOF 0x80000017: they do not redirect. Refused: every tag
+# with the name-surrogate bit 0x20000000 (symbolic links, junctions, mount points), every other tag, and a tag that cannot be read. The SHA256 of the signed manifest still
+# detects any change of content. FindFirstFileW reads dwReserved0 from the directory entry without opening the item, so a cloud placeholder is not downloaded.
+function Get-PathReparseTag {
+    param([Parameter(Mandatory)][string]$Path)
+    $api = [AppDomain]::CurrentDomain.GetData('PRA.FindFileApi')
+    if ($null -eq $api) {
+        $module = [Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly([Reflection.AssemblyName]::new('PraReparseTag'), [Reflection.Emit.AssemblyBuilderAccess]::Run).DefineDynamicModule('PraReparseTag')
+        $native = $module.DefineType('Native', 'Public, Abstract, Sealed')
+        foreach ($call in @(@('FindFirstFileW', [IntPtr], @([string], [IntPtr])), @('FindClose', [bool], @([IntPtr])))) {
+            $method = $native.DefinePInvokeMethod($call[0], 'kernel32.dll', $call[0], 'Public, Static, PinvokeImpl', 'Standard', $call[1], [type[]]$call[2], 'Winapi', 'Unicode')
+            $method.SetImplementationFlags('PreserveSig')
+        }
+        $api = $native.CreateType()
+        [AppDomain]::CurrentDomain.SetData('PRA.FindFileApi', $api)
+    }
+    $full = [IO.Path]::GetFullPath($Path)
+    $full = if ($full.StartsWith('\\?\', [StringComparison]::Ordinal)) { $full } elseif ($full.StartsWith('\\', [StringComparison]::Ordinal)) { '\\?\UNC\' + $full.Substring(2) } else { '\\?\' + $full }
+    $data = [Runtime.InteropServices.Marshal]::AllocHGlobal(592)
+    try {
+        $handle = $api::FindFirstFileW($full, $data)
+        if ($handle -eq [IntPtr]::new(-1)) { throw "the reparse tag cannot be read (Windows error $([Runtime.InteropServices.Marshal]::GetLastSystemError()))" }
+        [void]$api::FindClose($handle)
+        if (([Runtime.InteropServices.Marshal]::ReadInt32($data, 0) -band 0x400) -eq 0) { return $null }
+        return [uint32]([long][Runtime.InteropServices.Marshal]::ReadInt32($data, 36) -band 0xFFFFFFFFL)
+    }
+    finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($data) }
+}
+function Test-ReparseTagAllowed([long]$Tag) {
+    if ($Tag -band 0x20000000L) { return $false }
+    return (($Tag -band 0xFFFF0FFFL) -eq 0x9000001AL) -or $Tag -eq 0x80000013L -or $Tag -eq 0x80000017L
+}
+function Get-RefusedReparseTag($Item) {
+    if (-not ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $null }
+    try { $tag = [long](Get-PathReparseTag $Item.FullName) } catch { return 'UNREADABLE' }
+    if (Test-ReparseTagAllowed $tag) { return $null }
+    return $tag.ToString('X8')
+}
+function Get-ReadFailureCode($Exception) {
+    for ($depth = 0; $null -ne $Exception -and $depth -lt 8; $depth++) {
+        if ($Exception -is [ComponentModel.Win32Exception]) { return [int]$Exception.NativeErrorCode }
+        $hresult = [long]$Exception.HResult -band 0xFFFFFFFFL
+        if (($hresult -shr 16) -eq 0x8007) { return [int]($hresult -band 0xFFFFL) }
+        $Exception = $Exception.InnerException
+    }
+    return 0
+}
+function Get-PackageFileHash([string]$Path) {
+    try { (Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash }
+    catch {
+        # 362, 369, 386, 388, 389, 393, 398, 404 and 426 are the Windows errors of a cloud file that is not downloaded and cannot be downloaded now.
+        if (Test-OrdinalIn ([string](Get-ReadFailureCode $_.Exception)) @('362', '369', '386', '388', '389', '393', '398', '404', '426')) {
+            throw "Package integrity: this cloud file (OneDrive) is not downloaded and cannot be downloaded now: $Path. Reconnect this computer to the network so that the file can be downloaded, then start the tool again, or install the tool outside OneDrive."
+        }
+        throw
+    }
+}
 function Assert-PlainPath([string]$Path, [bool]$Directory = $false) {
     if (-not (Microsoft.PowerShell.Management\Test-Path -LiteralPath $Path)) { throw "Package integrity: missing path: $Path" }
     $item = Microsoft.PowerShell.Management\Get-Item -LiteralPath $Path -Force -ErrorAction Stop
-    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint -or $item.PSIsContainer -ne $Directory) {
+    $refused = Get-RefusedReparseTag $item
+    if ($refused) { throw "Package integrity: reparse point that is not accepted (tag 0x$refused): $Path" }
+    if ($item.PSIsContainer -ne $Directory) {
         throw "Package integrity: unsafe path or unexpected type: $Path"
     }
     $parent = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path))
     while ($parent) {
         $ancestor = Microsoft.PowerShell.Management\Get-Item -LiteralPath $parent -Force -ErrorAction Stop
-        if ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            throw "Package integrity: reparse-point ancestor: $parent"
+        $refused = Get-RefusedReparseTag $ancestor
+        if ($refused) {
+            throw "Package integrity: reparse-point ancestor that is not accepted (tag 0x$refused): $parent"
         }
         $parent = [IO.Path]::GetDirectoryName($parent)
     }
@@ -194,7 +259,7 @@ foreach ($entry in $manifest.Files) {
     if ((Test-OrdinalIn $entry.Path $distributionOnly) -and -not $Distribution -and
         -not (Microsoft.PowerShell.Management\Test-Path -LiteralPath $path)) { continue }
     Assert-PlainPath $path
-    $hash = (Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash
+    $hash = Get-PackageFileHash $path
     if (-not (Test-Ordinal $hash $entry.Sha256)) { throw "Package integrity: SHA256 mismatch: $($entry.Path)" }
     if ($entry.Path -cmatch '\.ps(m1|d1|1)$') { Assert-OwnerSignature $path }
 }
@@ -207,9 +272,10 @@ while ($queue.Count) {
     $directory = $queue.Dequeue()
     foreach ($item in Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $directory -Force -ErrorAction Stop) {
         $relative = $item.FullName.Substring($rootPath.Length + 1)
-        if ((Test-Ordinal $directory $rootPath) -and $item.PSIsContainer -and (Test-OrdinalIn $item.Name $generatedFolders)) { continue }
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            throw "Package integrity: protected reparse point: $relative"
+        if ((Test-Ordinal $directory $rootPath) -and $item.PSIsContainer -and (Test-OrdinalIgnoreCaseIn $item.Name $generatedFolders)) { continue }
+        $refused = Get-RefusedReparseTag $item
+        if ($refused) {
+            throw "Package integrity: protected reparse point that is not accepted (tag 0x$refused): $relative"
         }
         if ($item.PSIsContainer) { $queue.Enqueue($item.FullName); continue }
         if (Test-OrdinalIn $relative $editableFiles) { continue }

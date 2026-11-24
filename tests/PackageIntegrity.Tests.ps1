@@ -506,3 +506,120 @@ Describe 'Native state of the real package - no substitution (honest, state-depe
         }
     }
 }
+
+Describe 'Release 3.3.0 - a reparse point is judged by its tag, and the generated folders are compared without their letter case' -Tag 'Release330B' {
+    BeforeAll {
+        $script:LoadVerifierFunction = {
+            param([string[]]$Name)
+            $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $script:Source 'module\Test-PackageIntegrity.ps1'), [ref]$null, [ref]$null)
+            foreach ($item in $Name) {
+                $function = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $item }, $true)
+                if ($null -eq $function) { throw "function $item not found" }
+                $function.Extent.Text
+            }
+        }
+    }
+    It 'accepts only the tags of OneDrive, data deduplication and WOF, and refuses every name-surrogate tag, every other tag and a zero tag (<Name>)' -ForEach @(
+        @{ Name = 'symbolic link'; Tag = 'A000000C'; Allowed = $false }
+        @{ Name = 'junction and mount point'; Tag = 'A0000003'; Allowed = $false }
+        @{ Name = 'name surrogate bit alone'; Tag = '20000000'; Allowed = $false }
+        @{ Name = 'OneDrive'; Tag = '9000001A'; Allowed = $true }
+        @{ Name = 'OneDrive variant'; Tag = '9000101A'; Allowed = $true }
+        @{ Name = 'OneDrive last variant'; Tag = '9000F01A'; Allowed = $true }
+        @{ Name = 'a cloud tag of another family'; Tag = '9000001B'; Allowed = $false }
+        @{ Name = 'data deduplication'; Tag = '80000013'; Allowed = $true }
+        @{ Name = 'WOF'; Tag = '80000017'; Allowed = $true }
+        @{ Name = 'an unknown Microsoft tag'; Tag = '80000018'; Allowed = $false }
+        @{ Name = 'hierarchical storage'; Tag = 'C0000004'; Allowed = $false }
+        @{ Name = 'zero'; Tag = '00000000'; Allowed = $false }
+    ) {
+        . ([scriptblock]::Create((& $script:LoadVerifierFunction 'Test-ReparseTagAllowed')))
+        (Test-ReparseTagAllowed ([Convert]::ToUInt32($Tag, 16))) | Should -Be $Allowed
+    }
+    It 'reads the tag of a junction without opening it, nothing for a folder, and refuses a tag it cannot read' {
+        . ([scriptblock]::Create((& $script:LoadVerifierFunction 'Get-PathReparseTag', 'Test-ReparseTagAllowed', 'Get-RefusedReparseTag')))
+        $root = Join-Path $script:Work ('tag-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $target = Join-Path $root 'target'; $junction = Join-Path $root 'junction'
+        $null = New-Item -ItemType Directory -Path $target -Force
+        $null = New-Item -ItemType Junction -Path $junction -Target $target
+        try {
+            (Get-PathReparseTag $target) | Should -BeNullOrEmpty
+            (Get-PathReparseTag $junction) | Should -Be ([Convert]::ToUInt32('A0000003', 16))
+            (Get-RefusedReparseTag (Get-Item -LiteralPath $target -Force)) | Should -BeNullOrEmpty
+            (Get-RefusedReparseTag (Get-Item -LiteralPath $junction -Force)) | Should -BeExactly 'A0000003'
+            function Get-PathReparseTag { param($Path) throw 'cannot be read' }
+            (Get-RefusedReparseTag (Get-Item -LiteralPath $junction -Force)) | Should -BeExactly 'UNREADABLE'
+            function Get-PathReparseTag { param($Path) [Convert]::ToUInt32('9000001A', 16) }
+            (Get-RefusedReparseTag (Get-Item -LiteralPath $junction -Force)) | Should -BeNullOrEmpty
+        }
+        finally { [IO.Directory]::Delete($junction); Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    It 'applies the same rule in the bootstrap of a runtime file (<Relative>): a tag read as <Tag> gives <Expected>' -ForEach @(
+        @{ Relative = 'Invoke-PraRemoteMailbox.ps1'; Tag = 'A000000C'; Expected = 'A000000C' }
+        @{ Relative = 'Invoke-PraRemoteMailbox.ps1'; Tag = '9000001A'; Expected = '' }
+        @{ Relative = 'module\PRA.Common.psm1'; Tag = '9000F01A'; Expected = '' }
+        @{ Relative = 'module\PRA.Directory.psm1'; Tag = '80000013'; Expected = '' }
+        @{ Relative = 'module\PRA.Backup.psm1'; Tag = '80000017'; Expected = '' }
+        @{ Relative = 'module\PRA.Gui.psm1'; Tag = '80000018'; Expected = '80000018' }
+        @{ Relative = 'module\PRA.Cloud.psm1'; Tag = 'A0000003'; Expected = 'A0000003' }
+        @{ Relative = 'PraRemoteMailbox.psm1'; Tag = '20000000'; Expected = '20000000' }
+        @{ Relative = 'module\PRA.Gui.Directory.ps1'; Tag = 'THROW'; Expected = 'UNREADABLE' }
+    ) {
+        $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $script:Source $Relative), [ref]$null, [ref]$null)
+        $function = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-RefusedReparseTag' }, $true)
+        $function | Should -Not -BeNullOrEmpty
+        $root = Join-Path $script:Work ('boot-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $target = Join-Path $root 'target'; $junction = Join-Path $root 'junction'
+        $null = New-Item -ItemType Directory -Path $target -Force
+        $null = New-Item -ItemType Junction -Path $junction -Target $target
+        try {
+            $script:StubTag = $Tag
+            function Get-PathReparseTag { param($Path) if ($script:StubTag -ceq 'THROW') { throw 'cannot be read' }; [Convert]::ToUInt32($script:StubTag, 16) }
+            . ([scriptblock]::Create($function.Extent.Text))
+            $answer = Get-RefusedReparseTag (Get-Item -LiteralPath $junction -Force)
+            if ($Expected) { $answer | Should -BeExactly $Expected } else { $answer | Should -BeNullOrEmpty }
+            (Get-RefusedReparseTag (Get-Item -LiteralPath $target -Force)) | Should -BeNullOrEmpty
+        }
+        finally { [IO.Directory]::Delete($junction); Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    It 'carries the same tag rule in the bootstrap of every runtime file and in the verifier' {
+        $files = @(Get-PraSignedPowerShellFiles | Where-Object { $_ -notmatch '\.psd1$' })
+        $files.Count | Should -Be 9
+        foreach ($relative in $files) {
+            $text = [IO.File]::ReadAllText((Join-Path $script:Source $relative))
+            foreach ($fragment in '0x20000000L', '0xFFFF0FFFL', '0x9000001AL', '0x80000013L', '0x80000017L', 'FindFirstFileW', "return 'UNREADABLE'") { $text | Should -BeLike ('*' + $fragment + '*') -Because ($relative + ' ' + $fragment) }
+            $text | Should -Not -Match 'Package integrity: reparse point: '
+        }
+    }
+    It 'keeps the entry script, the verifier and every bootstrap copy parsable by Windows PowerShell 5.1, so that it can refuse cleanly at the version requirement' {
+        Test-Path -LiteralPath $script:Ps51 -PathType Leaf | Should -BeTrue -Because 'powershell.exe is part of Windows'
+        $files = @(Get-PraSignedPowerShellFiles | Where-Object { $_ -notmatch '\.psd1$' })
+        $files.Count | Should -Be 9
+        foreach ($relative in $files) {
+            $path = Join-Path $script:Source $relative
+            $command = '$e = $null; $t = $null; [void][Management.Automation.Language.Parser]::ParseFile(''' + $path.Replace("'", "''") + ''', [ref]$t, [ref]$e); ''ERRORS='' + @($e).Count; if (@($e).Count) { $e[0].Message }'
+            $output = & $script:Ps51 -NoLogo -NoProfile -NonInteractive -Command $command 2>&1 | ForEach-Object { [string]$_ }
+            ($output -join ' ') | Should -Match '^ERRORS=0\s*$' -Because $relative
+        }
+    }
+    It 'accepts the generated folders Backups, logs and reports in any letter case, and refuses another folder with files' {
+        $case = Copy-Case
+        foreach ($name in 'backups', 'LOGS', 'Reports') { $null = New-Item -ItemType Directory -Path (Join-Path $case $name) -Force; [IO.File]::WriteAllText((Join-Path $case ($name + '\run.txt')), 'generated') }
+        $result = Invoke-Verifier $case -Distribution
+        $result.Code | Should -Be 0 -Because $result.Text
+        $null = New-Item -ItemType Directory -Path (Join-Path $case 'Backupz') -Force
+        [IO.File]::WriteAllText((Join-Path $case 'Backupz\run.txt'), 'not generated')
+        $refused = Invoke-Verifier $case -Distribution
+        $refused.Code | Should -Not -Be 0
+        $refused.Text | Should -Match 'Package integrity: unexpected stable file: Backupz'
+    }
+    It 'still refuses a junction in a stable folder, with its tag in the message' {
+        $case = Copy-Case
+        $moved = Join-Path $script:Work ('tagmoved-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        Move-Item -LiteralPath (Join-Path $case 'templates') -Destination $moved
+        $null = New-Item -ItemType Junction -Path (Join-Path $case 'templates') -Target $moved
+        $result = Invoke-Verifier $case -Distribution
+        $result.Code | Should -Not -Be 0
+        $result.Text | Should -Match 'Package integrity: reparse[- ]point.*not accepted \(tag 0xA0000003\)'
+    }
+}

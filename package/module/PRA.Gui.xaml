@@ -445,6 +445,18 @@
   <StackPanel Grid.Row="1"><WrapPanel><RadioButton x:Name="S_Scope_All" GroupName="G_Scope" Style="{StaticResource Seg}" Content="All"/><RadioButton x:Name="S_Scope_UsersOnly" GroupName="G_Scope" Style="{StaticResource Seg}" Content="Users only"/><RadioButton x:Name="S_Scope_SharedOnly" GroupName="G_Scope" Style="{StaticResource Seg}" Content="Shared only"/></WrapPanel></StackPanel>
   <TextBlock Grid.Row="2" Text="Which kinds of mailboxes are handled." Style="{StaticResource Hint}" Margin="0,4,0,0"/>
 </Grid>
+              <Grid x:Name="Row_Req" Width="430" Margin="0,0,20,12">
+  <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+  <Grid Margin="0,0,0,5" MinHeight="22">
+    <TextBlock Text="Protected folders" Style="{StaticResource RowLabel}" VerticalAlignment="Center"/>
+    <StackPanel x:Name="M_Req" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Visibility="Collapsed">
+      <Border Style="{StaticResource Pill}" Background="{DynamicResource PraAccentSoft}" Padding="8,1"><TextBlock Text="modified" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource PraBrandText}"/></Border>
+      <Button x:Name="R_Req" Style="{StaticResource LinkBtn}" Content="Reset" ToolTip="Back to the value of the configuration file" Margin="4,0,0,0"/>
+    </StackPanel>
+  </Grid>
+  <StackPanel Grid.Row="1"><CheckBox x:Name="F_Req" Content="Stop an Apply before it writes anything when a folder of the tool is exposed"/></StackPanel>
+  <TextBlock Grid.Row="2" Text="The tool always warns when other accounts can change or read its folders. This turns the warning into a stop for the Apply of this run (a Preview only says it would stop)." Style="{StaticResource Hint}" Margin="0,4,0,0" TextWrapping="Wrap"/>
+</Grid>
               <Grid x:Name="Row_Repl" Width="430" Margin="0,0,20,12">
   <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
   <Grid Margin="0,0,0,5" MinHeight="22">

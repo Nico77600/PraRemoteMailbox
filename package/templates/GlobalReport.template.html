@@ -431,7 +431,7 @@ footer { color: var(--muted); font-size: 12px; margin-top: 8px; }
   // ---- Export of the filtered objects, and of their journeys: ALL matching objects and ALL their lines, in batches ----
   const csvCell = v => {
     let s = txt(v);
-    if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+    if (/^(?:[=+\-@\t\r]|\s+[=+\-@])/.test(s)) s = "'" + s;
     return '"' + s.replace(/"/g, '""') + '"';
   };
   async function exportCsv(button, name, header, lineAt) {

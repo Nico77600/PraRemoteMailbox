@@ -254,7 +254,7 @@ check | Done | on-premises again
 
 | Item | AD server (phase AD / Both) | Cloud server (phase Cloud / Both) |
 |---|---|---|
-| **PowerShell 7.5 or later** (`pwsh.exe`; Windows PowerShell 5.1 is refused) | required | required |
+| **PowerShell 7.5 or later**, 7.6 LTS recommended (`pwsh.exe`; Windows PowerShell 5.1 is refused; 7.5 works and is warned about at every start) | required | required |
 | RSAT module `ActiveDirectory` (loaded natively by PowerShell 7 on Windows 10 1809+ / Windows Server 2019+) | required | not required for phase Cloud; final AD restoration always runs separately |
 | Entra Connect | the tool runs on the Entra Connect server (module `ADSync`, loaded through the Windows PowerShell compatibility layer), **or** WinRM to `EntraConnect.Server` (the cycle then runs in the Windows PowerShell 5.1 endpoint of that server) | — |
 | `ExchangeOnlineManagement` **3.10.1** or later, installed for PowerShell 7 | phase Both | required |
@@ -406,7 +406,9 @@ Certificate sign-in for unattended runs: [annex C](#annex-c--certificate-sign-in
 The installed package is verified every time it starts. `module\Test-PackageIntegrity.ps1` and `PackageIntegrity.psd1` must carry the owner's timestamped Authenticode signature (certificate thumbprint `0F28E442889F17B5F4D251E8F96E7CC6E2C9C6D6`), every PowerShell file of the package must be signed by the same owner, and every stable file (modules, XAML, report template, sample CSV files, README, licence, change log, guide, images) must match the signed manifest. A changed, missing, duplicated, unexpected or reparse-point file stops `Invoke-PraRemoteMailbox.ps1`, the modules and the GUI helper **before** any import, window or operation. There is no unsigned mode, no switch and no environment variable to bypass it.
 **Not** covered, on purpose: `config\PraRemoteMailbox.config.psd1` and the CSV lists you keep in `config\` (your data) and the generated `Backups\`, `logs\` and `reports\`. A signature detects a change; it does not stop the file system from being written.
 
-> **Output folders.** `Storage.BackupFolder`, `Logging.Folder` and `Report.Folder` must be either a folder outside the package or, inside the package, exactly the canonical `Backups`, `logs` and `reports` folder (a sub-folder of its own canonical folder is accepted, the name is case-sensitive). Any other folder inside the package, such as `.\audit`, is refused with a clear message before a file is written, because the integrity check would reject the unexpected files at the next start. Choose an external path for a custom location. The test uses the physical location resolved by Windows: a `\\?\` prefix, an 8.3 name, a junction, a SUBST drive or an alias such as `C:\Documents and Settings` cannot hide the package (an accepted canonical folder is then used under its physical path), and a path whose location cannot be resolved is refused rather than assumed to be external.
+A reparse point on the path of the package or inside it (junction, symbolic link, mount point) is refused, because it can send the tool to another place. The decision is made on the type of the reparse point, not on its mere presence: the cloud files of OneDrive, data deduplication and the Windows Overlay Filter (compact OS) do not redirect and are accepted, an unknown type is refused, and the signed manifest still detects any change of content. A cloud file that is not downloaded and cannot be downloaded now is named as such: reconnect the computer, or install the tool outside OneDrive.
+
+> **Output folders.** `Storage.BackupFolder`, `Logging.Folder` and `Report.Folder` must be either a folder outside the package or, inside the package, exactly the canonical `Backups`, `logs` and `reports` folder (a sub-folder of its own canonical folder is accepted; the letter case of the name is not compared). Any other folder inside the package, such as `.\audit`, is refused with a clear message before a file is written, because the integrity check would reject the unexpected files at the next start. Choose an external path for a custom location. The test uses the physical location resolved by Windows: a `\\?\` prefix, an 8.3 name, a junction, a SUBST drive or an alias such as `C:\Documents and Settings` cannot hide the package (an accepted canonical folder is then used under its physical path), and a path whose location cannot be resolved is refused rather than assumed to be external.
 
 <!-- icon: settings -->
 ## 6. Configuration
@@ -535,6 +537,22 @@ converge is a **warning that names it**; the synchronisation still runs, and the
 | `Logging.Folder`, `Report.Folder`, `Report.Enabled` | One log + one transcript per run; CSV + HTML report per run. Inside the package only `.\logs` and `.\reports` are accepted; use an external path for another location. |
 | `Execution.Phase` | Default of `-Phase`: `Both` on one server; `AD` or `Cloud` on the servers of a two-server setup. |
 
+### Protection of the folders (optional)
+
+At every start the tool **reads** (and never changes) who can write to the package folder, its `module` and `config` folders, the entry script, the configuration file and the CSV lists the run reads, the backup folder with `Inbox`, `Outbox` and `Finalize-*`, the log and report folders, the folders of the PowerShell modules the run uses and the PowerShell folder, and who can read the backup, log and report folders. Only the Allow entries that carry a write right are looked at (the access mask, not the name of a right); SYSTEM, Administrators, TrustedInstaller, Creator Owner, the account that runs the tool, Domain Admins and Enterprise Admins are trusted, and so is every SID of `Security.AcceptedWriterSids`. Anything else is **one warning**, with the accounts named by SID (a name is shown next to it for reading only) and the `icacls` command that removes the rights, written with `*SID` so that it works on any language of Windows. The owner of a folder can always change its permissions, so an owner outside the trusted set is reported too, unless an OWNER RIGHTS entry limits what the owner has. A Deny entry takes rights off an Allow entry of the same SID only when it comes first in the list, as Windows evaluates them. On a client edition of Windows, a folder made by another administrator can carry an explicit entry for that administrator (derived from CREATOR OWNER): if you trust that account, put its SID in `Security.AcceptedWriterSids`. The base configuration file given by `-BaseConfigPath` is checked wherever it is, and so are the 50 newest `Finalize-*` folders. A folder on a network share is reported as not assessed: check its share permissions yourself. The warning never changes the exit code and never stops a Preview or an Apply.
+
+| Setting | Meaning |
+|---|---|
+| `Security.RequireProtectedFolders` | `$true`: an **Apply** (never a Preview, never a Check) stops before it writes anything when the package, configuration, list, backup, log or report folders are exposed, with the finding and the command that fixes it; a Preview still runs and says that the Apply would stop. The folders of PowerShell and of the modules stay warnings. `$false` (default): warning only. The console has a checkbox for one run (*Protected folders*). |
+| `Security.AcceptedWriterSids` | List of SIDs (`S-1-5-32-549`, not names) that you accept; they are not reported. Empty by default. |
+
+An Apply creates `Backups\Inbox` with the same private rights as the other generated folders when it does not exist. A folder you made yourself is never changed: the check above reports it.
+
+### The console
+
+| Setting | Meaning |
+|---|---|
+| `Console.NetworkProbes` | `Auto` (default): the Setup page sends HTTPS requests to the Microsoft sign-in and Exchange Online addresses and, when `EntraConnect.Server` is set, a remote command to that server, to light the *Microsoft 365 reachable* and *Entra Connect sync* lights. `Off`: none of these requests is sent (use it on an Active Directory server that must stay isolated); the lights say that nothing was tested, and a run checks again before it changes anything. `Auto` and `Off` are accepted in any letter case. |
 <!-- icon: key -->
 ## 7. Unattended execution
 
@@ -547,6 +565,7 @@ For a run without a person at the keyboard (scheduled task, orchestrator):
 1. Certificate sign-in: create the application once ([annex C](#annex-c--certificate-sign-in-application)) and set `Cloud.AppId` + `Cloud.CertificateThumbprint`. The certificate must be in the **CurrentUser\My** store of the account that runs the tool.
 2. Run with `-Mode Apply -Force` under a domain account that has the AD rights of [chapter 4](#4-prerequisites). `-Confirm:$false` is accepted as an equivalent for the single confirmation (an explicit `-Confirm`, with either value, skips it); use it only after a reviewed Preview.
 3. Read the exit code: **0** done, **1** failed, **2** done but a next step is required (Pending objects). With `-PassThru`, the tool also returns the result object: `Status`, `ExitCode`, `BatchId`, `NextSteps`, the counters and the paths of the log and the reports (without `-PassThru`, nothing is written to the pipeline).
+4. Do not run the task as SYSTEM: the run warns about it, because the certificate sign-in reads the `CurrentUser\My` store of the account that runs the tool (the store of SYSTEM is not the one of an administrator) and the token cache is not the one of your sessions. Use a dedicated account with the least rights, and check it first with a Preview started as that account.
 
 ```powershell
 $r = & 'D:\PRA\PraRemoteMailbox\Invoke-PraRemoteMailbox.ps1' -Action Convert -Mode Apply -Force -PassThru
@@ -718,7 +737,9 @@ timer only reads what has been written so far, through a second read-only stream
 - **Run page.** A step that works object by object shows *1 / 2 objects* with a proportional bar as the objects complete; the steps of the whole batch (Entra Connect, replication, package, cloud wait) are in the
   journey of every object, marked *Whole batch*; the card shows the backup of the object. After an Apply, **Back** no longer leads to the verification (use *Start a new task* to run again); *Open report*
   and *Open log* are next to the status on the Next steps page, and *Open global report* when the run produced one.
-- **Run settings.** *Replicate Active Directory before the Entra Connect sync* is an ordinary run setting (see *Active Directory replication*).
+- **Run settings.** *Replicate Active Directory before the Entra Connect sync* is an ordinary run setting (see *Active Directory replication*). *Stop an Apply before it writes anything when a folder of the tool is exposed* is another, for one run (see *Protection of the folders*).
+- **Folder permissions light.** The Setup page shows one light for who can change or read the folders of the tool: amber, with the command that removes the rights, when someone other than the trusted accounts can. It never blocks anything.
+- **Network tests.** The lights *Microsoft 365 reachable* and *Entra Connect sync* send requests from this server; Console.NetworkProbes = Off turns them off.
 
 ### Recipe 1 — Convert one user
 
@@ -950,6 +971,24 @@ A warning never stops the run and never changes the exit code; it says that some
 
 ![Report of a run with a warning on a shared mailbox (synthetic example data)](images/report-phase-warning-light.png)
 
+### Checks made at the start of a run
+
+Before anything is written, the log header records the version and the path of PowerShell, `ExchangeOnlineManagement`, `Microsoft.Graph.Authentication` and `Microsoft.Graph.Users`; the report repeats them in its footer. A block **What this run will use** (Preview and Apply confirmation, and the header of the report) lists the values that steer a privileged action, each with its source (the configuration file, the command line or the console): configuration file, environment, domain controller, mailbox scope, licence group, permission source, trustee exclusions, identity check, retention check and proof age, Entra Connect, tenant, application, backup, log and report folders, and whether protected folders are required. Every check below only warns; none changes the exit code, and none refuses the run.
+
+| Warning | What it says and what to do |
+|---|---|
+| `PowerShell … is older than 7.6 LTS` | 7.6 LTS is recommended and 7.5 is out of support: install PowerShell 7.6 LTS (MSI, with Microsoft Update). The floor of the tool stays 7.5. |
+| `ExchangeOnlineManagement … is not supported by Microsoft on PowerShell …` | Microsoft documents the module from version 3.10 for PowerShell 7.6: upgrade PowerShell. It is only said when the run uses the cloud part. |
+| `PowerShell … is older than …, the first … release with a published security fix` | Update PowerShell. |
+| `Folder permissions: …` | See *Protection of the folders*. |
+| `-Verbose or -Debug is on` | The transcript and the log record the output of the Microsoft modules: do not share them without reading them. |
+| `This run is started as SYSTEM` | See [chapter 7](#7-unattended-execution). |
+| `Cloud.CertificateThumbprint does not look like a certificate thumbprint`, `Cloud.TenantId … is not a GUID`, `Cloud.Organization … does not look like the domain of the tenant` | A value that an older version accepted looks wrong: it is used as it is, and fails later if it is wrong. Copy it again. |
+| `The backup … holds permission values of an unusual shape` | A shared-permission entry of a backup is not a UPN-like text (at most 320 characters) or a right holds more than 5000 entries. The backup is used as it is. |
+| `The private key of the application certificate can be exported` and `The key file of the application certificate can be used by other accounts` | Anyone who runs as this account can copy the key, or other accounts can use it: create the certificate again with `-KeyExportPolicy NonExportable` ([annex C](#annex-c--certificate-sign-in-application)), or restrict the key file with the `icacls` command shown. |
+| `Trustee … is a built-in account of the domain` | A shared mailbox gives access to a built-in account (RID 500, 516, 517, 520, 521, 526 or 527) that `SharedMailbox.ExcludeTrusteeSamAccountNames` does not name. That list holds names, and the name of the built-in administrator depends on the language of the domain: add the name shown if it must not receive access. The plan is unchanged. |
+
+The *Deny* entries of a shared mailbox are named in the Preview and in the **Deny entries** line of the report header, with the accounts that are granted access anyway.
 ### Statuses
 
 | FinalStatus | Meaning |
@@ -984,7 +1023,7 @@ Backups\
   Finalize-3f2c90e1....\                           Finalize package (Recover on two servers)
   <RunId>-cloud\CloudOperations.jsonl              journal of the Exchange Online grants of a run
   Outbox\PRA-<Env>-<Kind>-<id8>-for-<Cloud|AD>.zip  transfer package written at each handover (+ .sha256)
-  Inbox\                                           packages dropped here are listed by the console
+  Inbox\                                           packages dropped here are listed by the console; an Apply creates it, private, when it is missing
 logs\     PRA_<RunId>_<n>.log  and  .transcript.txt
 reports\  PRA_<RunId>_<n>.csv  and  .html
 ```
@@ -1189,6 +1228,9 @@ After a change of the engine, repeat the campaign of [annex B](#annex-b--lab-tes
 | Message | Cause | What to do |
 |---|---|---|
 | `Configuration: unknown setting X` | typing mistake or setting of another version | compare with [chapter 6](#6-configuration) |
+| `Security.RequireProtectedFolders is on and N location(s) are not protected` | the option of [chapter 6](#6-configuration) is on and a folder of the tool can be changed or read by other accounts: the Apply stopped before it wrote anything | run the `icacls` commands of the message in a window opened as administrator, then start the same command again; or turn the option off |
+| `Folder permissions: …` (warning) | other accounts can change or read a folder or a file of the tool | run the `icacls` command of the warning (every location is in the log), or list your own administrators in `Security.AcceptedWriterSids` |
+| `Package integrity: reparse point that is not accepted (tag 0x…)` | the package is behind a junction, a symbolic link or a mount point, or a type of reparse point that the tool does not know | install the package in a plain folder, or in a OneDrive folder whose files are downloaded |
 | `Batch <id> not found under ...` | the batch folder is not in `Storage.BackupFolder` | copy the whole `Batch-...` / `Finalize-...` folder there, or give the path of the JSON file |
 | `Recover stopped before any change: the retention policy does not hold N mailbox(es) and M could not be checked` | the retention check before a Recover ([chapter 6](#retention)): a mailbox that carries the retention tag is not held by the policy, or Exchange Online could not be read, or `Retention.PolicyGuid` is empty | nothing was changed. Run the read-only `-Action Check -Batch <id> -Expect Retained` (the Next steps give it), fix the policy or the `PolicyGuid`, and run the Preview again. To go on anyway for one run, add `-AcceptRetentionRisk` to the Apply |
 | `No retention proof stands in for the check: …` (warning of a Recover, AD part, on a server that cannot ask Exchange Online) | the proof written by the Check on the cloud server is missing, older than `Retention.ProofMaxAgeHours`, dated in the future (the clocks of the two servers differ), of another batch, copy of the batch file, Environment or policy, damaged (its SHA-256 does not match its `.sha256` file, an entry is not valid, an object is listed twice), or does not cover every object | run the `Check -Batch <id> -Expect Retained` of the Next steps on the cloud server, copy the two `RetentionProof-…` files to `Backups\Inbox` of this server, then run the Preview again. `-AcceptRetentionRisk` is the last resort |

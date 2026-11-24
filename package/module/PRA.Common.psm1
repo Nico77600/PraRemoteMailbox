@@ -28,11 +28,47 @@ $ErrorActionPreference = 'Stop'
 # It authenticates module\Test-PackageIntegrity.ps1 before running it; there is no unsigned or bypass path.
 & {
     param([Parameter(Mandatory)][string]$PackageRoot)
+    # A reparse point is judged by its tag, not by the attribute. Accepted: the cloud files of OneDrive, data deduplication and WOF (they do not redirect); refused: every tag that
+    # redirects (name-surrogate bit 0x20000000: symbolic links, junctions, mount points), every unknown tag and a tag that cannot be read. The tag is read with FindFirstFileW
+    # (dwReserved0), declared with Reflection.Emit because this runs before the engine exists; a cloud placeholder is not downloaded.
+    function Get-PathReparseTag {
+        param([Parameter(Mandatory)][string]$Path)
+        $api = [AppDomain]::CurrentDomain.GetData('PRA.FindFileApi')
+        if ($null -eq $api) {
+            $module = [Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly([Reflection.AssemblyName]::new('PraReparseTag'), [Reflection.Emit.AssemblyBuilderAccess]::Run).DefineDynamicModule('PraReparseTag')
+            $native = $module.DefineType('Native', 'Public, Abstract, Sealed')
+            foreach ($call in @(@('FindFirstFileW', [IntPtr], @([string], [IntPtr])), @('FindClose', [bool], @([IntPtr])))) {
+                $method = $native.DefinePInvokeMethod($call[0], 'kernel32.dll', $call[0], 'Public, Static, PinvokeImpl', 'Standard', $call[1], [type[]]$call[2], 'Winapi', 'Unicode')
+                $method.SetImplementationFlags('PreserveSig')
+            }
+            $api = $native.CreateType()
+            [AppDomain]::CurrentDomain.SetData('PRA.FindFileApi', $api)
+        }
+        $full = [IO.Path]::GetFullPath($Path)
+        $full = if ($full.StartsWith('\\?\', [StringComparison]::Ordinal)) { $full } elseif ($full.StartsWith('\\', [StringComparison]::Ordinal)) { '\\?\UNC\' + $full.Substring(2) } else { '\\?\' + $full }
+        $data = [Runtime.InteropServices.Marshal]::AllocHGlobal(592)
+        try {
+            $handle = $api::FindFirstFileW($full, $data)
+            if ($handle -eq [IntPtr]::new(-1)) { throw "the reparse tag cannot be read (Windows error $([Runtime.InteropServices.Marshal]::GetLastSystemError()))" }
+            [void]$api::FindClose($handle)
+            if (([Runtime.InteropServices.Marshal]::ReadInt32($data, 0) -band 0x400) -eq 0) { return $null }
+            return [uint32]([long][Runtime.InteropServices.Marshal]::ReadInt32($data, 36) -band 0xFFFFFFFFL)
+        }
+        finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($data) }
+    }
+    function Get-RefusedReparseTag {
+        param([Parameter(Mandatory)]$Item)
+        if (-not ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $null }
+        try { $tag = [long](Get-PathReparseTag $Item.FullName) } catch { return 'UNREADABLE' }
+        if (-not ($tag -band 0x20000000L) -and ((($tag -band 0xFFFF0FFFL) -eq 0x9000001AL) -or $tag -eq 0x80000013L -or $tag -eq 0x80000017L)) { return $null }
+        return $tag.ToString('X8')
+    }
     $verifier = [IO.Path]::GetFullPath([IO.Path]::Combine($PackageRoot, 'module', 'Test-PackageIntegrity.ps1'))
     $cursor = $verifier
     while ($cursor) {
         $item = Microsoft.PowerShell.Management\Get-Item -LiteralPath $cursor -Force -ErrorAction Stop
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Package integrity: reparse point: $cursor" }
+        $refused = Get-RefusedReparseTag $item
+        if ($refused) { throw "Package integrity: reparse point that is not accepted (tag 0x$refused): $cursor" }
         $cursor = [IO.Path]::GetDirectoryName($cursor)
     }
     $signature = Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $verifier -ErrorAction Stop
@@ -410,7 +446,7 @@ function Write-PraHost {
     # ONE Write-Host per line and one colour per line: the Windows PowerShell 5.1 transcript writes
     # every Write-Host -NoNewline piece on its own line, which would make the audit transcript unreadable.
     # The colour is -Color, or the first colour given in the segments.
-    $text = (@($Segments | ForEach-Object { [string](@($_)[0]) })) -join ''
+    $text = ConvertTo-PraSafeText ((@($Segments | ForEach-Object { [string](@($_)[0]) })) -join '')
     if (-not $Color) {
         foreach ($segment in $Segments) { $parts = @($segment); if ($parts.Count -ge 2 -and $parts[1]) { $Color = [string]$parts[1]; break } }
     }
@@ -663,10 +699,10 @@ function Write-PraLogFile {
     if (-not $Context.LogFile) { return }
     if ($PSBoundParameters.ContainsKey('Lines')) {
         $block = New-Object Text.StringBuilder
-        foreach ($entry in $Lines) { [void]$block.Append(('{0} [{1,-6}] {2}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff'), $Level, ($entry -replace '[\r\n]+', ' | '))).Append("`r`n") }
+        foreach ($entry in $Lines) { [void]$block.Append(('{0} [{1,-6}] {2}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff'), $Level, (ConvertTo-PraSafeText ($entry -replace '[\r\n]+', ' | ')))).Append("`r`n") }
         $text = $block.ToString()
     }
-    else { $text = ('{0} [{1,-6}] {2}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff'), $Level, ($Message -replace '[\r\n]+', ' | ')) + "`r`n" }
+    else { $text = ('{0} [{1,-6}] {2}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff'), $Level, (ConvertTo-PraSafeText ($Message -replace '[\r\n]+', ' | '))) + "`r`n" }
     try { [IO.File]::AppendAllText($Context.LogFile, $text, (New-Object Text.UTF8Encoding($false))) }
     catch {
         $failure = 'The log file cannot be written: {0}' -f $_.Exception.Message
@@ -713,7 +749,7 @@ function Write-PraLog {
     switch ($Level) {
         'Debug' {
             $verbose = [bool](Get-PraValue $Context 'VerboseEnabled' ((Test-PraOrdinalIgnoreCaseEqual $VerbosePreference 'Continue')))
-            Write-Verbose $text -Verbose:$verbose
+            Write-Verbose (ConvertTo-PraSafeText $text) -Verbose:$verbose
         }
         'Detail' { }
         'Step' { }
@@ -1093,6 +1129,44 @@ function Get-PraPhysicalPath {
     return $physical
 }
 
+function Get-PraReparseTag {
+    <# The tag of the reparse point at Path ($null when it is not one), read with FindFirstFileW (dwReserved0): the item is not opened, so a cloud placeholder is not downloaded. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path)
+    $api = [AppDomain]::CurrentDomain.GetData('PRA.FindFileApi')
+    if ($null -eq $api) {
+        $module = [Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly([Reflection.AssemblyName]::new('PraReparseTag'), [Reflection.Emit.AssemblyBuilderAccess]::Run).DefineDynamicModule('PraReparseTag')
+        $native = $module.DefineType('Native', 'Public, Abstract, Sealed')
+        foreach ($call in @(@('FindFirstFileW', [IntPtr], @([string], [IntPtr])), @('FindClose', [bool], @([IntPtr])))) {
+            $method = $native.DefinePInvokeMethod($call[0], 'kernel32.dll', $call[0], 'Public, Static, PinvokeImpl', 'Standard', $call[1], [type[]]$call[2], 'Winapi', 'Unicode')
+            $method.SetImplementationFlags('PreserveSig')
+        }
+        $api = $native.CreateType()
+        [AppDomain]::CurrentDomain.SetData('PRA.FindFileApi', $api)
+    }
+    $full = [IO.Path]::GetFullPath($Path)
+    $full = if ($full.StartsWith('\\?\', [StringComparison]::Ordinal)) { $full } elseif ($full.StartsWith('\\', [StringComparison]::Ordinal)) { '\\?\UNC\' + $full.Substring(2) } else { '\\?\' + $full }
+    $data = [Runtime.InteropServices.Marshal]::AllocHGlobal(592)
+    try {
+        $handle = $api::FindFirstFileW($full, $data)
+        if ($handle -eq [IntPtr]::new(-1)) { throw "the reparse tag cannot be read (Windows error $([Runtime.InteropServices.Marshal]::GetLastSystemError()))" }
+        [void]$api::FindClose($handle)
+        if (([Runtime.InteropServices.Marshal]::ReadInt32($data, 0) -band 0x400) -eq 0) { return $null }
+        return [long]([long][Runtime.InteropServices.Marshal]::ReadInt32($data, 36) -band 0xFFFFFFFFL)
+    }
+    finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($data) }
+}
+
+function Get-PraRefusedReparseTag {
+    <# $null when the item is not a reparse point or its tag is accepted (OneDrive cloud files, data deduplication, WOF: they do not redirect); otherwise the refused tag as eight hexadecimal digits, or UNREADABLE. The rule of the integrity check of the package. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Item)
+    if (-not ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $null }
+    try { $tag = [long](Get-PraReparseTag -Path $Item.FullName) } catch { return 'UNREADABLE' }
+    if (-not ($tag -band 0x20000000L) -and ((($tag -band 0xFFFF0FFFL) -eq 0x9000001AL) -or $tag -eq 0x80000013L -or $tag -eq 0x80000017L)) { return $null }
+    return $tag.ToString('X8')
+}
+
 function Assert-PraOutputFolder {
     <#
     .SYNOPSIS
@@ -1122,8 +1196,9 @@ function Assert-PraOutputFolder {
         foreach ($segment in $relative.Split('\')) {
             $current = $current + '\' + $segment
             if (-not (Test-Path -LiteralPath $current)) { break }
-            if ((Get-Item -LiteralPath $current -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                throw "Configuration: $Name goes through a reparse point inside the package ($current); the integrity check refuses it."
+            $refusedTag = Get-PraRefusedReparseTag (Get-Item -LiteralPath $current -Force)
+            if ($refusedTag) {
+                throw "Configuration: $Name goes through a reparse point inside the package ($current, tag 0x$refusedTag); the integrity check refuses it."
             }
         }
     }
@@ -1146,15 +1221,16 @@ function Assert-PraOutputFolder {
         $relative = $physical.Substring($physicalRoot.Length).TrimStart('\')
         $first = $Canonical
     }
-    if (-not [string]::Equals($first, $Canonical, [StringComparison]::Ordinal)) {
+    if (-not [string]::Equals($first, $Canonical, [StringComparison]::OrdinalIgnoreCase)) {
         throw "Configuration: $Name ($full) resolves to $physical, inside the signed package, and is not the $Canonical folder. Use '.\$Canonical' (a sub-folder of it is accepted) or a folder outside the package; any other folder inside the package would break package integrity."
     }
     $current = $physicalRoot
     foreach ($segment in $relative.Split('\')) {
         $current = $current + '\' + $segment
         if (-not (Test-Path -LiteralPath $current)) { break }
-        if ((Get-Item -LiteralPath $current -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            throw "Configuration: $Name goes through a reparse point inside the package ($current); the integrity check refuses it."
+        $refusedTag = Get-PraRefusedReparseTag (Get-Item -LiteralPath $current -Force)
+        if ($refusedTag) {
+            throw "Configuration: $Name goes through a reparse point inside the package ($current, tag 0x$refusedTag); the integrity check refuses it."
         }
     }
     return $physical
@@ -1260,6 +1336,8 @@ function Get-PraDefaultConfiguration {
         Storage = @{ BackupFolder='.\Backups'; ForbiddenBackupRoots=@() }
         Logging = @{ Folder='.\logs' }
         Report = @{ Enabled=$true; Folder='.\reports' }
+        Security = @{ RequireProtectedFolders=$false; AcceptedWriterSids=@() }
+        Console = @{ NetworkProbes='Auto' }
     }
 }
 
@@ -1404,6 +1482,14 @@ function Import-PraConfiguration {
     $badValue = $config.Execution.Phase
     $config.Execution.Phase = Resolve-PraOfficialValue $config.Execution.Phase @('Both','AD','Cloud')
     if ($null -eq $config.Execution.Phase) { throw (Get-PraConfigurationValueError $file 'Execution.Phase' 'Both, AD or Cloud' $badValue) }
+    $badValue = $config.Console.NetworkProbes
+    $config.Console.NetworkProbes = Resolve-PraOfficialValue $config.Console.NetworkProbes @('Auto','Off')
+    if ($null -eq $config.Console.NetworkProbes) { throw (Get-PraConfigurationValueError $file 'Console.NetworkProbes' 'Auto or Off' $badValue) }
+    $config.Security.AcceptedWriterSids = [string[]]@(foreach ($acceptedSid in @($config.Security.AcceptedWriterSids)) {
+            if ($acceptedSid -isnot [string] -or $acceptedSid.Trim() -notmatch '^S-1-[0-9]{1,3}(-[0-9]{1,10})+\z') { throw 'Configuration: Security.AcceptedWriterSids must be a list of SIDs such as S-1-5-32-549 (a group name is not accepted: it would depend on the language of Windows).' }
+            $acceptedSid.Trim().ToUpperInvariant()
+        })
+    $config['_ShapeWarnings'] = [string[]]@(Get-PraConfigurationShapeWarning -Config $config)
 
     $config.Storage.BackupFolder = Resolve-PraPath $config.Storage.BackupFolder 'Storage.BackupFolder' $Root
     $config.Storage.ForbiddenBackupRoots = @(foreach ($forbidden in $config.Storage.ForbiddenBackupRoots) { (Resolve-PraPath ([string]$forbidden) 'Storage.ForbiddenBackupRoots' $Root).TrimEnd('\') + '\' })
@@ -1756,6 +1842,8 @@ function Write-PraReportHtml {
         'Duration' = (Format-PraDuration ((Get-Date) - [datetime]$Context.StartTime).TotalSeconds)
         'Run ID' = [string]$Context.RunId
         'Run settings changed' = ((@(Get-PraList $Context 'ConfigOverrides') | ForEach-Object { [string]$_ }) -join '; ')
+        'Settings used' = ((@(Get-PraList $Context 'RunSettings') | ForEach-Object { [string]$_ }) -join '; ')
+        'Deny entries' = ((@(Get-PraList $Context 'DenyReport') | ForEach-Object { [string]$_ }) -join '; ')
         'Retention proof accepted' = $(if ((Get-PraPhaseSetting -Context $Context).Contains('Retention proof accepted')) { (Get-PraPhaseSetting -Context $Context)['Retention proof accepted'] } else { '' })
     }
     $metaHtml = New-Object Text.StringBuilder
@@ -1770,6 +1858,7 @@ function Write-PraReportHtml {
         '{{VERSION}}' = ConvertTo-PraHtmlText $Context.Version
         '{{META}}' = $metaHtml.ToString(); '{{TILES}}' = $tiles.ToString(); '{{NEXT}}' = $nextHtml
         '{{DATA_NOTICE}}' = ConvertTo-PraHtmlText $notice
+        '{{RUNTIME}}' = $(if (@(Get-PraList $Context 'RuntimeLines').Count) { '<br>' + ((@(Get-PraList $Context 'RuntimeLines') | ForEach-Object { ConvertTo-PraHtmlText $_ }) -join '<br>') } else { '' })
         '{{ROWS_TABLE}}' = ''; '{{ISSUES}}' = ''; '{{WARNINGS}}' = ''
     }
     # One pass over the template: a value that holds a marker is written as it is, never replaced again. The place of the data is found before any value is put in.
@@ -1821,7 +1910,7 @@ function ConvertTo-PraCsvCell {
     [CmdletBinding()]
     [OutputType([string])]
     param([AllowNull()][AllowEmptyString()][string]$Value)
-    if ($null -ne $Value -and $Value -match '^[=+\-@\t\r]') { return "'" + $Value }
+    if ($null -ne $Value -and $Value -match '^(?:[=+\-@\t\r]|\s+[=+\-@])') { return "'" + $Value }
     return $Value
 }
 
@@ -2287,7 +2376,8 @@ function Invoke-PraTransferPackage {
             if ([IO.File]::Exists($target)) { throw ("Transfer package: a file exists where the folder {0} is expected." -f $folder) }
             if (-not [IO.Directory]::Exists($target)) { $toCreate.Add($folder); continue }
             $directory = New-Object IO.DirectoryInfo $target
-            if ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw ("Transfer package: the folder {0} is a reparse point." -f $folder) }
+            $refusedTag = Get-PraRefusedReparseTag $directory
+            if ($refusedTag) { throw ("Transfer package: the folder {0} is a reparse point that is not accepted (tag 0x{1})." -f $folder, $refusedTag) }
             $inFolder = @($files | Where-Object { ([string]$_.FullName).StartsWith($folder + '/', [StringComparison]::Ordinal) })
             # The folder may hold more than the package: the side files that a later run writes there (proof, journal, global report data) are kept as they are.
             $listedNames = New-Object 'Collections.Generic.HashSet[string]' -ArgumentList ([StringComparer]::OrdinalIgnoreCase)
@@ -3926,7 +4016,7 @@ function Write-PraCsvFile {
     try {
         $writer.Write('"' + ($Fields -join '";"') + "`"`r`n")
         foreach ($row in $Rows) {
-            $cells = $row -replace '\A([=+\-@\t\r])', '''$1' -replace '"', '""'
+            $cells = $row -replace '\A((?:[=+\-@\t\r]|\s+[=+\-@]))', '''$1' -replace '"', '""'
             $writer.Write('"' + [string]::Join('";"', $cells) + "`"`r`n")
         }
     }
@@ -4013,8 +4103,563 @@ function Write-PraGlobalReport {
 }
 #endregion
 
+#region 10. Run environment ------------------------------------------------------------------
+# Read-only checks made at the start of a run, before anything is written: what runs (versions and paths), who can change the folders the run reads and
+# writes, and what the run will use. They record and warn; the only refusal is Security.RequireProtectedFolders, which the operator turns on.
+
+$script:PraControlPattern = New-Object Text.RegularExpressions.Regex('[\x00-\x08\x0A-\x1F\x7F-\x9F\u202A-\u202E\u2066-\u2069]', [Text.RegularExpressions.RegexOptions]::CultureInvariant)
+$script:PraControlEvaluator = [Text.RegularExpressions.MatchEvaluator]{ param($Match) '<0x{0:X2}>' -f [int][char]$Match.Value }
+
+function ConvertTo-PraSafeText {
+    <# Text for the console and the log: every control character (ESC, backspace, carriage return, line feed, bell, ...) except the tab, and the bidirectional overrides, is replaced by a visible <0xNN> placeholder. #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return '' }
+    if (-not $script:PraControlPattern.IsMatch($Text)) { return $Text }
+    return $script:PraControlPattern.Replace($Text, $script:PraControlEvaluator)
+}
+
+# The thresholds of the runtime warning, in one place. Update the numbers here when Microsoft publishes a new release.
+#   Recommended        the PowerShell version the tool recommends (the floor of the tool stays 7.5)
+#   ExoNeedsPowerShell Exchange Online module versions from ExoFrom on are documented by Microsoft for the PowerShell version PowerShell and later
+#   Lines              per PowerShell line: FixedFrom = the first release that carries a published security fix, EndOfSupport = the date support ended ('' = supported)
+$script:PraRuntimePolicy = @{
+    Recommended = '7.6.0'
+    ExoNeedsPowerShell = @{ ExoFrom = '3.10.0'; PowerShell = '7.6.0' }
+    Lines = @(
+        @{ Line = '7.5'; FixedFrom = '7.5.12'; EndOfSupport = '2026-11-10' }
+        @{ Line = '7.6'; FixedFrom = '7.6.8'; EndOfSupport = '' }
+    )
+}
+$script:PraInstalledModules = $null
+
+function Get-PraInstalledModule {
+    <# The installed versions of the modules the run uses (not loaded). The scan is kept for the rest of the process; -Refresh scans again. #>
+    [CmdletBinding()]
+    param([switch]$Refresh)
+    if ($Refresh -or $null -eq $script:PraInstalledModules) {
+        # The folders of PSModulePath are read for the five names (one folder per module, one sub-folder per version) and each manifest is read as data: nothing is loaded, and the whole
+        # module path is not scanned, which keeps the start of a run fast.
+        $found = New-Object 'Collections.Generic.List[object]'
+        foreach ($location in @([string]$env:PSModulePath -split ';' | Where-Object { $_ })) {
+            foreach ($name in 'ActiveDirectory', 'ADSync', 'ExchangeOnlineManagement', 'Microsoft.Graph.Authentication', 'Microsoft.Graph.Users') {
+                try {
+                    $folder = Join-Path $location $name
+                    if (-not [IO.Directory]::Exists($folder)) { continue }
+                    $candidates = @($folder) + @([IO.Directory]::GetDirectories($folder))
+                    foreach ($candidate in $candidates) {
+                        $manifest = Join-Path $candidate ($name + '.psd1')
+                        if (-not [IO.File]::Exists($manifest)) { continue }
+                        try { $version = [version](Import-PowerShellDataFile -LiteralPath $manifest -ErrorAction Stop).ModuleVersion }
+                        catch { $version = [version][regex]::Match([IO.File]::ReadAllText($manifest), '(?m)^\s*ModuleVersion\s*=\s*[''"]([0-9.]+)[''"]').Groups[1].Value }
+                        $found.Add([pscustomobject]@{ Name = $name; Version = $version; ModuleBase = $candidate; Path = $manifest })
+                    }
+                }
+                catch { $null = $_ }
+            }
+        }
+        $script:PraInstalledModules = $found.ToArray()
+    }
+    return $script:PraInstalledModules
+}
+
+function Get-PraHighestModule {
+    <# The module of that name with the highest version (or with exactly Version when it is given and installed) among the modules given; $null when there is none. #>
+    [CmdletBinding()]
+    param([object[]]$Module, [Parameter(Mandatory)][string]$Name, $Version)
+    $best = $null
+    foreach ($candidate in @($Module)) {
+        if ($null -eq $candidate -or -not (Test-PraOrdinalIgnoreCaseEqual ([string]$candidate.Name) $Name)) { continue }
+        if ($null -ne $Version -and ([version]$candidate.Version -eq [version]$Version)) { return $candidate }
+        if ($null -eq $best -or [version]$candidate.Version -gt [version]$best.Version) { $best = $candidate }
+    }
+    return $best
+}
+
+function Get-PraRuntimeReport {
+    <#
+    .SYNOPSIS
+        The versions and paths of PowerShell, ExchangeOnlineManagement and the two Microsoft Graph modules this run uses, and the warning for a PowerShell that is
+        below 7.6, for Exchange Online 3.10 or later on a PowerShell below 7.6, and for a patch level older than the first release with a published fix.
+    .PARAMETER CloudStep
+        The run imports the cloud modules (the Exchange Online warning applies only then).
+    .OUTPUTS
+        PowerShell, Exo, GraphAuthentication, GraphUsers (Name, Version, Path), Lines (one text per item), Warnings (texts; never a refusal).
+    #>
+    [CmdletBinding()]
+    param([version]$PowerShellVersion, [string]$PowerShellHome = $PSHOME, [object[]]$Available, [string]$MinExo = $script:PraMinExoVersion, [string]$MinGraph = $script:PraMinGraphVersion, [switch]$CloudStep)
+    if (-not $PSBoundParameters.ContainsKey('PowerShellVersion')) { $current = $PSVersionTable.PSVersion; $PowerShellVersion = [version]::new([int]$current.Major, [int]$current.Minor, [int]$current.Patch) }
+    if (-not $PSBoundParameters.ContainsKey('Available')) { $Available = @(Get-PraInstalledModule) }
+    $policy = $script:PraRuntimePolicy
+    $graphVersion = $null
+    try {
+        $graphReport = Get-PraCloudModuleReport -MinExo $MinExo -MinGraph $MinGraph -Available $Available -Loaded @()
+        if ($graphReport.Graph.Ok) { $graphVersion = [version]$graphReport.Graph.Version }
+    }
+    catch { $graphVersion = $null }
+    $pick = { param([string]$Name, $Wanted) Get-PraHighestModule -Module $Available -Name $Name -Version $Wanted }
+    $describe = {
+        param([string]$Name, $Module)
+        [pscustomobject]@{ Name = $Name; Version = $(if ($null -ne $Module) { ([version]$Module.Version).ToString() } else { '' }); Path = $(if ($null -ne $Module) { [string]$Module.ModuleBase } else { '' }) }
+    }
+    $exo = & $describe 'ExchangeOnlineManagement' (& $pick 'ExchangeOnlineManagement' $null)
+    $authentication = & $describe 'Microsoft.Graph.Authentication' (& $pick 'Microsoft.Graph.Authentication' $graphVersion)
+    $users = & $describe 'Microsoft.Graph.Users' (& $pick 'Microsoft.Graph.Users' $graphVersion)
+    $powerShell = [pscustomobject]@{ Name = 'PowerShell'; Version = $PowerShellVersion.ToString(); Path = $PowerShellHome }
+    $lines = @(foreach ($item in @($powerShell, $exo, $authentication, $users)) { if ($item.Version) { '{0} {1} ({2})' -f $item.Name, $item.Version, $item.Path } else { '{0}: not installed' -f $item.Name } })
+    $warnings = New-Object 'Collections.Generic.List[string]'
+    $recommended = [version]$policy.Recommended
+    $below = $PowerShellVersion -lt $recommended
+    if ($below) {
+        $line = @($policy.Lines | Where-Object { [int]([version]($_.Line + '.0')).Major -eq [int]$PowerShellVersion.Major -and [int]([version]($_.Line + '.0')).Minor -eq [int]$PowerShellVersion.Minor }) | Select-Object -First 1
+        $ended = if ($null -ne $line -and $line.EndOfSupport) { ' PowerShell {0} is out of support since {1}.' -f $line.Line, $line.EndOfSupport } else { '' }
+        $warnings.Add(('PowerShell {0} is older than {1} LTS, the version this tool recommends.{2} Install PowerShell {1} LTS (the MSI from https://aka.ms/powershell, with Microsoft Update) and start the tool with it; this run goes on.' -f $PowerShellVersion, $recommended.ToString(2), $ended))
+    }
+    if ($CloudStep -and $below -and $exo.Version -and [version]$exo.Version -ge [version]$policy.ExoNeedsPowerShell.ExoFrom -and $PowerShellVersion -lt [version]$policy.ExoNeedsPowerShell.PowerShell) {
+        $warnings.Add(('ExchangeOnlineManagement {0} is not supported by Microsoft on PowerShell {1}; upgrade to PowerShell {2} LTS.' -f $exo.Version, $PowerShellVersion, ([version]$policy.ExoNeedsPowerShell.PowerShell).ToString(2)))
+    }
+    foreach ($entry in @($policy.Lines)) {
+        $lineVersion = [version]($entry.Line + '.0')
+        if ([int]$PowerShellVersion.Major -eq [int]$lineVersion.Major -and [int]$PowerShellVersion.Minor -eq [int]$lineVersion.Minor -and $PowerShellVersion -lt [version]$entry.FixedFrom) {
+            $warnings.Add(('PowerShell {0} is older than {1}, the first {2} release with a published security fix. Update PowerShell (Microsoft Update, or the latest MSI from https://aka.ms/powershell).' -f $PowerShellVersion, $entry.FixedFrom, $entry.Line))
+        }
+    }
+    return [pscustomobject]@{ PowerShell = $powerShell; Exo = $exo; GraphAuthentication = $authentication; GraphUsers = $users; Lines = [string[]]$lines; Warnings = [string[]]$warnings.ToArray() }
+}
+
+function Write-PraRuntimeReport {
+    <# Writes the versions and paths in the log header, keeps them for the report footer, and raises the one runtime warning (console, log, report). Never stops the run. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context, [switch]$CloudStep, [object[]]$Available)
+    $parameters = @{ CloudStep = $CloudStep }
+    $minExo = [string](Get-PraValue (Get-PraValue (Get-PraValue $Context 'Config' @{}) 'Exo' @{}) 'MinModuleVersion' '')
+    if ($minExo) { $parameters.MinExo = $minExo }
+    if ($PSBoundParameters.ContainsKey('Available')) { $parameters.Available = $Available }
+    $report = Get-PraRuntimeReport @parameters
+    $Context['RuntimeLines'] = [string[]]$report.Lines
+    Write-PraLog -Context $Context -Lines @($report.Lines | ForEach-Object { 'Runtime: ' + $_ }) -Level Detail
+    if ($report.Warnings.Count) { Write-PraItem -Context $Context -Status Warn -Text ($report.Warnings -join ' ') }
+    return $report
+}
+
+function Write-PraRunWarning {
+    <# The warnings of how this run was started: -Verbose or -Debug (the transcript records the output of the Microsoft modules) and an unattended run as SYSTEM. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context, [bool]$DiagnosticOutput, [string]$AccountSid)
+    if (-not $PSBoundParameters.ContainsKey('AccountSid')) { $AccountSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+    if ($DiagnosticOutput) {
+        Write-PraItem -Context $Context -Status Warn -Text '-Verbose or -Debug is on: the output of the Microsoft modules is recorded in the transcript and the log of this run. Do not share them without reading them first. Start the tool without -Verbose and -Debug to keep that output out.'
+    }
+    if (Test-PraOrdinalIgnoreCaseEqual $AccountSid 'S-1-5-18') {
+        Write-PraItem -Context $Context -Status Warn -Text 'This run is started as SYSTEM (an unattended run): the certificate sign-in reads the CurrentUser\My store of SYSTEM, not the store of an administrator, and the token cache is not the one of your own sessions. Prefer a dedicated account with the least rights for a scheduled run, and check it first with a Preview started as that account.'
+    }
+}
+
+function Get-PraConfigurationShapeWarning {
+    <# What looks wrong in a configuration value that older versions accepted (thumbprint, tenant id, organization). Warnings only: the value is never rejected. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+    $show = { param([string]$Text) $safe = ConvertTo-PraSafeText $Text; if ($safe.Length -gt 80) { $safe.Substring(0, 80) + '...' } else { $safe } }
+    $cloud = $Config.Cloud
+    $thumbprint = [string]$cloud.CertificateThumbprint
+    if ($thumbprint -and $thumbprint -notmatch '^(?:[0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})\z') {
+        'Cloud.CertificateThumbprint does not look like a certificate thumbprint (40 hexadecimal characters, no space and no hidden character; the value is {0} characters long). Copy it again: Get-ChildItem Cert:\CurrentUser\My | Format-Table Thumbprint, Subject.' -f $thumbprint.Length
+    }
+    $organization = [string]$cloud.Organization
+    if ($organization -and $organization -notmatch '^[A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,}\z') { 'Cloud.Organization ({0}) does not look like the domain of the tenant (for example contoso.onmicrosoft.com).' -f (& $show $organization) }
+    $tenant = [string]$cloud.TenantId
+    $guid = [guid]::Empty
+    if ($tenant -and -not [guid]::TryParse($tenant, [ref]$guid)) { 'Cloud.TenantId ({0}) is not a GUID: copy the Tenant ID from the Microsoft Entra admin center.' -f (& $show $tenant) }
+
+}
+
+#region Folder exposure
+# Who can change what the run reads and writes. Only Allow entries that carry a write right (the access mask, never the name of a right) are compared with a fixed trusted set of
+# SIDs: SYSTEM, Administrators, TrustedInstaller, Creator Owner, the account that runs the tool, Domain Admins and Enterprise Admins (RID 512 and 519) and the SIDs of
+# Security.AcceptedWriterSids. Every other SID is reported by its SID; the name next to it is for display only and is never compared. Nothing is modified.
+$script:PraWriteRightsMask = [int64](0x2 -bor 0x4 -bor 0x10 -bor 0x40 -bor 0x100 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x40000000 -bor 0x10000000)
+$script:PraReadRightsMask = [int64]1 -bor [int64]2147483648
+$script:PraTrustedSid = @('S-1-5-18', 'S-1-5-32-544', 'S-1-3-0', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+
+function Test-PraTrustedWriterSid {
+    <# True for a SID of the fixed trusted set, the account that runs the tool, or an accepted SID. #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)][string]$Sid, [string]$CurrentSid = '', [string[]]$Accepted = @())
+    if (Test-PraOrdinalIn $Sid $script:PraTrustedSid -IgnoreCase) { return $true }
+    if ($CurrentSid -and (Test-PraOrdinalIgnoreCaseEqual $Sid $CurrentSid)) { return $true }
+    if ($Sid -match '^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-(512|519)\z') { return $true }
+    return (Test-PraOrdinalIn $Sid $Accepted -IgnoreCase)
+}
+
+function Get-PraSidDisplayName {
+    <# A name to show next to a SID (display only): a fixed English label for the common groups, else what the local computer knows; a domain SID is never looked up (no network wait). #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string]$Sid)
+    $known = @{ 'S-1-1-0' = 'Everyone'; 'S-1-5-11' = 'Authenticated Users'; 'S-1-5-32-545' = 'Users'; 'S-1-5-32-546' = 'Guests'; 'S-1-5-32-547' = 'Power Users'; 'S-1-5-32-548' = 'Account Operators'
+        'S-1-5-32-549' = 'Server Operators'; 'S-1-5-32-550' = 'Print Operators'; 'S-1-5-32-551' = 'Backup Operators'; 'S-1-5-4' = 'Interactive'; 'S-1-5-2' = 'Network'; 'S-1-5-19' = 'Local Service'; 'S-1-5-20' = 'Network Service' }
+    if ($known.ContainsKey($Sid)) { return $known[$Sid] }
+    if ($Sid -match '^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-(513|514|515)\z') { return @{ '513' = 'Domain Users'; '514' = 'Domain Guests'; '515' = 'Domain Computers' }[$Matches[1]] }
+    if ($Sid -match '^S-1-5-21-') { return '' }
+    try { return [string]([Security.Principal.SecurityIdentifier]::new($Sid)).Translate([Security.Principal.NTAccount]).Value } catch { return '' }
+}
+
+function Get-PraFolderAccessRule {
+    <# The entries of the ACL of a folder or file as plain objects (Sid, Allow, Rights, Inherited, InheritOnly). Reads only; throws when the ACL cannot be read. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path)
+    $security = if ([IO.Directory]::Exists($Path)) { [IO.FileSystemAclExtensions]::GetAccessControl([IO.DirectoryInfo]::new($Path)) } else { [IO.FileSystemAclExtensions]::GetAccessControl([IO.FileInfo]::new($Path)) }
+    foreach ($rule in $security.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        [pscustomobject]@{ Sid = [string]$rule.IdentityReference.Value; Allow = ([int]$rule.AccessControlType -eq 0); Rights = ([int64][int]$rule.FileSystemRights -band 0xFFFFFFFFL)
+            Inherited = [bool]$rule.IsInherited; InheritOnly = (([int]$rule.PropagationFlags -band 2) -ne 0) }
+    }
+}
+
+function Get-PraFolderOwner {
+    <# The SID of the owner of a folder or file ('' when it cannot be read). The owner can always change the permissions, whatever the entries say. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path)
+    try {
+        $security = if ([IO.Directory]::Exists($Path)) { [IO.FileSystemAclExtensions]::GetAccessControl([IO.DirectoryInfo]::new($Path)) } else { [IO.FileSystemAclExtensions]::GetAccessControl([IO.FileInfo]::new($Path)) }
+        $owner = $security.GetOwner([Security.Principal.SecurityIdentifier])
+        if ($null -ne $owner) { return [string]$owner.Value }
+    }
+    catch { $null = $_ }
+    return ''
+}
+
+function Get-PraPathExposure {
+    <#
+    .SYNOPSIS
+        One path: the SIDs outside the trusted set that hold a write right (Write: Sid, Inherited, Owner) and a read right (Read).
+    .DESCRIPTION
+        The entries are read in the order of the ACL. A Deny entry takes rights off an Allow entry of the same SID only when it comes first, which is what Windows does: an explicit Deny
+        always precedes the explicit Allow entries, and an inherited Deny only the inherited Allow entries of the same level or of a farther one. The owner of the path can always change its
+        permissions: a owner outside the trusted set is reported too, unless an OWNER RIGHTS entry (S-1-3-4) limits what the owner has.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path, [string]$CurrentSid = '', [string[]]$Accepted = @(), [scriptblock]$ReadAcl, [scriptblock]$ReadOwner)
+    $rules = if ($ReadAcl) { @(& $ReadAcl $Path) } else { @(Get-PraFolderAccessRule -Path $Path) }
+    $allowed = New-Object 'Collections.Generic.Dictionary[string,long]' ([StringComparer]::OrdinalIgnoreCase)
+    $denied = New-Object 'Collections.Generic.Dictionary[string,long]' ([StringComparer]::OrdinalIgnoreCase)
+    $inheritedWrite = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $ownerLimited = $false
+    foreach ($rule in $rules) {
+        $sid = [string]$rule.Sid
+        if (Test-PraOrdinalIgnoreCaseEqual $sid 'S-1-3-4') { $ownerLimited = $true }
+        if ($rule.InheritOnly) { continue }
+        $before = [long]0
+        if (-not $rule.Allow) { [void]$denied.TryGetValue($sid, [ref]$before); $denied[$sid] = $before -bor [long]$rule.Rights; continue }
+        $taken = [long]0; [void]$denied.TryGetValue($sid, [ref]$taken)
+        $effective = [long]$rule.Rights -band (-bnot $taken)
+        [void]$allowed.TryGetValue($sid, [ref]$before)
+        $allowed[$sid] = $before -bor $effective
+        if ($rule.Inherited -and (($effective -band $script:PraWriteRightsMask) -ne 0)) { [void]$inheritedWrite.Add($sid) }
+    }
+    $write = New-Object 'Collections.Generic.List[object]'; $read = New-Object 'Collections.Generic.List[string]'
+    foreach ($sid in @($allowed.Keys)) {
+        if (Test-PraTrustedWriterSid -Sid $sid -CurrentSid $CurrentSid -Accepted $Accepted) { continue }
+        if (($allowed[$sid] -band $script:PraWriteRightsMask) -ne 0) { $write.Add([pscustomobject]@{ Sid = $sid; Inherited = $inheritedWrite.Contains($sid); Owner = $false }) }
+        elseif (($allowed[$sid] -band $script:PraReadRightsMask) -ne 0) { $read.Add($sid) }
+    }
+    $ownerSid = if ($ReadOwner) { [string](& $ReadOwner $Path) } else { Get-PraFolderOwner -Path $Path }
+    if ($ownerSid -and -not $ownerLimited -and -not (Test-PraTrustedWriterSid -Sid $ownerSid -CurrentSid $CurrentSid -Accepted $Accepted)) {
+        $known = @($write | Where-Object { Test-PraOrdinalIgnoreCaseEqual $_.Sid $ownerSid })
+        if ($known.Count) { $known[0].Owner = $true } else { $write.Add([pscustomobject]@{ Sid = $ownerSid; Inherited = $false; Owner = $true }) }
+    }
+    return [pscustomobject]@{ Write = [object[]]$write.ToArray(); Read = [string[]]$read.ToArray() }
+}
+
+function Get-PraExposureFix {
+    <# The icacls commands that remove the grants of the SIDs from a path, and give the path to Administrators when its owner is one of them, written with *SID (they work on any language of Windows). An inherited grant is first copied to the path itself. #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string[]]$Sid, [bool]$Inherited, [string[]]$OwnerSid = @())
+    # A trailing backslash (a drive root) is doubled inside the quotes: \" would otherwise close nothing.
+    $quoted = '"' + $Path + $(if ($Path.EndsWith('\', [StringComparison]::Ordinal)) { '\' } else { '' }) + '"'
+    $steps = New-Object 'Collections.Generic.List[string]'
+    if ($Inherited) { $steps.Add('icacls ' + $quoted + ' /inheritance:d') }
+    foreach ($item in $Sid) { $steps.Add('icacls ' + $quoted + ' /remove:g *' + $item) }
+    if (@($OwnerSid).Count) { $steps.Add('icacls ' + $quoted + ' /setowner *S-1-5-32-544') }
+    return ($steps -join ' && ')
+}
+function Get-PraExposureTarget {
+    <# The locations the exposure check looks at: Role (plain words), Path and Class (Package, Data, Module). Only what exists is listed, once. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Root, [Parameter(Mandatory)][hashtable]$Config, [object[]]$Available, [string]$PowerShellHome = $PSHOME, [string[]]$BaseFile = @())
+    $targets = New-Object 'Collections.Generic.List[object]'
+    $seen = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $add = {
+        param([string]$Role, [string]$Path, [string]$Class)
+        if (-not $Path) { return }
+        try { $full = [IO.Path]::GetFullPath($Path) } catch { return }
+        if ($full.Length -gt 3) { $full = $full.TrimEnd('\') }
+        if (-not ([IO.Directory]::Exists($full) -or [IO.File]::Exists($full))) { return }
+        if ($seen.Add($full)) { $targets.Add([pscustomobject]@{ Role = $Role; Path = $full; Class = $Class }) }
+    }
+    & $add 'package folder' $Root 'Package'
+    & $add 'module folder' (Join-Path $Root 'module') 'Package'
+    & $add 'config folder' (Join-Path $Root 'config') 'Package'
+    & $add 'entry script' (Join-Path $Root 'Invoke-PraRemoteMailbox.ps1') 'Package'
+    $backup = [string](Get-PraValue (Get-PraValue $Config 'Storage' @{}) 'BackupFolder' '')
+    & $add 'backup folder' $backup 'Data'
+    if ($backup) {
+        & $add 'Inbox folder' (Join-Path $backup 'Inbox') 'Data'
+        & $add 'Outbox folder' (Join-Path $backup 'Outbox') 'Data'
+        if ([IO.Directory]::Exists($backup)) {
+            # The 50 newest Finalize folders (by the time they were last written).
+            try {
+                $finalizeFolders = New-Object 'Collections.Generic.List[IO.DirectoryInfo]'
+                foreach ($finalize in [IO.DirectoryInfo]::new($backup).GetDirectories('Finalize-*')) { $finalizeFolders.Add($finalize) }
+                $finalizeFolders.Sort([Comparison[IO.DirectoryInfo]]{ param($a, $b) [datetime]::Compare($b.LastWriteTimeUtc, $a.LastWriteTimeUtc) })
+                for ($i = 0; $i -lt [Math]::Min(50, $finalizeFolders.Count); $i++) { & $add 'Finalize folder' $finalizeFolders[$i].FullName 'Data' }
+            }
+            catch { $null = $_ }
+        }
+    }
+    & $add 'log folder' ([string](Get-PraValue (Get-PraValue $Config 'Logging' @{}) 'Folder' '')) 'Data'
+    & $add 'report folder' ([string](Get-PraValue (Get-PraValue $Config 'Report' @{}) 'Folder' '')) 'Data'
+    & $add 'configuration file' ([string](Get-PraValue $Config '_Path' '')) 'Package'
+    foreach ($base in @($BaseFile)) { & $add 'base configuration file' ([string]$base) 'Package' }
+    $scope = Get-PraValue $Config 'Scope' @{}
+    if ((Test-PraOrdinalIgnoreCaseEqual (Get-PraValue $scope 'Mode' '') 'Csv')) { & $add 'target list (CSV)' ([string](Get-PraValue $scope 'CsvPath' '')) 'Package' }
+    $shared = Get-PraValue $Config 'SharedMailbox' @{}
+    if ((Test-PraOrdinalIgnoreCaseEqual (Get-PraValue $shared 'PermissionSource' '') 'Csv')) { & $add 'permission list (CSV)' ([string](Get-PraValue $shared 'CsvPath' '')) 'Package' }
+    if (-not $PSBoundParameters.ContainsKey('Available')) { $Available = @(Get-PraInstalledModule) }
+    foreach ($name in 'ActiveDirectory', 'ADSync', 'ExchangeOnlineManagement', 'Microsoft.Graph.Authentication', 'Microsoft.Graph.Users') {
+        $best = Get-PraHighestModule -Module $Available -Name $name
+        if ($null -ne $best) { & $add ('PowerShell module ' + $name) ([string]$best.ModuleBase) 'Module' }
+    }
+    & $add 'PowerShell folder' $PowerShellHome 'Module'
+    return [object[]]$targets.ToArray()
+}
+
+function Get-PraFolderExposure {
+    <#
+    .SYNOPSIS
+        Who can change (and, for the data folders, read) the folders and files of the run. Reads ACLs only.
+    .PARAMETER Root
+        The package folder.
+    .PARAMETER Config
+        The configuration as Import-PraConfiguration returns it (Security.AcceptedWriterSids silences the SIDs the operator chose).
+    .PARAMETER ReadAcl
+        Replaces the ACL reader (tests): a script block that takes a path and returns objects with Sid, Allow, Rights, Inherited and InheritOnly.
+    .OUTPUTS
+        Findings (Role, Path, Class, Kind Write or Read, Sids, Names, Inherited, Fix), NotAssessed (network shares), Checked, Blocking (the findings of the package and data folders).
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Root, [Parameter(Mandatory)][hashtable]$Config, [object[]]$Available, [string]$CurrentSid, [scriptblock]$ReadAcl, [scriptblock]$ReadOwner, [string]$PowerShellHome = $PSHOME, [string[]]$BaseFile = @())
+    if (-not $PSBoundParameters.ContainsKey('CurrentSid')) { $CurrentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+    $accepted = [string[]]@(Get-PraList (Get-PraValue $Config 'Security' @{}) 'AcceptedWriterSids')
+    $targetParameters = @{ Root = $Root; Config = $Config; PowerShellHome = $PowerShellHome; BaseFile = $BaseFile }
+    if ($PSBoundParameters.ContainsKey('Available')) { $targetParameters.Available = $Available }
+    $findings = New-Object 'Collections.Generic.List[object]'; $notAssessed = New-Object 'Collections.Generic.List[string]'; $checked = 0
+    foreach ($target in @(Get-PraExposureTarget @targetParameters)) {
+        if ($target.Path.StartsWith('\\', [StringComparison]::Ordinal) -and $target.Path -notmatch '^\\\\[?.]\\') { $notAssessed.Add(('{0} {1}: share ACL not assessable from here' -f $target.Role, $target.Path)); continue }
+        try { $exposure = Get-PraPathExposure -Path $target.Path -CurrentSid $CurrentSid -Accepted $accepted -ReadAcl $ReadAcl -ReadOwner $ReadOwner }
+        catch { $notAssessed.Add(('{0} {1}: the ACL cannot be read' -f $target.Role, $target.Path)); continue }
+        $checked++
+        if ($exposure.Write.Count) {
+            $sids = [string[]]@($exposure.Write | ForEach-Object { $_.Sid })
+            $inherited = [bool]@($exposure.Write | Where-Object { $_.Inherited }).Count
+            $owners = [string[]]@($exposure.Write | Where-Object { $_.Owner } | ForEach-Object { $_.Sid })
+            $findings.Add([pscustomobject]@{ Role = $target.Role; Path = $target.Path; Class = $target.Class; Kind = 'Write'; Sids = $sids
+                Names = [string[]]@($sids | ForEach-Object { Get-PraSidDisplayName $_ }); Inherited = $inherited; Fix = (Get-PraExposureFix -Path $target.Path -Sid $sids -Inherited $inherited -OwnerSid $owners) })
+        }
+        if ($exposure.Read.Count -and (Test-PraOrdinalIgnoreCaseEqual $target.Class 'Data')) {
+            $sids = [string[]]$exposure.Read
+            $findings.Add([pscustomobject]@{ Role = $target.Role; Path = $target.Path; Class = $target.Class; Kind = 'Read'; Sids = $sids
+                Names = [string[]]@($sids | ForEach-Object { Get-PraSidDisplayName $_ }); Inherited = $true; Fix = (Get-PraExposureFix -Path $target.Path -Sid $sids -Inherited $true) })
+        }
+    }
+    $blocking = @($findings | Where-Object { (Test-PraOrdinalIn $_.Class @('Package', 'Data') -IgnoreCase) })
+    return [pscustomobject]@{ Findings = [object[]]$findings.ToArray(); NotAssessed = [string[]]$notAssessed.ToArray(); Checked = $checked; Blocking = [object[]]$blocking }
+}
+
+function Format-PraExposureFinding {
+    <# One finding in words: the role, the path and the SIDs (with a display name). #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)]$Finding)
+    $who = @(for ($i = 0; $i -lt $Finding.Sids.Count; $i++) { '*' + $Finding.Sids[$i] + $(if ($Finding.Names[$i]) { ' (' + $Finding.Names[$i] + ')' } else { '' }) }) -join ', '
+    return ('{0} {1}: {2}' -f $Finding.Role, $Finding.Path, $who)
+}
+
+function Write-PraFolderExposure {
+    <# Records the exposure in the log (every finding with its fix) and raises one warning with the first fix; a network share is reported once. Changes nothing and never changes the exit code. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context, [Parameter(Mandatory)]$Result)
+    $Context['FolderExposure'] = $Result
+    foreach ($finding in @($Result.Findings)) {
+        Write-PraLog -Context $Context -Level Detail -Message ('FOLDER EXPOSURE | {0} by {1} | fix: {2}' -f $(if (Test-PraOrdinalEqual $finding.Kind 'Write') { 'changeable' } else { 'readable' }), (Format-PraExposureFinding $finding), $finding.Fix)
+    }
+    foreach ($note in @($Result.NotAssessed)) { Write-PraLog -Context $Context -Level Detail -Message ('FOLDER EXPOSURE | ' + $note) }
+    $write = @($Result.Findings | Where-Object { Test-PraOrdinalEqual $_.Kind 'Write' })
+    $read = @($Result.Findings | Where-Object { Test-PraOrdinalEqual $_.Kind 'Read' })
+    if ($write.Count -or $read.Count) {
+        $parts = New-Object 'Collections.Generic.List[string]'
+        $list = { param($Items) $shown = @($Items | Select-Object -First 3 | ForEach-Object { Format-PraExposureFinding $_ }) -join '; '; if (@($Items).Count -gt 3) { $shown += ('; and {0} more' -f (@($Items).Count - 3)) }; $shown }
+        if ($write.Count) { $parts.Add(('{0} location(s) can be changed by accounts other than SYSTEM, Administrators and the account that runs the tool, so what the tool reads or writes can be altered: {1}.' -f $write.Count, (& $list $write))) }
+        if ($read.Count) { $parts.Add(('{0} data folder(s) hold backups, logs or reports that other accounts can read: {1}.' -f $read.Count, (& $list $read))) }
+        $first = @(@($write) + @($read))[0]
+        $parts.Add(('To remove these rights, for example: {0}. Every location and its command is in the log; no right was changed. If one of these SIDs is another administrator that you trust, list it in Security.AcceptedWriterSids (a name that the system gave as owner or as creator of the folder shows as an explicit entry). This warning never stops a run unless Security.RequireProtectedFolders is on.' -f $first.Fix))
+        Write-PraItem -Context $Context -Status Warn -Text ('Folder permissions: ' + ($parts -join ' '))
+    }
+    if (@($Result.NotAssessed).Count) {
+        Write-PraItem -Context $Context -Status Info -Text ('Folder permissions: {0} location(s) are not assessed from here (a network share, or an ACL that cannot be read): check the share and NTFS permissions yourself. See the log.' -f @($Result.NotAssessed).Count)
+    }
+}
+
+function Format-PraExposureRefusal {
+    <# The message of an Apply that Security.RequireProtectedFolders stops: the findings of the package and data folders and the command that removes the rights. #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)]$Result)
+    $blocking = @($Result.Blocking)
+    $shown = @($blocking | Select-Object -First 3 | ForEach-Object { Format-PraExposureFinding $_ }) -join '; '
+    if ($blocking.Count -gt 3) { $shown += ('; and {0} more' -f ($blocking.Count - 3)) }
+    return ('Security.RequireProtectedFolders is on and {0} location(s) are not protected: {1}. Nothing was written. Remove the rights, for example: {2}. Then start the Apply again (the Preview shows the same check). A SID that you trust, such as another administrator, goes into Security.AcceptedWriterSids. The folders of PowerShell and of the modules are only warned about.' -f $blocking.Count, $shown, $blocking[0].Fix)
+}
+
+function Initialize-PraInboxFolder {
+    <# Creates Backups\Inbox with the private ACL of the backups when it does not exist. An existing folder is left as it is (the exposure check reports it). A failure is a warning and never stops the run. #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)][hashtable]$Context)
+    $inbox = Join-Path ([string]$Context.BackupFolder) 'Inbox'
+    if (Test-Path -LiteralPath $inbox) { return $false }
+    try {
+        Initialize-PraPrivateFolder -Path ([string]$Context.BackupFolder)
+        Initialize-PraPrivateFolder -Path $inbox
+        Write-PraLog -Context $Context -Level Detail -Message ('Inbox folder created with the private ACL of the backups: ' + $inbox)
+        return $true
+    }
+    catch {
+        Write-PraItem -Context $Context -Status Warn -Text ('The folder {0} cannot be created ({1}). Create it yourself and keep it private (administrators and the account that runs the tool): the transfer packages and retention proofs of the other server are copied there.' -f $inbox, $_.Exception.Message)
+        return $false
+    }
+}
+#endregion
+
+#region What this run will use
+function Get-PraRunSetting {
+    <#
+    .SYNOPSIS
+        The configuration values that steer a privileged action, with the source of each (the configuration file, the command line or the console).
+    .PARAMETER Source
+        Dotted setting name (Scope.Mode, Cloud.AppId, ...) to its source; a setting that is not in the table comes from the configuration file.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config, [hashtable]$Source = @{}, [string]$ConfigPath = '', [string]$BaseConfigPath = '')
+    $from = { param([string[]]$Key) foreach ($name in $Key) { if ($Source.ContainsKey($name)) { return [string]$Source[$name] } }; 'configuration file' }
+    $text = { param($Value, [string]$Empty = '(none)') $line = ConvertTo-PraSafeText ([string]$Value); if (-not $line) { $line = $Empty }; if ($line.Length -gt 240) { $line = $line.Substring(0, 240) + '...' }; $line }
+    $onOff = { param($Value) if ([bool]$Value) { 'on' } else { 'off' } }
+    $rows = New-Object 'Collections.Generic.List[object]'
+    $add = { param([string]$Name, [string]$Value, [string]$Origin) $rows.Add([pscustomobject]@{ Name = $Name; Value = $Value; Source = $Origin }) }
+    $scope = $Config.Scope; $shared = $Config.SharedMailbox; $cloud = $Config.Cloud; $retention = $Config.Retention; $sync = $Config.EntraConnect
+    $file = if ($ConfigPath) { $ConfigPath } else { [string](Get-PraValue $Config '_Path' '') }
+    & $add 'Configuration file' (& $text $file) $(if ($Source.ContainsKey('ConfigPath')) { [string]$Source['ConfigPath'] } else { 'default location' })
+    if ($BaseConfigPath) { & $add 'Base configuration file' (& $text $BaseConfigPath) 'command line' }
+    & $add 'Environment' (& $text $Config.Environment) (& $from 'Environment')
+    & $add 'Domain controller' (& $text $Config.DomainController 'discovered at start') (& $from 'DomainController')
+    $scopeText = if (Test-PraOrdinalIgnoreCaseEqual $scope.Mode 'OU') { 'OU ' + $scope.SearchBase } elseif (Test-PraOrdinalIgnoreCaseEqual $scope.Mode 'Group') { 'members of ' + $scope.GroupDN } elseif (Test-PraOrdinalIgnoreCaseEqual $scope.Mode 'Csv') { 'CSV ' + $scope.CsvPath } else { 'every mailbox' + $(if ($scope.SearchBase) { ' under ' + $scope.SearchBase } else { '' }) }
+    & $add 'Mailbox scope' (& $text $scopeText) (& $from 'Scope.Mode', 'Scope.SearchBase', 'Scope.GroupDN', 'Scope.CsvPath')
+    & $add 'Licence group' $(if ([bool]$Config.Licensing.Enabled) { & $text $Config.Licensing.GroupDN } else { 'licensing off' }) (& $from 'Licensing.GroupDN', 'Licensing.Enabled')
+    & $add 'Permission source' (& $text ($shared.PermissionSource + $(if ($shared.CsvPath) { ' ' + $shared.CsvPath } else { '' }))) (& $from 'SharedMailbox.PermissionSource', 'SharedMailbox.CsvPath')
+    & $add 'Trustee exclusions' (& $text (@($shared.ExcludeTrusteeSamAccountNames) -join ', ')) (& $from 'SharedMailbox.ExcludeTrusteeSamAccountNames')
+    & $add 'Identity check' (& $text $cloud.IdentityCheck) (& $from 'Cloud.IdentityCheck')
+    & $add 'Retention check before a Recover' (& $onOff $retention.CheckBeforeRecover) (& $from 'Retention.CheckBeforeRecover')
+    & $add 'Retention proof age limit' ('{0} hour(s)' -f $retention.ProofMaxAgeHours) (& $from 'Retention.ProofMaxAgeHours')
+    & $add 'Entra Connect' $(if (-not [bool]$sync.Sync) { 'synchronisation off (you run it)' } elseif ($sync.Server) { 'synchronisation on ' + (& $text $sync.Server) } else { 'synchronisation on this server' }) (& $from 'EntraConnect.Sync', 'EntraConnect.Server')
+    & $add 'Tenant' (& $text ((@($cloud.TenantId, $cloud.Organization) | Where-Object { $_ }) -join ' / ') 'not set') (& $from 'Cloud.TenantId', 'Cloud.Organization')
+    & $add 'Application' $(if ($cloud.AppId) { 'certificate sign-in, application ' + (& $text $cloud.AppId) } else { 'interactive sign-in' }) (& $from 'Cloud.AppId')
+    & $add 'Backup folder' (& $text $Config.Storage.BackupFolder) (& $from 'Storage.BackupFolder')
+    & $add 'Log folder' (& $text $Config.Logging.Folder) (& $from 'Logging.Folder')
+    & $add 'Report folder' (& $text $Config.Report.Folder) (& $from 'Report.Folder')
+    & $add 'Protected folders required' (& $onOff $Config.Security.RequireProtectedFolders) (& $from 'Security.RequireProtectedFolders')
+    return [object[]]$rows.ToArray()
+}
+
+function Write-PraRunSetting {
+    <# Shows the block "what this run will use" once per run (console, log) and keeps it for the report header. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context, [hashtable]$Source = @{}, [string]$BaseConfigPath = '', [string]$ConfigPath = '', [switch]$Silent)
+    $rows = @(Get-PraRunSetting -Config $Context.Config -Source $Source -ConfigPath $ConfigPath -BaseConfigPath $BaseConfigPath)
+    $Context['RunSettings'] = [string[]]@($rows | ForEach-Object { '{0}: {1} ({2})' -f $_.Name, $_.Value, $_.Source })
+    if ($Silent -or [bool](Get-PraValue $Context 'RunSettingsShown' $false)) { return }
+    $Context['RunSettingsShown'] = $true
+    Write-PraItem -Context $Context -Status Info -Icon Config -Text 'What this run will use:'
+    foreach ($row in $rows) { Write-PraLog -Context $Context -Level Sub -Message ('{0,-34} {1}  [{2}]' -f $row.Name, $row.Value, $row.Source) }
+}
+#endregion
+
+#region Application certificate
+function Get-PraCertificateKeyExposure {
+    <#
+    .SYNOPSIS
+        Whether the private key of the application certificate can be exported, and which accounts other than the account that runs the tool, SYSTEM and Administrators can access its key file.
+    .DESCRIPTION
+        Best effort: a key that is not an RSA key of the Windows providers, or a key file that cannot be found or read, gives no finding. Returns Found, Exportable, KeyFile and Sids.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Thumbprint, [string]$StoreLocation = 'CurrentUser', [string]$CurrentSid, [scriptblock]$ReadAcl)
+    if (-not $PSBoundParameters.ContainsKey('CurrentSid')) { $CurrentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+    $result = [pscustomobject]@{ Found = $false; Exportable = $false; KeyFile = ''; Sids = [string[]]@() }
+    $store = New-Object Security.Cryptography.X509Certificates.X509Store('My', $StoreLocation)
+    $certificate = $null; $key = $null
+    try {
+        $store.Open([Security.Cryptography.X509Certificates.OpenFlags]'ReadOnly,OpenExistingOnly')
+        $certificate = @($store.Certificates.Find([Security.Cryptography.X509Certificates.X509FindType]::FindByThumbprint, ($Thumbprint -replace '[^0-9A-Fa-f]', ''), $false)) | Select-Object -First 1
+        if ($null -eq $certificate -or -not $certificate.HasPrivateKey) { return $result }
+        $result.Found = $true
+        $key = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($certificate)
+        $name = ''; $machine = $false
+        if ($key -is [Security.Cryptography.RSACng]) {
+            $result.Exportable = (([int]$key.Key.ExportPolicy -band 3) -ne 0)
+            $name = [string]$key.Key.UniqueName; $machine = [bool]$key.Key.IsMachineKey
+        }
+        elseif ($key -is [Security.Cryptography.RSACryptoServiceProvider]) {
+            $result.Exportable = [bool]$key.CspKeyContainerInfo.Exportable
+            $name = [string]$key.CspKeyContainerInfo.UniqueKeyContainerName; $machine = [bool]$key.CspKeyContainerInfo.MachineKeyStore
+        }
+        if ($name -and $name -notmatch '[\\/:]') {
+            $base = [Environment]::GetFolderPath($(if ($machine) { 'CommonApplicationData' } else { 'ApplicationData' }))
+            $candidates = if ($machine) { @((Join-Path $base ('Microsoft\Crypto\Keys\' + $name)), (Join-Path $base ('Microsoft\Crypto\RSA\MachineKeys\' + $name))) }
+                else { @((Join-Path $base ('Microsoft\Crypto\Keys\' + $name)), (Join-Path $base ('Microsoft\Crypto\RSA\' + $CurrentSid + '\' + $name))) }
+            $file = @($candidates | Where-Object { [IO.File]::Exists($_) }) | Select-Object -First 1
+            if ($file) {
+                $result.KeyFile = [string]$file
+                $rules = if ($ReadAcl) { @(& $ReadAcl $file) } else { @(Get-PraFolderAccessRule -Path $file) }
+                $result.Sids = [string[]]@($rules | Where-Object { $_.Allow -and -not (Test-PraTrustedWriterSid -Sid $_.Sid -CurrentSid $CurrentSid) } | ForEach-Object { $_.Sid } | Get-PraOrdinalUnique -IgnoreCase)
+            }
+        }
+    }
+    finally { if ($key) { $key.Dispose() }; if ($certificate) { $certificate.Dispose() }; $store.Dispose() }
+    return $result
+}
+
+function Write-PraCertificateWarning {
+    <# One warning when the private key of the application certificate can be exported or its key file is open to other accounts. Best effort: any failure is only logged. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context, [Parameter(Mandatory)][string]$Thumbprint)
+    try { $exposure = Get-PraCertificateKeyExposure -Thumbprint $Thumbprint }
+    catch { Write-PraLog -Context $Context -Level Detail -Message ('The key of the application certificate was not assessed: ' + $_.Exception.Message); return }
+    if (-not $exposure.Found) { return }
+    $parts = New-Object 'Collections.Generic.List[string]'
+    if ($exposure.Exportable) { $parts.Add('The private key of the application certificate can be exported: anyone who runs as this account can copy it and sign in as the application. Create the certificate again with a key that cannot be exported (New-SelfSignedCertificate -KeyExportPolicy NonExportable, see the guide).') }
+    if ($exposure.Sids.Count) {
+        $current = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $parts.Add(('The key file of the application certificate can be used by other accounts ({0}). Restrict it to this account, SYSTEM and Administrators: icacls "{1}" /inheritance:r /grant:r *{2}:F *S-1-5-18:F *S-1-5-32-544:F' -f (($exposure.Sids | ForEach-Object { '*' + $_ }) -join ', '), $exposure.KeyFile, $current))
+    }
+    if ($parts.Count) { Write-PraItem -Context $Context -Status Warn -Text ($parts -join ' ') }
+}
+#endregion
+#endregion
+
 Export-ModuleMember -Function Register-PraObjectName, Get-PraList, ConvertTo-PraImmutableId, Get-PraSourceAnchor, Register-PraObjectBackup, Save-PraPhaseData, Copy-PraPhaseData, Copy-PraPhaseFile, Read-PraPhaseData, New-PraPhaseRecord, Get-PraGlobalModel, Write-PraGlobalReport, Write-PraGlobalReportHtml, Write-PraGlobalReportCsv, Write-PraGlobalEventsCsv, Write-PraGlobalIssuesCsv, Get-PraGlobalJourney, Test-PraBatchSideFile, Write-PraRetentionProof, Get-PraRetentionProof, Test-PraRetentionCheckRecord, Test-PraCloudMailboxKept, Get-PraBatchApplyState, Get-PraConvertCloudDone, Test-PraGlobalReportWanted, Limit-PraText, Get-PraEventObjectName, Test-PraOrdinalEqual, Test-PraOrdinalIgnoreCaseEqual, Test-PraOrdinalIn, Test-PraOrdinalIgnoreCaseIn, Get-PraOrdinalSorted, Get-PraOrdinalUnique, New-PraRecordIndex, Get-PraRecordIndex, Find-PraRecord, Compare-PraX500Address, ConvertFrom-PraJson, Get-PraNativeProcessApi, Read-PraCsvText, Get-PraToolVersion, Get-PraCloudModuleReport, New-PraPrivateDirectorySecurity, Initialize-PraPrivateFolder, ConvertTo-PraCsvCell, Get-PraValue, Format-PraDuration, Add-PraIssue, Write-PraLog, Write-PraItem, Write-PraBanner, Write-PraStep,
-    Write-PraSummary, Write-PraHost, Resolve-PraPath, Import-PraConfiguration, Test-PraScopeConfiguration, Initialize-PraAudit, Get-PraOutcome, Complete-PraRun, Write-PraEvent, Get-PraWin32ErrorText, Test-PraOwnEntryProcess, Get-PraTargetOverride, Read-PraTargetCsv, Write-PraProgress, Get-PraTransferPackageName, Get-PraTransferPackage, Import-PraTransferPackage, New-PraTransferPackage, New-PraEffectiveConfiguration, Get-PraConfigurationDifference
+    Write-PraSummary, Write-PraHost, Resolve-PraPath, Import-PraConfiguration, Test-PraScopeConfiguration, Initialize-PraAudit, Get-PraOutcome, Complete-PraRun, Write-PraEvent, Get-PraWin32ErrorText, Test-PraOwnEntryProcess, Get-PraTargetOverride, Read-PraTargetCsv, Write-PraProgress, Get-PraTransferPackageName, Get-PraTransferPackage, Import-PraTransferPackage, New-PraTransferPackage, New-PraEffectiveConfiguration, Get-PraConfigurationDifference, Get-PraPhysicalPath, Write-PraRuntimeReport, Write-PraRunWarning, Get-PraFolderExposure, Write-PraFolderExposure, Format-PraExposureRefusal, Initialize-PraInboxFolder, Write-PraRunSetting, Write-PraCertificateWarning
 
 # SIG # Begin signature block
 # MIImKgYJKoZIhvcNAQcCoIImGzCCJhcCAQExDzANBglghkgBZQMEAgEFADB5Bgor
