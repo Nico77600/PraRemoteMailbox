@@ -26,7 +26,7 @@
 
 .NOTES
     Author  : Nicolas Fabert
-    Version : 3.2.0
+    Version : 3.3.0
 #>
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'

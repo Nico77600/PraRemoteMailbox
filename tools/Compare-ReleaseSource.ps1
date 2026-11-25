@@ -26,7 +26,6 @@
 .NOTES
     Exit code 0: reproducible. 1: the ZIP differs from the commit. 2: the comparison could not be made.
     Author  : Nicolas Fabert
-    Version : 3.2.0
 #>
 [CmdletBinding()]
 param(

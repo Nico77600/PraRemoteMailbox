@@ -21,7 +21,7 @@
 </p>
 
 > [!TIP]
-> **Download the latest release.** Open the [latest release](https://github.com/Nico77600/PraRemoteMailbox/releases/latest) and download **`PraRemoteMailbox-3.2.0.zip`** under *Assets* (its SHA-256 is in the release notes). That ZIP is the signed tool, with the HTML guides. Do not use the **Source code** archives or the green **Code** button: they are a copy of the repository, not the release package.
+> **Download the latest release.** Open the [latest release](https://github.com/Nico77600/PraRemoteMailbox/releases/latest) and download **`PraRemoteMailbox-3.3.0.zip`** under *Assets* (its SHA-256 is in the release notes). That ZIP is the signed tool, with the HTML guides. Do not use the **Source code** archives or the green **Code** button: they are a copy of the repository, not the release package.
 
 > [!IMPORTANT]
 > Files downloaded from the Internet may be blocked by Windows and fail to run. Before using this project, unblock every file in the downloaded folder:
@@ -48,7 +48,7 @@ In a hybrid organisation, a mailbox hosted on-premises is only a *mail user* for
 
 Done by hand, this means rewriting about ten Exchange attributes per object in Active Directory, for hundreds of objects, under stress — and keeping every original value to come back later: a wrong or lost value cannot be repaired without a backup. This tool does the conversion in a planned, verified and **reversible** way.
 
-**Author:** Nicolas Fabert · **Version:** 3.2.0, 2026-11-22 ([changelog](CHANGELOG.md)).
+**Author:** Nicolas Fabert · **Version:** 3.3.0, 2026-11-25 ([changelog](CHANGELOG.md)).
 
 > [!CAUTION]
 > Convert creates **new, empty** mailboxes in Exchange Online: the content of the on-premises mailboxes is not moved. A Recover deprovisions the cloud mailboxes: export first what was received in the cloud during the disaster, or protect it with a retention policy (reference guide, chapter 6). Before it removes anything, a Recover checks that the retention policy holds the mailboxes and stops when it does not (`-AcceptRetentionRisk` accepts the risk for one run).
@@ -68,7 +68,7 @@ One path for everyone. Set the tool up once (**1 to 4**), then take branch **A**
 # 1 · Get your rights. Give the table "Requirements" below to your administrator (minimum rights, derived from the code).
 
 # 2 · On the server, in PowerShell 7.6 as administrator: put the tool in its folder and unblock it.
-#     Download PraRemoteMailbox-3.2.0.zip from the latest release (under Assets, not Source code) and extract it to D:\PRA\PraRemoteMailbox
+#     Download PraRemoteMailbox-3.3.0.zip from the latest release (under Assets, not Source code) and extract it to D:\PRA\PraRemoteMailbox
 Get-ChildItem D:\PRA\PraRemoteMailbox -Recurse -File -Force | Unblock-File
 Install-Module ExchangeOnlineManagement -MinimumVersion 3.10.1 -Scope AllUsers -Force
 Install-Module Microsoft.Graph.Authentication -MinimumVersion 2.41.1 -Scope AllUsers -Force     # one command per module: PowerShellGet refuses -MinimumVersion with several names
@@ -236,6 +236,8 @@ Every run writes a log, a PowerShell transcript, a CSV and an HTML report. Exit 
 | Licences | A licence group that gives Exchange Online to the users (shared mailboxes need no licence) |
 | Console | Windows Terminal for emoji and colours; the classic console shows symbols |
 
+The supported and recommended versions (PowerShell 7.6 LTS and its patch level, the modules, RSAT, Entra Connect Sync, the browser) are listed in the [reference guide, chapter 4](package/docs/PraRemoteMailbox-Guide.md#versions).
+
 ### Minimum permissions
 
 Derived from the code, not from habit: no Domain Admin, no Global Administrator. The exact table, with the place in the code that justifies each line and the commands to delegate, is in the [reference guide, chapter 4](package/docs/PraRemoteMailbox-Guide.md#permissions).
@@ -254,7 +256,7 @@ Derived from the code, not from habit: no Domain Admin, no Global Administrator.
 | Exchange Online, interactive | **Exchange Recipient Administrator** (or the role group Recipient Management) |
 | Exchange Online, certificate | Application permission `Exchange.ManageAsApp` (admin consent) and the Entra role **Exchange Recipient Administrator** for the application; a CSP certificate in `CurrentUser\My` (reference guide, annex C) |
 
-A few points depend on Microsoft services and are flagged for a lab check in the reference guide (*What the code cannot tell you*).
+To try the tool, the guide first lists broader rights that work quickly: they are never required, and they are to be reviewed after the rehearsal; the table above is the exact list for the real day. A few points depend on Microsoft services and are flagged for a lab check in the reference guide (*What the code cannot tell you*).
 
 ## Quick start
 
@@ -274,7 +276,7 @@ The `package` folder of this repository holds exactly the files needed to run PR
 | Guide | Content |
 |---|---|
 | **[User guide](package/docs/PraRemoteMailbox-UserGuide.md)** | **The guided path in plain words**, written for someone who has never used the tool: a checklist before you start, the rights to ask for, set up once (**1 to 4**), then **A · Move mailboxes** (one test mailbox, everyone on one server, everyone on two servers) and **B · Go back** (roll back, complete the rollback). A picture for each step, what you should see and what to do if not, a table of the common messages, and a picture dictionary. |
-| **[Reference guide](package/docs/PraRemoteMailbox-Guide.md)** | Everything else: the disaster scenario, what changes in Active Directory, the shared mailbox permissions, installation, the exact minimum permissions, configuration, unattended execution with a certificate, ready-to-use recipes, the reports, troubleshooting, the internals, how to modify and test the tool, and the lab test campaign. |
+| **[Reference guide](package/docs/PraRemoteMailbox-Guide.md)** | Everything else: the disaster scenario, what changes in Active Directory, the shared mailbox permissions, the versions, the rights (quick, then exact), the accounts and the network connections, installation and hardening, configuration, unattended execution with a certificate, ready-to-use recipes, the Windows events and exit codes, the reports, the files and the handling of the data, removal, troubleshooting, the internals, how to modify and test the tool, and the lab test campaign. |
 
 Both guides also exist as a single HTML file with a light and a dark theme (`package/docs/PraRemoteMailbox-UserGuide.html`, `package/docs/PraRemoteMailbox-Guide.html`): download them and open them locally, or use the copies in the release zip. The pictures are generated from synthetic data by `tools\New-DocumentationImages.ps1`.
 
@@ -285,7 +287,14 @@ Both guides also exist as a single HTML file with a light and a dark theme (`pac
 pwsh -NoProfile -File .\tests\Invoke-TestGate.ps1     # no directory, no tenant needed
 ```
 
-The gate runs the real entry script against a synthetic Active Directory, Entra Connect and Exchange Online: no write before the complete backup, stop at the first error, no write in Preview, no Apply without confirmation, memory bounds, proofs and Finalize packages. It also exercises WPF selection, Preview/Apply guards and OU/CSV targeting, and checks the documentation (pictures, names, the Graph scope documented against the one of the code). Earlier versions were validated on a real Active Directory, Entra Connect and Microsoft 365 tenant (reference guide, annex B); **3.2.0 was validated on a real lab** with two servers (Convert, Recover, the retention check before Recover, interrupted runs). Files written by the real 2.2.0 under Windows PowerShell 5.1 are replayed by the gate (`tests\PraLegacyFixtures.Tests.ps1`, fixtures frozen in `tests\fixtures\ps51-2.2.0`). `tools\Build-Documentation.ps1` and `tools\New-DocumentationImages.ps1`, which rebuild the HTML guides and the pictures on a workstation, need PowerShell 7.5+ (and Microsoft Edge for the pictures).
+The gate runs the real entry script against a synthetic Active Directory, Entra Connect and Exchange Online: no write before the complete backup, stop at the first error, no write in Preview, no Apply without confirmation, memory bounds, proofs and Finalize packages. It also exercises WPF selection, Preview/Apply guards and OU/CSV targeting, and checks the documentation (pictures, names, the Graph scope documented against the one of the code). Earlier versions were validated on a real Active Directory, Entra Connect and Microsoft 365 tenant (reference guide, annex B); **the last full lab campaign used 3.2.0**, with two servers (Convert, Recover, the retention check before Recover, interrupted runs). Files written by the real 2.2.0 under Windows PowerShell 5.1 are replayed by the gate (`tests\PraLegacyFixtures.Tests.ps1`, fixtures frozen in `tests\fixtures\ps51-2.2.0`). `tools\Build-Documentation.ps1` and `tools\New-DocumentationImages.ps1`, which rebuild the HTML guides and the pictures on a workstation, need PowerShell 7.6 (and Microsoft Edge for the pictures).
+
+## Security and support
+
+- **Supported version.** Only the latest release receives fixes. A fix is a new version that replaces the package folder; watch the releases and the security advisories of this repository to be told. No support period is promised: this is a personal project, provided AS-IS.
+- **Verify what you download.** The ZIP is signed by its owner, attested, and comes with a bill of materials. The checks, the thumbprint of the signing certificate and the renewal of the certificate are in [SECURITY.md](SECURITY.md); the commands are in the [reference guide, chapter 5](package/docs/PraRemoteMailbox-Guide.md#verify-what-you-downloaded).
+- **Report a vulnerability** privately through the Security tab of this repository. Reports go to the maintainer only, and contributions (pull requests) are not accepted.
+- **Your data.** The organisation that runs the tool is the controller of the data that the tool extracts and stores (a backup of every attribute of the users in scope with their security descriptors, the permission reports, the packages). Keep it protected and delete it once the rollback is verified: [reference guide, chapter 10](package/docs/PraRemoteMailbox-Guide.md#data-handling).
 
 ## License
 

@@ -1,9 +1,9 @@
 ﻿---
 title: PRA Remote Mailbox
 subtitle: User guide
-version: 3.2.0
+version: 3.3.0
 author: Nicolas Fabert
-updated: 2026-11-22
+updated: 2026-11-25
 runtime: PowerShell 7.6 (engine and window)
 safety: Backup before every change
 ---
@@ -147,12 +147,28 @@ Tick every box before you begin. If you cannot tick a box, stop and ask.
 - [ ] My administrator gave me the rights in the list below.
 - [ ] The tool folder is on the server, and the files are unblocked (see the yellow box at the top).
 - [ ] There is a **safe place for the backups**: a disk that is not lost with the server.
+- [ ] Only the people who run the tool can read the backups, the logs and the reports.
+- [ ] With two servers, both servers show the same time.
 - [ ] I know the **test person**: one real person who agrees to be moved first.
 - [ ] I know who to call if I am stuck. Name and phone number: ____________________
 
 ### Ask your administrator for these rights
 
-You do not need to understand this list. Give it to your administrator. Each line is a right that the tool needs. The exact technical table is in the [reference guide, chapter 4](PraRemoteMailbox-Guide.md#permissions). The reference guide is the file `PraRemoteMailbox-Guide.html`, in the same `docs` folder as this guide.
+You do not need to understand these lists. Give them to your administrator. There are two lists. The **quick list** works fast, but it gives more than the tool needs. The **exact list** gives only what the tool needs. The exact technical table is in the [reference guide, chapter 4](PraRemoteMailbox-Guide.md#permissions). The reference guide is the file `PraRemoteMailbox-Guide.html`, in the same `docs` folder as this guide.
+
+**The quick list.** Use it to try the tool, or for a first run. Your administrator never has to give these rights. Review them after the test.
+
+| Where | Ask for |
+|---|---|
+| **The company directory** (Active Directory) | The wizard **Delegate Control** on the folder of the people to move. The right to **write all properties**. The right to **read all properties** and to **read permissions**. The right to change the members of the licence group. |
+| **The Entra Connect server** | Your account in the group **Administrators** of that server. |
+| **Microsoft 365, sign-in by a person** | The role **Global Reader**. The permission **User.Read.All**, accepted once by an administrator. |
+| **Exchange Online, sign-in by a person** | The role **Exchange Administrator**. |
+| **Exchange Online and Microsoft 365, no person present** | An application with a certificate. The two permissions **User.Read.All** and **Exchange.ManageAsApp**. The role **Exchange Administrator** for the application. |
+
+Give the directory rights on the folder of the people to move. Never give them on the whole company directory.
+
+**The exact list.** Use it for the real day. Each line is a right that the tool needs.
 
 | Where | Ask for | Why the tool needs it |
 |---|---|---|
@@ -436,6 +452,7 @@ Press **What next? →**. The page shows the **name of the package**. The tool m
 1. Press **Open folder**. The folder with the file opens.
 2. **Copy these two files** to the cloud server, into the same folder. They are the `.zip` file and the `.zip.sha256` file. Use a USB key, a shared folder, or any way your company allows. Do not rename them. Without the `.sha256` file, the cloud server refuses the package.
 3. Keep the files. Do not delete them on the first server.
+4. If the way you carry the files is not safe, call the person at the other server. Read to him the **fingerprint** of the package. It is 20 letters and digits, like `3FA9-C21B-07DE-55A0-91C4`. The run of the first server shows it. The cloud server shows the same one. If they differ, do not go on.
 
 **If not:** if the page says **Pending**, this is **normal**. It means: "The directory part is done. The cloud part remains." It is not an error.
 
@@ -656,6 +673,17 @@ On two servers, the **last** server writes a **global report**. It follows each 
 
 The page opens fast, even with thousands of people. The totals are at the top. The people are in a list. Type a name in the search box, or pick **failed** or **pending** in the filter. Click a person to see the **journey**: what each server did, step by step, and the result. The errors and warnings are at the bottom, in pages. Next to the page there are three CSV files. Open them in Excel. One has a line per person. One has a line per step. One has a line per error or warning. **Nothing is left out.** A limit may leave something out, but this is rare. Then a card at the top says so. Its title is **Not everything was kept**. It tells you what is missing, how many, and where to find the full log.
 
+### Keep the files safe
+
+The tool writes **private data**. The backups hold every detail of every person you moved. The reports show who can read each shared mailbox.
+
+- Keep the folders `Backups`, `logs` and `reports` on a protected disk. Only the people who run the tool may read them.
+- Do not put them on a shared folder that other people can read.
+- Keep each backup until the rollback is finished and checked. The backup is the only way back.
+- Then ask your administrator to archive or delete them. The command `-Action Cleanup` shows what can be deleted. It deletes nothing until you type a word.
+- Delete the copies on USB keys and shared folders too.
+- Your company is responsible for this data. Follow its own rules for personal data.
+
 <!-- icon: lifebuoy -->
 ## 7. When something goes wrong
 
@@ -672,6 +700,7 @@ Find what you **see** in the left column. The middle column says what it **means
 | An orange line *… records another tenant than this run knows* (or *another domain*) | A file was made for another company account or another directory. | Stop and ask. You may be on the wrong server or the wrong settings file. |
 | An orange line *The batch changes the membership of the licence group …* | The batch names a licence group that is not the one in your settings file. | Stop and ask. Your administrator reads the group with the command in the message. |
 | An orange line *… has no .auth file* or *does NOT match* | Your administrator turned on the shared secret, and the file next to the package is missing or wrong. | Copy the `.auth` file with the package, **three files** together. If it still does not match, stop and ask. |
+| An orange line *A proof is dated in the future: the clocks of the two servers differ* | The time of the two servers is not the same. The tool refuses a proof that comes from the future. **Nothing was changed.** | Ask your administrator to give both servers the same time source. Then run the **Check** again on the cloud server. |
 | An orange line *The retention proof stood in for a live answer …* | The directory server could not ask Microsoft 365 itself, so it used the file of the cloud server. | Read it to your administrator. It is allowed, but a live answer is better. |
 | *Retention.RequireLiveCheck is on: …* | Your administrator asked that the directory server asks Microsoft 365 itself, and it could not. **Nothing was changed.** | Ask your administrator to set the sign-in of this server. |
 | An orange line *Folder permissions: …* | Other people can change or read a folder of the tool. The tool goes on. | Give the line to your administrator. It holds the command that closes the door. |

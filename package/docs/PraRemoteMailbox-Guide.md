@@ -1,9 +1,9 @@
 ---
 title: PRA Remote Mailbox
 subtitle: Administrator guide
-version: 3.2.0
+version: 3.3.0
 author: Nicolas Fabert
-updated: 2026-11-22
+updated: 2026-11-25
 runtime: PowerShell 7.6 (engine and window)
 safety: Backup before every change
 ---
@@ -49,8 +49,7 @@ Keep the batch ID | The summary prints it (e.g. `efb9d60a`) with the next comman
 > **Ready-to-use commands** — one user, a whole OU, only the shared mailboxes, a list, the roll-back: [chapter 8](#8-everyday-use), recipes 1 to 6.
 
 The **window** opens with `pwsh -STA -File .\Invoke-PraRemoteMailbox.ps1 -Gui` (native Fluent theme).
-It starts no operation automatically. Version **3.0.0** has offline validation only; no new
-live-tenant campaign has been performed for this version (the list to replay is in [annex B](#annex-b--lab-test-campaign-2026-09-30)).
+It starts no operation automatically. The offline test gate checks every version. Live validation is recorded in [annex B](#annex-b--lab-test-campaign-2026-09-30) and in the README for the versions that had it: the last full lab campaign used 3.2.0, on two servers (Convert, Recover, the retention check before a Recover, interrupted runs). The checks added since are proven by the gate; replay the list of [annex B](#annex-b--lab-test-campaign-2026-09-30) in your own rehearsal before the real day.
 
 > [!IMPORTANT]
 > **PowerShell 7.6 is required.** PowerShell 7.6 LTS is the only supported PowerShell 7 line. Windows PowerShell 5.1 (`powershell.exe`) and PowerShell 7.5 or earlier are refused by `#Requires` before any code runs: install PowerShell 7.6 LTS (`winget install Microsoft.PowerShell`, or the MSI from https://aka.ms/powershell, with Microsoft Update) before the upgrade. The **2.2.x releases remain the Windows PowerShell 5.1 version**: keep them for a server that cannot have PowerShell 7. **Backups, proofs and Finalize packages written by older versions are still read and restore unchanged** (same formats, [annex D](#annex-d--file-formats)), and the files written by 3.0.0 stay readable by 2.2.x.
@@ -244,6 +243,17 @@ check | Done | on-premises again
 > [!TIP]
 > **Two servers are supported.** If no single server reaches both Active Directory and Microsoft 365 (for example an AD server on an isolated network), run the AD part with `-Phase AD` on the AD server, copy the **transfer package** it writes (the `.zip` **and** its `.sha256` file, both in `Backups\Outbox\`, [chapter 10](#10-files-batches-proofs-and-packages)), and run `-Phase Cloud -Batch <package.zip>` on the **cloud server**. That is not a server hosted in the cloud: it is any Windows machine of the organisation that reaches Microsoft 365 through the Internet (server room or administrator workstation), with no access to AD. The summary of each step prints the command of the next one.
 
+### Facts that every operator should know
+
+These facts come from how Active Directory, Entra Connect and Exchange Online work. The tool cannot change them: it warns when it can see them.
+
+- **One synchronisation cycle publishes everything that is waiting.** The Entra Connect cycle that the tool starts (`Start-ADSyncSyncCycle -PolicyType Delta`) sends every pending change of the whole directory to the cloud, not only the objects of the batch. A change that another administrator made, and that must not leave the organisation yet, goes with it.
+- **A group becomes a list of people when the batch is planned.** The members of a group that holds a permission on a shared mailbox are read once, at the Convert, and each person gets the permission in Exchange Online. A person added to the group later does not get it. A person removed from the group later **keeps** it until you remove it in Exchange Online. The backup holds the list. A *Deny* entry is reported as a warning and is not reproduced ([chapter 2](#2-how-it-works)).
+- **Give each environment its own `Environment` label.** A configuration accepts only the batches of its own `Environment`. A lab or a rehearsal that reuses `PROD` accepts the batches of production: choose another label for each ([chapter 6](#6-configuration)).
+- **The application certificate is the key of the cloud side.** Whoever can use its private key signs in as the application, with a role that covers the recipients of the whole organisation. Create it for the one account that runs the tool, with a key that cannot be exported, renew it before it ends (add the new one to the application before you remove the old one), and remove it when the work is finished ([annex C](#annex-c--certificate-sign-in-application), [Removing the tool](#removing-the-tool)). A narrower role than Exchange Recipient Administrator exists (a custom role group, point 4 of *What the code cannot tell you* in [chapter 4](#4-prerequisites)); the project has not tested it with this tool.
+- **Every override leaves a trace.** `-AcceptRetentionRisk`, `-IgnoreProof`, `-Force`, a check turned off in the configuration or from the console: each one is named in the log, the summary and the report (*Run settings changed*), and an Apply writes the Windows event 4200 for it ([Windows events](#windows-events)).
+- **Check what the audit logs of your own directory and tenant record.** The tool writes with the rights of the account that runs it. Active Directory records those changes only when the auditing of directory service changes is on, and Exchange Online keeps the grants in its admin audit log for as long as your tenant keeps it. The project has not verified what your audit settings keep: check it once, and compare it with the journal of a batch (`Journal-<id>.jsonl`, [chapter 10](#10-files-batches-proofs-and-packages)).
+
 # Part II · Set up
 
 <!-- icon: checklist -->
@@ -281,26 +291,58 @@ same Windows account; the child inherits `PSModulePath`.
 
 **Installing the modules for PowerShell 7.** `Install-Module` run in Windows PowerShell 5.1 installs under `WindowsPowerShell\Modules`, which PowerShell 7 does not search by default for modules without `Core` support. Run the `Install-Module` commands above from `pwsh`. The Windows PowerShell 5.1 copies of 2.x are not used by 3.0.0.
 
+### Versions
+
+| Component | Required | Recommended, and what to know |
+|---|---|---|
+| PowerShell | **7.6** (`pwsh.exe`): every runtime file refuses to start below it | **7.6 LTS**, which Microsoft supports until 14 November 2028. PowerShell 7.5 left support on 10 November 2026 and is refused. Install it with the MSI from https://aka.ms/powershell and **Microsoft Update** (or `winget`), and keep the current patch release: the tool warns at the start when its version is older than the first 7.6 release with a published security fix (7.6.8 today). The project does not bundle PowerShell. |
+| `ExchangeOnlineManagement` | 3.10.1 or later (`Exo.MinModuleVersion`) | Microsoft states that 3.10.0 and later needs PowerShell 7.6 or later (the module ships .NET 10 assemblies): this is the reason for the PowerShell requirement of the whole tool. Test a newer version in a rehearsal before the real day. |
+| `Microsoft.Graph.Authentication` and `Microsoft.Graph.Users` | 2.41.1 or later, **both in one same version** | Update the two together. |
+| RSAT `ActiveDirectory` | Windows 10 1809 or later, Windows Server 2019 or later | A Windows that still receives its monthly security updates. |
+| Entra Connect Sync (`ADSync`) | not checked by the tool | A version that Microsoft still supports, with its security updates. |
+| Browser for the reports | a current desktop Microsoft Edge or Google Chrome (`DecompressionStream`) | The CSV files open in any program. |
+
+The project runs its test gate on PowerShell 7.6, with the module versions pinned in its repository; the lab runs are in [annex B](#annex-b--lab-test-campaign-2026-09-30). Update PowerShell and the modules on your usual patch cycle, then run a Preview and an Apply on **one test mailbox**: that is the rehearsal that proves the new versions with your tenant.
+
 ### Permissions
 
 ![The rights to ask for: Active Directory, the Entra Connect server, Microsoft 365 Graph, Exchange Online](images/readme-rights-light.png)
 
 > [!NOTE]
-> This list is **derived from the code**: every cmdlet that the engine calls was read in `PRA.Directory.psm1`, `PRA.Cloud.psm1` and `PRA.Gui.Directory.ps1`, and each line names the place that justifies it (file:line of this source). What the code cannot tell is listed in *What the code cannot tell you* below: have it confirmed once in a lab, before the real day. A test (`tests\PraDocumentation.Tests.ps1`) fails if the Graph scope documented here differs from the one in the code, or if a cloud cmdlet of the code is missing from this chapter. The plain "ask your administrator" version is in the [user guide](PraRemoteMailbox-UserGuide.md#ask-your-administrator-for-these-rights).
+> This list is **derived from the code**: every cmdlet that the engine calls was read in `PRA.Directory.psm1`, `PRA.Cloud.psm1` and `PRA.Gui.Directory.ps1`, and each line names the place that justifies it (module and function of this source). What the code cannot tell is listed in *What the code cannot tell you* below: have it confirmed once in a lab, before the real day. A test (`tests\PraDocumentation.Tests.ps1`) fails if the Graph scope documented here differs from the one in the code, or if a cloud cmdlet of the code is missing from this chapter. The plain "ask your administrator" version is in the [user guide](PraRemoteMailbox-UserGuide.md#ask-your-administrator-for-these-rights).
 
-There is nothing to give to "everybody": the account that runs the **Active Directory** phases and the account (or application) that runs the **cloud** phases can be two different identities, one per server.
+#### Rights that work quickly (a rehearsal or a first run)
+
+To try the tool, these broader rights work without a long review. They are **never required**: they give more than the tool needs. **Review them after the rehearsal**, and use the exact list below for the real day.
+
+| Where | Quick right (broad) | Replaced, in the exact list, by |
+|---|---|---|
+| Active Directory | **Delegate Control** on the OU of the mailboxes, to the group of the operators: *Write all properties*, *Read all properties* and *Read permissions* on the **user** objects; and write `member` on the licence group | the ten attributes and one `extensionAttribute`, property by property |
+| Entra Connect server | member of the local **Administrators** group | **ADSyncOperators** (and **Remote Management Users** for a remote server) |
+| Microsoft Graph, interactive | **Global Reader**, and the consent to `User.Read.All` | the consent, and the smallest role that reads the licences of other users |
+| Exchange Online, interactive | **Exchange Administrator** | **Exchange Recipient Administrator** (**View-Only Recipients** is enough for `Check`) |
+| Application, unattended | the two application permissions, and the **Exchange Administrator** role for the service principal | the **Exchange Recipient Administrator** role, a narrower custom role group, or application RBAC scoped to the mailboxes in scope (not tested by the project) |
+
+Every quick right includes the right that the exact list names: the tool calls no cmdlet that the exact list does not cover. Even for a rehearsal, delegate on the **OUs in scope**, never on the root of the domain.
+
+#### The exact list (least privilege)
+
+There is nothing to give to "everybody": the account that runs the **Active Directory** phases and the account (or application) that runs the **cloud** phases can be two different identities, one per server. The tables below are what the tool needs, and nothing more: they are the rights to give for the real day.
+
+> [!IMPORTANT]
+> **Delegate on the OUs that you convert, not on the root of the domain.** The delegation is part of the safety design: the tool writes only the ten attributes, and only on the objects where its account has the right, so the scope bounds what an altered batch file could change. The Exchange Online roles do not bound anything in that way, because they apply to the whole organisation: a Convert package that someone altered is limited by the identity check ([chapter 3](#3-things-to-know)) and by the role you give.
 
 #### Active Directory (account that runs the phases AD, Both and Finalize)
 
 | What the tool does | Cmdlet | Minimum right | Code |
 |---|---|---|---|
-| Writes a user or a shared mailbox object | `Set-ADUser -Replace / -Clear` | **Write property** on these 10 attributes of the user objects in scope: `homeMDB`, `homeMTA`, `msExchHomeServerName`, `msExchMailboxGuid`, `mDBUseDefaults`, `msExchRecipientDisplayType`, `msExchRecipientTypeDetails`, `msExchRemoteRecipientType`, `targetAddress`, `proxyAddresses` | `PRA.Directory.psm1:60` (the list), `:1492` (the write) |
-| Writes the retention tag (Convert, restored by Recover/Finalize) | `Set-ADUser` | **Write property** on **one** `extensionAttributeN` (1 to 15; `extensionAttribute1` by default). Not needed when `Retention.Tag.Enabled = $false` | `:1068-1071`, `:1097`, `:1135-1141` |
-| Puts a user in / out of the licence group (users only; never shared mailboxes) | `Add-ADGroupMember`, `Remove-ADGroupMember` (`-Members <user GUID>`) | **Write property** on `member` of the **one licence group** (`Licensing.GroupDN`). Not needed when `Licensing.Enabled = $false` | `:1500-1501` |
-| Reads the objects | `Get-ADUser` (`-Properties` the 10 attributes + `memberOf`, `uSNChanged`, `DisplayName`, `mail`, `mailNickname`, `msExchArchiveGUID`, and for the backup `*`, `msExchMailboxSecurityDescriptor`, `nTSecurityDescriptor`, `publicDelegates`) | **Read** on the user objects in scope, including **Read permissions** (needed to read `nTSecurityDescriptor`: SendAs holders) | `:401-410`, `:943-953` |
-| Reads groups and trustees | `Get-ADGroup`, `Get-ADGroupMember -Recursive`, `Get-ADObject -Filter objectSid` / `-Identity` | **Read** (default for authenticated users) | `:435`, `:481`, `:847`, `:894`, `:1007` |
-| Finds the domain controller, the root and the OU | `Get-ADDomainController`, `Get-ADRootDSE`, `Get-ADObject`; `Get-ADOrganizationalUnit` (console OU list) | **Read** (default for authenticated users); Active Directory Web Services (TCP 9389) reachable on the domain controller | `:363-378`, `PRA.Gui.Directory.ps1:81` |
-| *Optional* forced replication (`Directory.ForceReplication`, **off by default**) | `Sync-ADObject -Object <DN> -Source <written DC> -Destination <DC>`, then `Get-ADUser` on each destination | The control access right **Replication synchronization** (*DS-Replication-Synchronize*) on the **root of the domain**, for each destination domain controller. The *access denied* message of the tool names the same right, *Replication Synchronization*. The licence group is replicated too (when `Licensing.Enabled`) | `:1641`, `:1669`, `:1684`, `:1704` |
+| Writes a user or a shared mailbox object | `Set-ADUser -Replace / -Clear` | **Write property** on these 10 attributes of the user objects in scope: `homeMDB`, `homeMTA`, `msExchHomeServerName`, `msExchMailboxGuid`, `mDBUseDefaults`, `msExchRecipientDisplayType`, `msExchRecipientTypeDetails`, `msExchRemoteRecipientType`, `targetAddress`, `proxyAddresses` | `PRA.Directory.psm1`: `$script:AttributeKinds` (the list), `Invoke-PraAdBatch` (the write) |
+| Writes the retention tag (Convert, restored by Recover/Finalize) | `Set-ADUser` | **Write property** on **one** `extensionAttributeN` (1 to 15; `extensionAttribute1` by default). Not needed when `Retention.Tag.Enabled = $false` | `PRA.Directory.psm1`: `Invoke-PraAdBatch` |
+| Puts a user in / out of the licence group (users only; never shared mailboxes) | `Add-ADGroupMember`, `Remove-ADGroupMember` (`-Members <user GUID>`) | **Write property** on `member` of the **one licence group** (`Licensing.GroupDN`). Not needed when `Licensing.Enabled = $false` | `PRA.Directory.psm1`: `Invoke-PraAdBatch` |
+| Reads the objects | `Get-ADUser` (`-Properties` the 10 attributes + `memberOf`, `uSNChanged`, `DisplayName`, `mail`, `mailNickname`, `msExchArchiveGUID`, and for the backup `*`, `msExchMailboxSecurityDescriptor`, `nTSecurityDescriptor`, `publicDelegates`) | **Read** on the user objects in scope, including **Read permissions** (needed to read `nTSecurityDescriptor`: SendAs holders) | `PRA.Directory.psm1`: `Get-PraUser`, `Get-PraTarget`, `Get-PraSharedPermission` |
+| Reads groups and trustees | `Get-ADGroup`, `Get-ADGroupMember -Recursive`, `Get-ADObject -Filter objectSid` / `-Identity` | **Read** (default for authenticated users) | `PRA.Directory.psm1`: `Get-PraGroup`, `Resolve-PraGroup`, `Get-PraGroupMember`, `Expand-PraTrustee`, `Resolve-PraAclTrustee` |
+| Finds the domain controller, the root and the OU | `Get-ADDomainController`, `Get-ADRootDSE`, `Get-ADObject`; `Get-ADOrganizationalUnit` (console OU list) | **Read** (default for authenticated users); Active Directory Web Services (TCP 9389) reachable on the domain controller | `PRA.Directory.psm1`: `Initialize-PraDirectory`, `Test-PraServerInDomain`; `PRA.Gui.Directory.ps1` (the OU list) |
+| *Optional* forced replication (`Directory.ForceReplication`, **off by default**) | `Sync-ADObject -Object <DN> -Source <written DC> -Destination <DC>`, then `Get-ADUser` on each destination | The control access right **Replication synchronization** (*DS-Replication-Synchronize*) on the **root of the domain**, for each destination domain controller. The *access denied* message of the tool names the same right, *Replication Synchronization*. The licence group is replicated too (when `Licensing.Enabled`) | `PRA.Directory.psm1`: `Invoke-PraAdReplication` |
 
 The tool never creates or deletes an AD object, never writes an ACL, never resets a password, and never writes any attribute other than those above. **Domain Admins is not required** by the code: only the rights of this table.
 
@@ -337,11 +379,11 @@ dsacls 'DC=contoso,DC=com' /G "${who}:CA;Replication synchronization"
 
 | | Interactive sign-in (a person, Windows broker) | Certificate sign-in (application, nobody present) |
 |---|---|---|
-| **Delegated scopes requested by the code** | `User.Read.All` (the only scope: `Connect-MgGraph -Scopes 'User.Read.All'`, `PRA.Cloud.psm1:595`) | none (no scope is requested) |
+| **Delegated scopes requested by the code** | `User.Read.All` (the only scope: `Connect-MgGraph -Scopes 'User.Read.All'`, `PRA.Cloud.psm1`: `Connect-PraCloudSession`) | none (no scope is requested) |
 | **Application permissions** | none | `User.Read.All` (Microsoft Graph, type *Application*) |
 | **Admin consent** | **Yes, once**: an administrator accepts `User.Read.All` for the organisation the first time (the sign-in window shows *Permissions requested*) | **Yes**: *Grant admin consent* on the application registration |
 | **What it reads** | `Get-MgUser -UserId <UPN> -Property id,userPrincipalName,onPremisesImmutableId,onPremisesSyncEnabled` (the account of each object and of each trustee, once per run; and `Get-MgUser -Filter "onPremisesImmutableId eq '<anchor>'"` only when the UPN does not give the right account); `Get-MgUser -UserId <UPN> -Property Id,UserPrincipalName` (pre-check); `Get-MgUser -Property assignedPlans, provisionedPlans, assignedLicenses`; `Get-MgUserLicenseDetail -UserId <UPN> -All` | the same calls |
-| **Sign-in** | the admin who signs in needs a role that can read other users' licences: see *What the code cannot tell you* | `Connect-MgGraph -ClientId <AppId> -CertificateThumbprint <thumbprint> -TenantId <GUID>` (`:595`) |
+| **Sign-in** | the admin who signs in needs a role that can read other users' licences: see *What the code cannot tell you* | `Connect-MgGraph -ClientId <AppId> -CertificateThumbprint <thumbprint> -TenantId <GUID>` (`PRA.Cloud.psm1`: `Connect-PraCloudSession`) |
 
 The tool never writes anything through Microsoft Graph. **Since 3.2.0 it reads Microsoft Graph for every object** (shared mailboxes and runs without a licence check included), and for every trustee of a permission to grant, to confirm the account ([chapter 3](#3-things-to-know)): `User.Read.All` must be consented (delegated: the signing-in administrator; application: admin consent on the app registration) for every run of the cloud part, and the read is skipped only with `Cloud.IdentityCheck = 'Off'`. A refusal by Graph (403, insufficient privileges) stops the object with a message that names `User.Read.All` and the `Off` alternative; in phase Both the pre-check stops before any AD write. The account is read by its UPN once, then by its confirmed id. The licence and the provisioning are read for **user** mailboxes only (a shared mailbox has no licence and is checked through Exchange Online), and only when `Cloud.CheckLicense` is `$true` (the default) or `Cloud.MailboxCheckVia = 'Graph'`. Every Graph read is sent again after a temporary failure, within the retry budgets of the configuration.
 
@@ -349,13 +391,13 @@ The tool never writes anything through Microsoft Graph. **Since 3.2.0 it reads M
 
 | What the tool does | Cmdlet | Code |
 |---|---|---|
-| Finds a recipient or a mailbox, its type, its holds; the object found by UPN must carry the `ExternalDirectoryObjectId` of the Entra ID account confirmed for the object | `Get-EXORecipient`, `Get-EXOMailbox` (also `-InactiveMailboxOnly`) | `PRA.Cloud.psm1:157`, `:186-187`, `:292` |
-| Reads the FullAccess and SendAs holders of a shared mailbox | `Get-EXOMailboxPermission`, `Get-EXORecipientPermission` | `:252-253`, `:262-263` |
-| Reads the SendOnBehalf holders | `Get-Mailbox -Filter` (property `GrantSendOnBehalfTo`) | `:283` |
-| **Grants** FullAccess (Convert, shared mailboxes only) | `Add-MailboxPermission -AccessRights FullAccess` | `:359` |
-| **Grants** SendAs | `Add-RecipientPermission -AccessRights SendAs` | `:360` |
-| **Grants** SendOnBehalf | `Set-Mailbox -GrantSendOnBehalfTo @{Add=...}` | `:361` |
-| *Optional* (`Retention.UseComplianceSession = $true`, interactive only): finds the GUID of the retention policy | `Connect-IPPSSession`, `Get-RetentionCompliancePolicy` | `:1067`, `:1073` |
+| Finds a recipient or a mailbox, its type, its holds; the object found by UPN must carry the `ExternalDirectoryObjectId` of the Entra ID account confirmed for the object | `Get-EXORecipient`, `Get-EXOMailbox` (also `-InactiveMailboxOnly`) | `PRA.Cloud.psm1`, Exchange Online worker: `Recipient`, `Mailbox` |
+| Reads the FullAccess and SendAs holders of a shared mailbox | `Get-EXOMailboxPermission`, `Get-EXORecipientPermission` | worker: `Permission` |
+| Reads the SendOnBehalf holders | `Get-Mailbox -Filter` (property `GrantSendOnBehalfTo`) | worker: `Permission` |
+| **Grants** FullAccess (Convert, shared mailboxes only) | `Add-MailboxPermission -AccessRights FullAccess` | worker: the `Grant` operation |
+| **Grants** SendAs | `Add-RecipientPermission -AccessRights SendAs` | worker: the `Grant` operation |
+| **Grants** SendOnBehalf | `Set-Mailbox -GrantSendOnBehalfTo @{Add=...}` | worker: the `Grant` operation |
+| *Optional* (`Retention.UseComplianceSession = $true`, interactive only): finds the GUID of the retention policy | `Connect-IPPSSession`, `Get-RetentionCompliancePolicy` | `PRA.Cloud.psm1`: `Resolve-PraRetentionPolicyGuid` |
 
 There is **no** `Remove-*`, `New-*`, `Enable-*` or recovery cmdlet: a Recover never deletes a cloud mailbox by an Exchange Online call. The cloud mailbox disappears when Entra ID and Exchange Online process the AD change (the tool only waits and checks).
 
@@ -370,7 +412,7 @@ There is **no** `Remove-*`, `New-*`, `Enable-*` or recovery cmdlet: a Recover ne
 These points depend on Microsoft services or on your directory, not on the code. They are **not invented here**: they are the best documented answer, marked for validation.
 
 1. **The Entra role of the person for the Graph reads.** The code asks for `User.Read.All` (delegated). Which role the signed-in admin needs to read `assignedLicenses`, `assignedPlans` and `licenseDetails` of *other* users is decided by Microsoft Graph, not by this code. **Global Reader** is known to be sufficient and is the one to give; whether the *Exchange Recipient Administrator* role alone is enough must be tested: sign in with only that role and run **Check** on one user; an *Authorization_RequestDenied* means a reader role is missing.
-2. **Which right replicates a single object.** The tool says *Replication Synchronization* in its *access denied* message (`PRA.Directory.psm1:1675`). Microsoft's protocol document for the `replicateSingleObject` operation ([MS-ADTS 3.1.1.3.3.18](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/d3d19d15-8427-4d4d-8256-d5fb11333292)) names the same control access right, **DS-Replication-Synchronize** (*Replication synchronization*, `1131f6ab-9c07-11d1-f79f-00c04fc2dcd2`), on the root of the naming context. The delegation above grants it. This has not been run with a delegated account yet. If *access denied* persists on a destination domain controller, add *Replicating Directory Changes* in the same way and report it.
+2. **Which right replicates a single object.** The tool says *Replication Synchronization* in its *access denied* message (`PRA.Directory.psm1`: `Invoke-PraAdReplication`). Microsoft's protocol document for the `replicateSingleObject` operation ([MS-ADTS 3.1.1.3.3.18](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/d3d19d15-8427-4d4d-8256-d5fb11333292)) names the same control access right, **DS-Replication-Synchronize** (*Replication synchronization*, `1131f6ab-9c07-11d1-f79f-00c04fc2dcd2`), on the root of the naming context. The delegation above grants it. This has not been run with a delegated account yet. If *access denied* persists on a destination domain controller, add *Replicating Directory Changes* in the same way and report it.
 3. **That an attribute-level *Write property* ACE is enough for every `msExch*` attribute** with `Set-ADUser` from a non-Exchange account. It is how Active Directory works, but it was validated in the lab with an administrator account only ([annex B](#annex-b--lab-test-campaign-2026-09-30)).
 4. **The exact Exchange role of each cmdlet.** Check it in your tenant: `Get-ManagementRoleEntry "*\Add-MailboxPermission","*\Add-RecipientPermission","*\Set-Mailbox","*\Get-EXOMailbox"` lists the roles that carry each cmdlet; a custom role group with exactly those roles is a narrower alternative to *Exchange Recipient Administrator* (Microsoft, *Option 2: custom role groups* of the app-only authentication article).
 5. **`ADSyncOperators` as the only membership** for `Get-ADSyncScheduler` / `Start-ADSyncSyncCycle`, and **Remote Management Users** for the remote session: Microsoft documentation, not exercised by the tests.
@@ -379,12 +421,41 @@ These points depend on Microsoft services or on your directory, not on the code.
 
 Certificate sign-in for unattended runs: [annex C](#annex-c--certificate-sign-in-application).
 
+### Accounts and their life cycle
+
+This is a recommendation, never a requirement: the tool cannot see how you manage your accounts.
+
+- **One named account for each side.** Use a dedicated, named administrator account for the Active Directory side and another for the cloud side. Do not share an account between people, and do not use a service account whose password is stored in a task or a script: the tool signs in with a person (the Windows account broker, or a browser) or with an application certificate whose key cannot be exported.
+- **Rights for the window of the work.** The delegation in Active Directory, the membership of **ADSyncOperators** and the Entra roles are needed for the rehearsal, the real run and the rollback, and not in between. Give them through a group whose membership you add and remove (`PRA-Operators` above), or through the privileged-access feature of your tenant for the Entra roles, and remove them once the rollback is finished and verified.
+- **The application follows the same window.** The certificate, the consent and the role of the application are created for the work, renewed before they end and removed afterwards ([Removing the tool](#removing-the-tool)).
+- **When one person does both sides.** Keep the two identities apart: the Windows account that runs the tool holds the Active Directory rights only, and the operator signs in to Microsoft 365 with a different cloud account (the sign-in window asks for it; `Cloud.UserPrincipalName` names the expected one) that holds the cloud roles only. Do not give one account both sets of rights.
+
+### Network connections
+
+What the tool contacts itself, what its host and Windows may contact, and how to limit each.
+
+| Who | Connects to | For | How to limit it |
+|---|---|---|---|
+| The tool, cloud part | `login.microsoftonline.com`, `graph.microsoft.com`, `outlook.office365.com` (HTTPS), and `ps.compliance.protection.outlook.com` when `Retention.UseComplianceSession` is on; the calls are made by the Microsoft modules | sign-in, reads, permission grants | Microsoft publishes the complete address lists of Microsoft Entra ID and Exchange Online: allow them on the **cloud server** only |
+| The tool, Active Directory part | the domain controller (Active Directory Web Services, TCP 9389; LDAP; the replication ports when `Directory.ForceReplication` is on); the Entra Connect server (WinRM, TCP 5985) when `EntraConnect.Server` names another server | reads, writes, the synchronisation cycle | nothing to the Internet: this part runs on an isolated network |
+| The console, Setup page | an HTTPS request (HEAD) to `login.microsoftonline.com` and `outlook.office365.com`; a remote command to `EntraConnect.Server` | the lights *Microsoft 365 reachable* and *Entra Connect sync* | `Console.NetworkProbes = 'Off'` ([chapter 6](#6-configuration)) |
+| The tool, anything else | nothing: no update check, no telemetry, nothing sent to the author, and the reports hold no external resource | | |
+| PowerShell (the host, not the tool) | Microsoft's update service (a check for a newer PowerShell) and the PowerShell telemetry endpoint | update notice, usage data | set the machine-wide variables `POWERSHELL_UPDATECHECK=Off` and `POWERSHELL_TELEMETRY_OPTOUT=1` on the servers (below). The project has not confirmed that a `pwsh -File` run starts the update check: the variables settle the question |
+| Windows (the certificate chain engine) | the revocation lists of the publisher and timestamp certificates, and the Microsoft root update service | the check of the signature of the package | on an isolated server these cannot be reached: the tool accepts the pinned, timestamped publisher with one warning, or you install the root certificate ([Package integrity](#package-integrity)) |
+| You (`Install-Module`, `winget`) | the PowerShell Gallery, the PowerShell release page | installing PowerShell and the modules | outside the tool: do it from a computer that has the access, then copy the modules |
+
+```powershell
+# As administrator, once per server: no update check and no usage data from PowerShell. New PowerShell processes read them.
+[Environment]::SetEnvironmentVariable('POWERSHELL_UPDATECHECK', 'Off', 'Machine')
+[Environment]::SetEnvironmentVariable('POWERSHELL_TELEMETRY_OPTOUT', '1', 'Machine')
+```
+
 <!-- icon: download -->
 ## 5. Installation
 
 > **In short:** Copy the signed package to the server, unblock it, and put Backups on a safe disk. The package checks itself at every start.
 
-1. Install PowerShell 7.6 on the server (`winget install Microsoft.PowerShell`, or the MSI of the PowerShell release page), then the modules for PowerShell 7 ([chapter 4](#4-prerequisites)). Copy the package folder (`PraRemoteMailbox-3.0.0`, the signed package built by `tools\New-PraPackage.ps1`, or the extracted release ZIP) to the server, for example `D:\PRA\PraRemoteMailbox`.
+1. Install PowerShell 7.6 on the server (`winget install Microsoft.PowerShell`, or the MSI of the PowerShell release page), then the modules for PowerShell 7 ([chapter 4](#4-prerequisites)). Copy the package folder (`PraRemoteMailbox-<version>`, the signed package built by `tools\New-PraPackage.ps1`, or the extracted release ZIP) to the server, for example `D:\PRA\PraRemoteMailbox`.
 2. Unblock the files if they were downloaded: `Get-ChildItem D:\PRA\PraRemoteMailbox -Recurse -File -Force | Unblock-File`.
 3. Put `Backups` on a durable volume (default: `.\Backups` in the tool folder; see `Storage.BackupFolder`).
 4. Fill in the configuration ([chapter 6](#6-configuration)), then run a **Preview**: it checks the configuration, AD access and the scope without writing anything.
@@ -403,6 +474,27 @@ Certificate sign-in for unattended runs: [annex C](#annex-c--certificate-sign-in
 | `README.md`, `LICENSE`, `CHANGELOG.md` | project information (`CHANGELOG.md` is added by the package builder and is hashed by the manifest) |
 | `Backups\`, `logs\`, `reports\` | created by the runs; `Backups\`, `logs\` and `reports\` are created with a private ACL (current account, SYSTEM, Administrators; no inheritance) |
 
+### Verify what you downloaded
+
+Use the release ZIP of the [latest release](https://github.com/Nico77600/PraRemoteMailbox/releases/latest) (under *Assets*), never a copy from another place. Three checks, from the weakest to the strongest:
+
+```powershell
+# 1. The SHA-256 of the ZIP, to compare with the value in the release notes. A checksum that sits next to the file does not authenticate it.
+Get-FileHash .\PraRemoteMailbox-<version>.zip -Algorithm SHA256
+
+# 2. The attestation of the ZIP (GitHub CLI): this repository's workflow attested these exact bytes.
+gh attestation verify .\PraRemoteMailbox-<version>.zip --repo Nico77600/PraRemoteMailbox
+
+# 3. The signature of every signed file, after extracting the ZIP: each line must show the thumbprint of the owner.
+Get-ChildItem .\PraRemoteMailbox-<version> -Recurse -File -Include *.ps1, *.psm1, *.psd1 |
+    Where-Object { $_.DirectoryName -notlike '*\config' } | Get-AuthenticodeSignature |
+    Select-Object @{ n = 'File'; e = { $_.Path } }, Status, @{ n = 'Thumbprint'; e = { $_.SignerCertificate.Thumbprint } }
+```
+
+The thumbprint must be `0F28E442889F17B5F4D251E8F96E7CC6E2C9C6D6`. The status is `Valid` where Windows trusts the publisher; on a computer without the public root it can read `UnknownError` with the right thumbprint (see *An isolated server* below). The tool repeats check 3 at every start and compares every other file with the signed manifest. A valid signature or attestation proves the origin and the integrity of the files, not the absence of vulnerabilities.
+
+For a review, `tools\Compare-ReleaseSource.ps1` (in the repository) compares a ZIP with the commit of its tag, byte for byte, and says what that proves. Each release carries a bill of materials (`PraRemoteMailbox-<version>.zip.spdx.json`) and a dependency declaration (`PraRemoteMailbox-<version>-dependencies.md`): no third-party code is bundled, and the PowerShell and the modules that the tool requires are listed as required, not shipped. The process, the supported versions and the renewal of the signing certificate are in [SECURITY.md](https://github.com/Nico77600/PraRemoteMailbox/blob/main/SECURITY.md).
+
 ### Package integrity
 The installed package is verified every time it starts. `module\Test-PackageIntegrity.ps1` and `PackageIntegrity.psd1` must carry the owner's timestamped Authenticode signature (certificate thumbprint `0F28E442889F17B5F4D251E8F96E7CC6E2C9C6D6`), every PowerShell file of the package must be signed by the same owner, and every stable file (modules, XAML, report template, sample CSV files, README, licence, change log, guide, images) must match the signed manifest. A changed, missing, duplicated, unexpected or reparse-point file stops `Invoke-PraRemoteMailbox.ps1`, the modules and the GUI helper **before** any import, window or operation. There is no unsigned mode, no switch and no environment variable to bypass it.
 **Not** covered, on purpose: `config\PraRemoteMailbox.config.psd1` and the CSV lists you keep in `config\` (your data) and the generated `Backups\`, `logs\` and `reports\`. A signature detects a change; it does not stop the file system from being written.
@@ -411,7 +503,70 @@ A reparse point on the path of the package or inside it (junction, symbolic link
 
 **An isolated server.** On a computer that cannot build the certificate chain of the publisher (no Internet, no trusted root certificate or no revocation list, as on a server restored in a disaster), Windows reports the signature as *not trusted*. The tool then accepts the package on the conditions it checks itself, without the chain: the signature value and the digest of the text are valid, the signer is the pinned owner certificate (thumbprint above), the file ends with its signature block and holds nothing after it, and the timestamp is verified (its own signature is valid, it covers the signature value, and its time is inside the validity period of the signer certificate); the chain, read at the time of the timestamp, may only report an untrusted root, a partial chain or an unknown revocation status. One warning says so at the start. A changed file, text added after the signature block, a changed signature value, another signer, a missing or invalid timestamp, a certificate that was expired or not yet valid when it signed, and any other certificate error are refused as before. The signer certificate must also be valid on the day of the check, because the timestamping authority cannot be trusted offline: after the certificate expires, this offline acceptance stops and a release re-signed with the current certificate is needed. To remove the warning, install the publisher root certificate on that computer. If you want the strict check, add the publisher to the Trusted Publishers and use the `AllSigned` execution policy.
 
+### Execution policy, publisher trust and application control
+
+The files of the package are signed and timestamped by the owner. What you see depends on the policy of the server:
+
+| Policy of the server | What you see | What to do |
+|---|---|---|
+| `RemoteSigned` (the default of Windows Server) | A file downloaded from the Internet carries a mark, and PowerShell asks or refuses. | Unblock **the whole folder** once, every file and not only the scripts (the command is in the first box of this guide and in step 2 at the start of this chapter). |
+| `AllSigned` | PowerShell checks the entry script **before** the tool starts and refuses a publisher that it does not trust: the tool cannot do that check for you. | Add the publisher to the Trusted Publishers of the machine, after checking the thumbprint (below). |
+| Application control (WDAC, AppLocker) | It depends on your policy: a script that no rule allows does not run, or runs in Constrained Language mode. | Allow the publisher (its certificate or thumbprint), or the path of the package folder, in your rule. The project has not tested the tool in Constrained Language mode: rehearse under your own policy. |
+| No Internet, or the public root certificate is missing | Windows says that the signature is *not trusted*. | Install the root certificate of the publisher (below), or accept the single warning: see *An isolated server* above. |
+
+**Trust the publisher (AllSigned, application control).** On a computer that has the downloaded package:
+
+```powershell
+$certificate = (Get-AuthenticodeSignature .\Invoke-PraRemoteMailbox.ps1).SignerCertificate
+$certificate.Thumbprint          # must be 0F28E442889F17B5F4D251E8F96E7CC6E2C9C6D6: stop if it is not
+Export-Certificate -Cert $certificate -FilePath .\pra-publisher.cer
+```
+
+On the server, as administrator, after the same thumbprint check on the `.cer` file: `Import-Certificate -FilePath .\pra-publisher.cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher`.
+
+**Install the root certificate on a server without Internet.** On a computer that can build the chain, list it: `$chain = [Security.Cryptography.X509Certificates.X509Chain]::new(); [void]$chain.Build($certificate); $chain.ChainElements.Certificate | Select-Object Subject, Thumbprint, NotAfter`. Export the last certificate of the list the same way, compare its thumbprint with the one that the certification authority publishes, and import it into `Cert:\LocalMachine\Root` of the server. Without it the tool still starts, on the conditions of *An isolated server*, with one warning.
+
+**What is still open.** Whether the revocation of the signer certificate is checked on an isolated server is not settled: with no revocation list, the isolated acceptance takes an unknown revocation status as it is. A revocation is made known by the release notes and the security advisory of the project; renew the trust when a new signing certificate is announced ([SECURITY.md](https://github.com/Nico77600/PraRemoteMailbox/blob/main/SECURITY.md)).
+
 > **Output folders.** `Storage.BackupFolder`, `Logging.Folder` and `Report.Folder` must be either a folder outside the package or, inside the package, exactly the canonical `Backups`, `logs` and `reports` folder (a sub-folder of its own canonical folder is accepted; the letter case of the name is not compared). Any other folder inside the package, such as `.\audit`, is refused with a clear message before a file is written, because the integrity check would reject the unexpected files at the next start. Choose an external path for a custom location. The test uses the physical location resolved by Windows: a `\\?\` prefix, an 8.3 name, a junction, a SUBST drive or an alias such as `C:\Documents and Settings` cannot hide the package (an accepted canonical folder is then used under its physical path), and a path whose location cannot be resolved is refused rather than assumed to be external.
+
+### Hardening the host and the folders (recommended, never required)
+
+The tool is a public script: it cannot choose your administration machine, your volume or your backup product, so everything here is a recommendation. At every start it **reads** the permissions of its own folders and warns about what it finds ([Protection of the folders](#protection-of-the-folders-optional)); it never changes them.
+
+- **Where.** Put the package folder, `Backups`, `logs` and `reports` on a data volume that your disk encryption protects (BitLocker or your own product), not in a user profile, a synchronised folder or a share that other people can read.
+- **Who can write.** Only administrators and the account that runs the tool should be able to write to the package folder, to `config\` and to the backup, log and report folders: whoever can write the package folder can replace the files of the next run. Write the rights with the **SID** of each account, so that the same command works on every language of Windows (`*S-1-5-18` is SYSTEM, `*S-1-5-32-544` is Administrators):
+
+```powershell
+# As administrator, on the folder that holds the tool and its data (never on the root of a volume).
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value     # the account that runs the tool, as a SID
+icacls "D:\PRA" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*${me}:(OI)(CI)M"
+icacls "D:\PRA"                                                         # read the result
+```
+
+- **`Backups\Inbox`.** An Apply creates it, with the same private rights as `Backups`. If you create it yourself, give it the same access as `Backups`: whoever can write to `Inbox` can drop a package or a retention proof there ([chapter 10](#10-files-batches-proofs-and-packages)).
+- **The administration machine.** The tool changes production objects, so the machine that runs it is as sensitive as the rights of its account. Recommended: for the Active Directory side, a dedicated administration host (treat it as Tier 0 when the tool runs on a domain controller or on the Entra Connect server, because the account can change the directory and the synchronisation); for the cloud side, a hardened administration workstation that is not used for browsing or mail. The choice changes the risk, not the function: the tool runs the same everywhere, and two servers ([chapter 2](#2-how-it-works)) keep the directory host away from the Internet.
+- **A writer of the package folder beats every control inside the tool.** The integrity check finds a changed file at every start, but it cannot protect itself from someone who can replace the whole folder. What does is the folder rights above and, where you want a guarantee, the `AllSigned` policy or an application control rule that accepts only the owner's signature ([Execution policy, publisher trust and application control](#execution-policy-publisher-trust-and-application-control)).
+
+### Clocks
+
+Keep the clocks of the AD server, the cloud server, the domain controller and the Entra Connect server on one time source: the domain time on a server that is joined to the domain, a documented source on an isolated one. The retention proof that the cloud server writes is refused when it is dated more than 5 minutes after the AD server's clock, and when it is older than `Retention.ProofMaxAgeHours`. The symptom is a message that says that a proof is *dated in the future*; the Next steps name the check (`w32tm /stripchart /computer:<other server> /samples:3 /dataonly`). The fix is the time source, not a larger setting. Certificates, the sign-in tokens and the synchronisation cycle depend on a correct time too.
+
+### Removing the tool
+
+Do this when the work is finished and the rollback is verified. The tool installs nothing outside its own folder, except the items marked *if you made it*.
+
+| What | How |
+|---|---|
+| Scheduled tasks | The tool creates none. Remove those that you made for unattended runs (`Get-ScheduledTask`, look for an action that runs `Invoke-PraRemoteMailbox.ps1`, then `Unregister-ScheduledTask`). |
+| The package folder | Delete it with its `Backups`, `logs` and `reports` when you no longer need them (next line). |
+| The backups, the logs, the reports and every copy | `-Action Cleanup` lists and deletes the finished batches, the old logs and the reports ([chapter 10](#cleaning-up)). Copies on a share, on removable media, in a snapshot or in your backup product are yours to delete. **Deleting a file on a share, on an SSD or in a snapshot is not a secure erasure**: follow your own procedure for sensitive data. |
+| The Windows event source | Registered once by the first Apply as administrator: `[System.Diagnostics.EventLog]::DeleteEventSource('PraRemoteMailbox')`. The events already written stay in the *Application* log until your policy clears it. |
+| The application certificate (if you made it) | In `Cert:\CurrentUser\My` of the account that ran the tool: `Remove-Item Cert:\CurrentUser\My\<thumbprint>`; delete the `.cer` file and any exported copy of the key. |
+| The application and its consent (if you made it) | `az ad app delete --id <AppId>`, then check that the enterprise application and the assignment of the *Exchange Recipient Administrator* role are gone. |
+| The Entra roles and the consent for the operators | Remove the roles that you gave for the work (*Exchange Recipient Administrator*, *Global Reader*) and the consent to `User.Read.All` if it was given only for the tool. |
+| The delegated rights in Active Directory | `dsacls <OU> /R CONTOSO\PRA-Operators` removes every entry of the group on the OU, and the same on the licence group; then remove the group or its members. |
+| The Entra Connect server | Remove the account from **ADSyncOperators**, and from **Remote Management Users** (SID `S-1-5-32-580`) or **Administrators** if you added it there. |
 
 <!-- icon: settings -->
 ## 6. Configuration
@@ -992,6 +1147,24 @@ The same overrides are in the log, in the summary and in the report (*Run settin
 
 The source is registered the first time an Apply runs as administrator. On a server where nobody runs the tool as administrator, register it once from a window opened as administrator: `[System.Diagnostics.EventLog]::CreateEventSource('PraRemoteMailbox', 'Application')`. An event that cannot be written is one line in the log (level DETAIL) and nothing else: it never changes the result, the exit code or the errors of the run, and it is written after the log and journal lines, never before a write.
 
+**Where the records are, and how to forward them.**
+
+| Record | Where | Written |
+|---|---|---|
+| Windows events | *Application* log, source `PraRemoteMailbox`, ids 4100, 4101, 4102 and 4200 | by an Apply: start, end, failure, override |
+| Log and transcript | `logs\PRA_<RunId>_<n>.log` and `.transcript.txt` | by every run, a Preview included |
+| Journal of a batch | `Backups\Batch-<id>\Journal-<id>.jsonl`; the Exchange Online grants of a run: `Backups\<RunId>-cloud\CloudOperations.jsonl` | by an Apply, one line per write, with the `Account` (SID), the `Computer`, the `ProcessId` and the `RunId` |
+| Reports | `reports\PRA_<RunId>_<n>.html` and `.csv`, and the global report | by every run |
+| Exit code | `0` done, `1` failed, `2` done and a next step is required ([Exit codes](#exit-codes)); with `-PassThru`, the result object | by every run |
+
+To send the events to a collector, use Windows Event Forwarding or the agent of your collector, with a filter on the source. A subscription of the Windows Event Collector takes this query (try it first on the server with `Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'PraRemoteMailbox' }`):
+
+```xml
+<QueryList><Query Id="0"><Select Path="Application">*[System[Provider[@Name='PraRemoteMailbox'] and (EventID=4100 or EventID=4101 or EventID=4102 or EventID=4200)]]</Select></Query></QueryList>
+```
+
+The log, the journals and the reports are files: collect them with your file collection, and protect them as the backups ([Data handling](#data-handling)). The events hold identifiers and counts only, so they can leave the server without leaking a name.
+
 <!-- icon: chart -->
 ## 9. Reading the results
 
@@ -1170,6 +1343,19 @@ the package replaces the copy of the folders, not the verifications.
 
 A package that was written by the shared secret has a `.auth` file next to it: see *Files that travel between the two servers* in [chapter 6](#6-configuration).
 
+### Carrying a package or a proof between the servers
+
+**The limit, said plainly.** The `.sha256` file of a package, the hashes inside the zip file and the `.sha256` file of a retention proof detect **damage and careless edits**. They do **not** prove **who made** the package or the proof: anyone who can write to the folder where the file waits can write a package with its checksums computed again. This is the same limit as for the retention proof ([chapter 6](#retention)). Everything the tool adds is information first (the fingerprint, the comparison with the originals, the warnings), and a refusal only for what you switch on ([chapter 6](#files-that-travel-between-the-two-servers-optional-checks)). The channel is yours: the tool treats it as one that it does not control, and does not require a type of channel.
+
+A procedure that fits any channel (recommended, never required):
+
+1. **Use a channel that only the two operators can write to**: a share whose write access is limited to the two operators (never *Everyone* or a broad group), or removable media that the two operators hand over to each other.
+2. **Keep the originals on the sending server.** Leave its `Backups` folder as it is: the Finalize compares the package with the files that this server wrote itself.
+3. **Compare the fingerprint by another channel**, a call or a ticket, whenever the channel is not trusted, and give it to the import with `-ExpectedFingerprint`.
+4. **Avoid carrying a proof.** With phase `Both`, or with a certificate sign-in, the retention check asks Exchange Online itself and no proof travels ([chapter 6](#retention)).
+5. **Add the shared secret** (`Transfer.Authenticate`) when you want a check of origin on top of the checksum, and **the protection at rest** (`Storage.Protect`) when the package must not be readable on the way.
+6. **Delete the copies** that you no longer need once the import is done (the share, the removable media), with your own procedure for sensitive data ([Data handling](#data-handling)).
+
 ### Cleaning up
 
 `.\Invoke-PraRemoteMailbox.ps1 -Action Cleanup` lists what the tool left behind, and `-Mode Apply` deletes it. It is **never automatic**: no other action, no scheduled run and no `-Force` deletes anything. The Preview (the default) lists only: a table with the **path, the kind, the age, the size and the reason** of each item, then the totals; the Apply shows the same list, asks you to **type the word `CLEANUP`** (any letter case) and deletes the items one by one, with **one line in the log** for each. Any other answer, no console (a scheduled run, a redirected input) or `-Force` alone deletes nothing.
@@ -1186,6 +1372,26 @@ A package that was written by the shared secret has a `.auth` file next to it: s
 **A batch is finished** only when it is proven: a Recover proof lists every object as restored, the phase data of the Recover records its cloud part as complete for every object, no shared mailbox or retention tag waits for its final restore (the Finalize that does it has its own proof, kept in a batch folder of the AD server), and every Finalize package of the batch has been applied. A proof or a manifest is read only when its `.sha256` file matches the file as it is stored. When one of these is not proven, the batch is kept and the list says `rollback not finished (cloud or Finalize pending)` with what is missing. If the folder of the Convert batch cannot be deleted, the folders that carry its proof are left alone and reported.
 
 **Never listed**: a batch that is not finished (a Convert that is still in force, a Recover that restored only some objects or whose cloud part or final restore is not proven, a partial or missing proof, a proof that cannot be read), a folder or a file that has only the name, anything outside the backup, log and report folders of the configuration (the temporary files of the Exchange Online child excepted), and anything where a **reparse point** that redirects (junction, symbolic link, mount point) is on the way: the tag decides, as everywhere else in the tool. Every item is checked **again just before it is deleted**; one that changed since the list was made is left and counted. The files of the current run are never listed. The window keeps its own `logs\gui` folder (30 days). The console has no Cleanup page: it is a command-line action.
+
+### Data handling
+
+**What is written, and where.** The tool writes personal and access-control data about the people in scope, in clear text unless you turn on [the protection of the files at rest](#protection-of-the-files-at-rest-optional).
+
+| Where | What it holds | Who should read it |
+|---|---|---|
+| `Backups\Batch-*` (backup, journal, proof) | **every attribute of every object of the batch**, as Active Directory returned it, with the two security descriptors of each object (`nTSecurityDescriptor`, `msExchMailboxSecurityDescriptor`) and the lists of holders of the shared mailboxes | the operators only |
+| `Backups\Outbox`, `Backups\Inbox`, the transfer packages and the retention proofs | the same batches in a zip file; a proof names the objects (GUID, UPN) | the operators only; the channel is yours |
+| `logs\` (log, transcript) | names, addresses, DNs and values of the objects, and the run settings; the transcript can hold more when `-Verbose` or `-Debug` was on | the operators, and the people who audit |
+| `reports\` (HTML, CSV, global report) | one row per object and the **permission map of the shared mailboxes** (who has FullAccess, SendAs, SendOnBehalf) | the operators, and the people who decide |
+| `logs\gui\` | the effective settings of the runs started from the console | deleted by the tool after 30 days |
+| The Windows event log | identifiers and counts only, no name | whoever reads your event log |
+
+**Protect them.** Keep `Backups`, `logs` and `reports` on a volume that your disk encryption protects (BitLocker or your own product), with read access limited to the operators (the tool creates them private: keep that, [chapter 5](#5-installation)). Back them up with **your own backup product, with its own encryption**, and never copy them to a share that ordinary users can read. When you want the tool itself to protect the backups and the packages, use `Storage.Protect` ([chapter 6](#protection-of-the-files-at-rest-optional)).
+
+**How long to keep them.** Keep a batch until the rollback is finished **and verified**: the backup is the only way back. Then archive it as your policy says, or delete it: `-Action Cleanup` lists the finished batches, the old logs and the reports, and deletes them only when you type the word ([Cleaning up](#cleaning-up)). The tool deletes by itself only its own temporary files (the preview folder, the temporary folder of the Exchange Online child process, and the `logs\gui` folder of the window after 30 days); nothing else is ever deleted without your word. Set `Retention.ProofMaxAgeHours` to the length of your disaster window (default 24) so that a retention proof does not outlive it.
+
+> [!NOTE]
+> **Data protection.** The organisation that runs the tool is the **controller** of the data that the tool extracts and stores: the backups, the permission reports and the packages are personal and access-control data about its staff, and the purpose and the retention are for the organisation to decide and to justify (its register of processing, its disaster recovery plan). A tool that keeps every attribute of an object is more than a log of administrative actions. The project, for its part, receives nothing: the tool has no telemetry and sends no data to its author.
 
 ### Batch size
 
@@ -1565,6 +1771,8 @@ Every JSON has a `.sha256` file; a mismatch is refused. **Version 2.0.0 reads th
 
 > **In short:** What changed between versions and how to upgrade.
 
+**Which versions are supported.** Only the **latest release** receives fixes. A fix is a new version that replaces the package folder: the files of a published release never change. To be told of a new version or of a security advisory, watch the repository on GitHub (releases and security advisories); once a newer version is out, the notes of the replaced release start with a notice that it is not the latest. Older versions, the 2.2.x line included, receive no fix. No support period is promised: this is a personal project, provided AS-IS ([SECURITY.md](https://github.com/Nico77600/PraRemoteMailbox/blob/main/SECURITY.md)).
+
 **From 2.x to 3.0.0.** Install PowerShell 7.6 and the AD, Exchange Online and Graph modules for PowerShell 7 ([chapter 4](#4-prerequisites)); replace the package folder; keep `Backups\` and the configuration file (same format; nothing to change); run the commands with `pwsh` (and change the action of scheduled tasks from `powershell.exe` to `pwsh.exe`, [chapter 7](#7-unattended-execution)). Windows PowerShell 5.1 and PowerShell 7.5 or earlier are refused before any code runs. The 2.2.x package remains the Windows PowerShell 5.1 version and is the fallback on a server that cannot have PowerShell 7; both versions read the backups of the other.
 
 - **One source**: `$script:ToolVersion` in `module\PRA.Common.psm1`, exported as `Get-PraToolVersion`. The entry script (run context, report, audit, log), the window (title) and the package builder (`tools\New-PraPackage.ps1`, which reads that line as text) take the version from it. Nothing else in the code carries a version literal.
@@ -1579,6 +1787,8 @@ Every JSON has a `.sha256` file; a mismatch is refused. **Version 2.0.0 reads th
 - **Signature and manifest after a change.** Editing a signed or hashed file invalidates its signature or hash, and the package then refuses to start (by design). The owner (1) signs, with the timestamp, every PowerShell file of the inventory (`Invoke-PraRemoteMailbox.ps1`, `PraRemoteMailbox.psd1`, `PraRemoteMailbox.psm1`, `module\PRA.Common.psm1`, `PRA.Directory.psm1`, `PRA.Backup.psm1`, `PRA.Cloud.psm1`, `PRA.Gui.psm1`, `PRA.Gui.Directory.ps1`, `Test-PackageIntegrity.ps1`); (2) regenerates `PackageIntegrity.psd1` with the SHA256 of **every** inventory file taken from the final signed bytes (the hash of a signed script includes its signature block, so it cannot be computed before signing), then signs the manifest; (3) runs the gate and `tools\New-PraPackage.ps1`. The gate and the Pester suites also pass on an unsigned working tree (the native-state tests accept the fail-closed state); `tools\New-PraPackage.ps1` and the CI *Package* stage refuse an unsigned or changed source.
 
 **From 3.1.x to 3.2.0.** The configuration file keeps working (new optional settings: `Cloud.IdentityCheck`, `Cloud.RetryBudgetObjectSeconds`, `Cloud.RetryBudgetRunMinutes`, `Retention.CheckBeforeRecover` and `Retention.ProofMaxAgeHours`). **A Recover now checks retention first** and stops when it is not covered: see the Retention section for `-AcceptRetentionRisk` and the retention proof of a two-server setup. **3.2.0 reads Microsoft Graph for every object**, shared mailboxes and runs without a licence check included, to confirm the account of the object and of each trustee: the permission `User.Read.All` (delegated, with the consent of the signing-in administrator; or application, with admin consent) must therefore be in place for every run of the cloud part, not only for the licence checks. A refusal by Graph (403, insufficient privileges) stops the object with a message that names the permission. The alternative is `Cloud.IdentityCheck = 'Off'`, which finds the accounts by UPN only and reads nothing for this purpose (a tenant whose source anchor is neither the `objectGUID` nor `ms-DS-ConsistencyGuid` needs it). Batches and backups of 3.1.x are read as before.
+
+**From 3.2.x to 3.3.0.** **PowerShell 7.6 is required**: Windows PowerShell 5.1 and PowerShell 7.5 are refused before any code runs, so install PowerShell 7.6 LTS ([chapter 4](#versions)) before you replace the package folder. Nothing else is imposed: the backups, the proofs, the packages and the configuration files of 3.2.x and of every older version are read as before, and every new setting is optional (a configuration without them behaves as 3.2.0, a new check warns first, and a refusal exists only behind a setting that you switch on). The new settings are `Transfer.*`, `Storage.Protect`, `Storage.CertificateThumbprint`, `Storage.KeyFile`, `Security.*`, `Cleanup.OlderThanDays`, `Logging.WindowsEvents`, `Logging.JournalChain`, `Logging.RequireJournalChain`, `Logging.TimestampOffset`, `Retention.RequireLiveCheck`, `Exo.ChildStart` and `Console.NetworkProbes` ([chapter 6](#6-configuration)). What you will notice: the log header lists the versions and paths in use; an Apply run as administrator registers the Windows event source (`Logging.WindowsEvents = 'Off'` prevents it); a warning names a folder that other accounts can write or read, with the command that closes it; the Preview of the AD part warns of the objects that Active Directory is likely to refuse; `-Action Cleanup` is new; and the HTML reports carry a Content-Security-Policy.
 
 **From 1.3.6**: keep the old `Backups` folders; copy the values of `DRP-Config.psd1` into the new file (same sections; `ADConnect` → `EntraConnect`; `BackupFolder/LogFolder/ReportFolder` → `Storage/Logging/Report`; `Safety` → `Storage.ForbiddenBackupRoots`); keep the same `Environment` to use the old batches. Command mapping: see `CHANGELOG.md` (table "Changed").
 

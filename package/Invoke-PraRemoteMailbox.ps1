@@ -180,7 +180,7 @@
 
 .NOTES
     Author     : Nicolas Fabert
-    Version    : 3.2.0
+    Version    : 3.3.0
     Requires   : PowerShell 7.6 or later (pwsh.exe; Windows PowerShell 5.1 is refused), RSAT ActiveDirectory,
                  ExchangeOnlineManagement 3.10.1+, Microsoft.Graph.Authentication and Microsoft.Graph.Users 2.41.1+ in one same
                  version (cloud part), ADSync (sync; through the Windows PowerShell compatibility layer when local).

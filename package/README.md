@@ -1,6 +1,6 @@
 # PRA Remote Mailbox
 
-When the on-premises Exchange servers are lost, gives every user a mailbox in Exchange Online and rolls everything back when Exchange is available again. PowerShell 7.6 engine, optional WPF window. Author: Nicolas Fabert. Version 3.2.0.
+When the on-premises Exchange servers are lost, gives every user a mailbox in Exchange Online and rolls everything back when Exchange is available again. PowerShell 7.6 engine, optional WPF window. Author: Nicolas Fabert. Version 3.3.0.
 
 This folder contains everything needed to run the tool: `Invoke-PraRemoteMailbox.ps1`, its modules and WPF window, the configuration and CSV samples, the report template and the two guides (user guide and reference guide). Tests and build tools stay outside it, in the repository.
 
@@ -21,6 +21,7 @@ This folder contains everything needed to run the tool: `Invoke-PraRemoteMailbox
 - RSAT `ActiveDirectory`, `ExchangeOnlineManagement` 3.10.1 or later, `Microsoft.Graph.Authentication` and `Microsoft.Graph.Users` 2.41.1 or later (both in one same version), installed for PowerShell 7.
 - A hybrid Exchange organisation synchronised by Entra Connect, and the minimum permissions listed in the [reference guide, chapter 4](docs/PraRemoteMailbox-Guide.md#4-prerequisites) (derived from the code; the plain version is in the [user guide, chapter 2](docs/PraRemoteMailbox-UserGuide.md#2-before-you-start)).
 - Windows Terminal for emoji and colours.
+- The supported and recommended versions of PowerShell and of the modules: [reference guide, chapter 4](docs/PraRemoteMailbox-Guide.md#versions).
 - To read the HTML report: a current desktop Microsoft Edge or Google Chrome (the report is compressed and needs `DecompressionStream`; the CSV with the same name works everywhere).
 
 ## Quick start
@@ -43,7 +44,7 @@ The tool runs only from a package signed by its owner. `module\Test-PackageInteg
 
 Edit only `config\PraRemoteMailbox.config.psd1` and your own CSV lists in `config\`: they are data, outside the check, like the generated `Backups`, `logs` and `reports` folders. A signature detects a change; it does not stop the file system from being written.
 
-Output folders: `Storage.BackupFolder`, `Logging.Folder` and `Report.Folder` must be either a folder outside the package or, inside the package, exactly the canonical `Backups`, `logs` and `reports` folder (a sub-folder of its own canonical folder is accepted, the name is case-sensitive). Any other folder inside the package, such as `.\audit`, is refused with a clear message before a file is written, because the integrity check would reject the unexpected files at the next start. The check uses the physical location resolved by Windows (`\\?\` prefix, junction, SUBST, 8.3 name and legacy aliases included) and refuses a path it cannot resolve. Choose an external path for a custom location.
+Output folders: `Storage.BackupFolder`, `Logging.Folder` and `Report.Folder` must be either a folder outside the package or, inside the package, exactly the canonical `Backups`, `logs` and `reports` folder (a sub-folder of its own canonical folder is accepted; the letter case of the name is not compared). Any other folder inside the package, such as `.\audit`, is refused with a clear message before a file is written, because the integrity check would reject the unexpected files at the next start. The check uses the physical location resolved by Windows (`\\?\` prefix, junction, SUBST, 8.3 name and legacy aliases included) and refuses a path it cannot resolve. Choose an external path for a custom location.
 
 ## Content
 
@@ -59,6 +60,10 @@ Output folders: `Storage.BackupFolder`, `Logging.Folder` and `Report.Folder` mus
 | `README.md` | This package readme. |
 | `LICENSE` | MIT license. |
 | `CHANGELOG.md` | Change log (added to release packages by the package builder). |
+
+## Security and support
+
+Only the latest release receives fixes: a fix is a new version that replaces this folder. Watch the releases and the security advisories of https://github.com/Nico77600/PraRemoteMailbox to be told. Report a vulnerability privately through the Security tab of that repository (reports go to the maintainer only); contributions (pull requests) are not accepted. The organisation that runs the tool is the controller of the data that it extracts and stores: see [chapter 10 of the reference guide](docs/PraRemoteMailbox-Guide.md#data-handling).
 
 ## Documentation
 
