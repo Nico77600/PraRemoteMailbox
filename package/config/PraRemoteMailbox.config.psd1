@@ -226,7 +226,8 @@
     #                  typed at a console twice (or given as -ProtectPassphrase, a SecureString) and a key is derived from it (PBKDF2-SHA-256, 600 000 iterations, a random salt).
     #   Losing the certificate (its private key), the key file or the passphrase means LOSING the backups, the proofs and the packages it protects: nothing can open them. Keep a copy of the key
     #   (the PFX file of the certificate with its password, or the key file) in a safe place away from the backups. The .sha256 files and the manifests hash the protected bytes, so a copy can be
-    #   checked without the key.
+    #   checked without the key. With two servers, the other server needs the same key to read the packages. The envelope protects the content; it does not prove who wrote it (use
+    #   Transfer.Authenticate for that). A certificate whose private key cannot be exported is a warning: the files can then be read only on a computer that holds that key.
     # ---------------------------------------------------------------------
     Storage = @{
         BackupFolder          = '.\Backups'

@@ -2054,6 +2054,10 @@ try {
                 }
                 Write-PraItem -Context $context -Status Warn -Text ('{0} An Apply of this run would stop before it writes anything.' -f $protectionReady.Reason)
             }
+            else {
+                foreach ($protectionWarning in @($protectionReady.Warnings)) { Write-PraItem -Context $context -Status Warn -Text ([string]$protectionWarning) }
+                if (-not $context.AllowMutation) { Write-PraItem -Context $context -Status Info -Text 'With two servers, the other server reads the files that this run writes (the transfer packages): it needs the same key (the same certificate with its private key, the same key file, or the same passphrase), or it cannot open them.' }
+            }
         }
     }
     # Folder exposure (read only), then the Inbox folder of an Apply (created private when it is missing), then what this run will use.

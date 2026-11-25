@@ -3125,8 +3125,11 @@ function Get-PraGuiPackageInfo {
 }
 
 function Get-PraGuiPackageCommand {
-    param([string]$Root, [string]$ConfigPath, [string]$Path, [string]$ResultPath, [string]$Environment, [string]$BackupFolder, [switch]$Import, [string[]]$Check = @(), [string]$KeyFile = '', [string]$TenantId = '')
+    param([string]$Root, [string]$ConfigPath, [string]$Path, [string]$ResultPath, [string]$Environment, [string]$BackupFolder, [switch]$Import, [string[]]$Check = @(), [string]$KeyFile = '', [string]$TenantId = '', [string]$ProtectMode = '', [string]$ProtectKeyFile = '', [string]$ProtectThumbprint = '')
     $tokens=@('-NoProfile','-NonInteractive','-STA','-File',(Join-Path $Root 'module\PRA.Gui.Directory.ps1'),'-ConfigPath',$ConfigPath,'-ResultPath',$ResultPath,'-PackagePath',$Path,'-Environment',$Environment)
+    if ($ProtectMode) { $tokens+=@('-ProtectMode',$ProtectMode) }
+    if ($ProtectKeyFile) { $tokens+=@('-ProtectKeyFile',$ProtectKeyFile) }
+    if ($ProtectThumbprint) { $tokens+=@('-ProtectThumbprint',$ProtectThumbprint) }
     if ($Import) { $tokens+=@('-BackupFolder',$BackupFolder,'-Import') + @($Check | ForEach-Object { '-' + $_ }) }
     if ($Import -and $KeyFile) { $tokens+=@('-KeyFile',$KeyFile) }
     if ($Import -and $TenantId) { $tokens+=@('-TenantId',$TenantId) }
@@ -3156,7 +3159,7 @@ function Start-PraGuiNextPackageJob {
         if ($value) { $checks+=$pair[1] }
     }
     if ([bool]$config.Transfer.Authenticate -or (Test-GuiOrdinalIn 'RequireAuthentication' $checks)) { $checks+='Authenticate' }
-    $command=Get-PraGuiPackageCommand -Root $g.Root -ConfigPath $g.ConfigPath -Path ([string]$work.Path) -ResultPath ($base+'.json') -Environment ([string]$config.Environment) -BackupFolder ([string]$config.Storage.BackupFolder) -Import:$import -Check $checks -KeyFile ([string]$config.Transfer.KeyFile) -TenantId ([string]$config.Cloud.TenantId)
+    $command=Get-PraGuiPackageCommand -Root $g.Root -ConfigPath $g.ConfigPath -Path ([string]$work.Path) -ResultPath ($base+'.json') -Environment ([string]$config.Environment) -BackupFolder ([string]$config.Storage.BackupFolder) -Import:$import -Check $checks -KeyFile ([string]$config.Transfer.KeyFile) -TenantId ([string]$config.Cloud.TenantId) -ProtectMode ([string](Get-PraGuiValue $config.Storage 'Protect' 'Off')) -ProtectKeyFile ([string](Get-PraGuiValue $config.Storage 'KeyFile' '')) -ProtectThumbprint ([string](Get-PraGuiValue $config.Storage 'CertificateThumbprint' ''))
     $child=Start-PraGuiChildProcess $command $g.Root ($base+'.events.jsonl')
     $g.PkgJob=@{ Mode=[string]$work.Mode; Path=[string]$work.Path; Key=[string]$work.Key; Then=$work.Then; Process=$child.Process; Output=$child.Output; Errors=$child.Errors; ResultPath=($base+'.json'); Clock=[Diagnostics.Stopwatch]::StartNew() }
     $g.Timer.Start()

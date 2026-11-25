@@ -991,6 +991,22 @@ function Resolve-PraGroup {
     return $groups[0]
 }
 
+function Write-PraUnreadableFile {
+    <#
+    .SYNOPSIS
+        When a search of the backup folder cannot read a file because it is protected and this run has not its key, says so once per file (the file is left out of the search). Returns $true for such an error, $false for any other.
+    #>
+    [CmdletBinding()]
+    param([hashtable]$Context, [Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)]$ErrorRecord)
+    if (-not ([string]$ErrorRecord.FullyQualifiedErrorId).StartsWith('PraProtected', [StringComparison]::Ordinal)) { return $false }
+    if ($null -eq $Context) { return $true }
+    if (-not $Context.ContainsKey('UnreadableFiles') -or $null -eq $Context['UnreadableFiles']) { $Context['UnreadableFiles'] = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase) }
+    if ($Context['UnreadableFiles'].Add($Path)) {
+        Write-PraItem -Context $Context -Status Warn -Text ('The file {0} is not readable with the current key: it is left out of the search for the batch of an object, so a batch may be missed. Give this run the key that protects it (Storage.KeyFile, the certificate with its private key, or -ProtectPassphrase) and run again. Detail: {1}' -f (ConvertTo-PraSafeText ([IO.Path]::GetFileName($Path))), (ConvertTo-PraSafeText ([string]$ErrorRecord.Exception.Message)))
+    }
+    return $true
+}
+
 function Find-PraConvertedBatch {
     <#
     .SYNOPSIS
@@ -1028,10 +1044,10 @@ function Find-PraConvertedBatches {
         $rolledBack = New-Object 'Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
         foreach ($folder in @(Get-ChildItem -LiteralPath $root -Directory -Recurse -ErrorAction Stop | Where-Object { $_.Name -match '^(Batch|Finalize)-[0-9a-f]{32}\z' })) {
             foreach ($stateFile in @(Get-ChildItem -LiteralPath $folder.FullName -File -Filter 'State-*.json' -ErrorAction Stop)) {
-                try { $state = Read-PraFileText -Path $stateFile.FullName | ConvertFrom-PraJson } catch { continue }
+                try { $state = Read-PraFileText -Path $stateFile.FullName | ConvertFrom-PraJson } catch { $null = Write-PraUnreadableFile -Context $Context -Path $stateFile.FullName -ErrorRecord $_; continue }
                 $stateEnvironment = [string](Get-PraValue $state 'Environment' '')
                 if ($stateEnvironment -and -not (Test-PraOrdinalIgnoreCaseEqual $stateEnvironment $environment)) { continue }
-                $operation = [string](Get-PraValue $state 'Operation' '')
+                $operation =[string](Get-PraValue $state 'Operation' '')
                 $isRecover = Test-PraOrdinalEqual $operation 'Recover'
                 $isConvert = (Test-PraOrdinalEqual $operation 'Convert') -and $folder.Name.StartsWith('Batch-', [StringComparison]::OrdinalIgnoreCase)
                 if (-not $isRecover -and -not $isConvert) { continue }
@@ -1071,7 +1087,7 @@ function Find-PraConvertedBatches {
                         try {
                             $data = Read-PraFileText -Path $file.FullName | ConvertFrom-PraJson
                             if (Test-PraOrdinalEqual ([string](Get-PraValue $data 'Operation' '')) 'Convert') { $index = New-PraRecordIndex -Record (Get-PraValue $data 'Records' @()) }
-                        } catch { $index = $null }
+                        } catch { $null = Write-PraUnreadableFile -Context $Context -Path $file.FullName -ErrorRecord $_; $index = $null }
                         $convertFiles[$file.FullName] = $index
                     }
                     $held = $convertFiles[$file.FullName]
@@ -1178,7 +1194,7 @@ function Find-PraRecoverOfBatch {
             foreach ($stateFile in @(Get-ChildItem -LiteralPath $folder.FullName -File -Filter 'State-*.json' -ErrorAction Stop)) {
                 $id = [regex]::Match($stateFile.Name, '^State-(?<id>[0-9a-fA-F]{32})\.json\z').Groups['id'].Value
                 if ($id) { [void]$withState.Add($id) }
-                try { $state = Read-PraFileText -Path $stateFile.FullName | ConvertFrom-PraJson } catch { continue }
+                try { $state = Read-PraFileText -Path $stateFile.FullName | ConvertFrom-PraJson } catch { $null = Write-PraUnreadableFile -Context $Context -Path $stateFile.FullName -ErrorRecord $_; continue }
                 if (-not (Test-PraOrdinalEqual ([string](Get-PraValue $state 'Operation' '')) 'Recover')) { continue }
                 $stateEnvironment = [string](Get-PraValue $state 'Environment' '')
                 if ($stateEnvironment -and -not (Test-PraOrdinalIgnoreCaseEqual $stateEnvironment $environment)) { continue }
@@ -1194,7 +1210,8 @@ function Find-PraRecoverOfBatch {
             }
             foreach ($backupFile in @(Get-ChildItem -LiteralPath $folder.FullName -File -Filter 'Recover-*.json' -ErrorAction Stop)) {
                 # The head of the file holds the fields that tell the batch (they come before the records).
-                $head = Read-PraFileHead -Path $backupFile.FullName
+                try { $head = Read-PraFileHead -Path $backupFile.FullName }
+                catch { if (Write-PraUnreadableFile -Context $Context -Path $backupFile.FullName -ErrorRecord $_) { continue } else { throw } }
                 if ($head -notmatch '"Operation":\s*"Recover"') { continue }
                 $headHash = [regex]::Match($head, '"SourceBackupHash":\s*"(?<h>[0-9a-fA-F]+)"').Groups['h'].Value
                 if (-not (Test-PraOrdinalIgnoreCaseEqual $headHash $SourceHash)) { continue }

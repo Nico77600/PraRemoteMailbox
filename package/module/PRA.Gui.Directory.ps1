@@ -7,7 +7,7 @@
     Version : 3.2.0
 #>
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$ConfigPath, [Parameter(Mandatory)][string]$ResultPath, [string]$Identity = '', [string]$Group = '', [string]$PackagePath = '', [string]$Environment = '', [string]$BackupFolder = '', [switch]$Import, [switch]$RequireSameDomain, [switch]$Authenticate, [switch]$RequireAuthentication, [string]$KeyFile = '', [string]$TenantId = '')
+param([Parameter(Mandatory)][string]$ConfigPath, [Parameter(Mandatory)][string]$ResultPath, [string]$Identity = '', [string]$Group = '', [string]$PackagePath = '', [string]$Environment = '', [string]$BackupFolder = '', [switch]$Import, [switch]$RequireSameDomain, [switch]$Authenticate, [switch]$RequireAuthentication, [string]$KeyFile = '', [string]$TenantId = '', [string]$ProtectMode = '', [string]$ProtectKeyFile = '', [string]$ProtectThumbprint = '')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 # >>> PRA package integrity bootstrap: identical in every runtime PowerShell file (checked by the tests).
@@ -173,6 +173,11 @@ try {
         # A transfer package, off the window thread: verified (checksums of every entry) against the CONFIGURED Environment, and extracted with -Import. No Active Directory needed.
         try {
             if (-not $Environment) { throw 'The Environment of the configuration is required.' }
+            # The key of the configuration (Storage.Protect, Storage.KeyFile, Storage.CertificateThumbprint) so that a protected package is read like the command line reads it; a typed passphrase cannot be asked here.
+            if ($ProtectMode -or $ProtectKeyFile -or $ProtectThumbprint) {
+                Enable-PraProtection (New-PraProtection -Mode $(if ($ProtectMode) { $ProtectMode } else { 'Off' }) -CertificateThumbprint $ProtectThumbprint -KeyFile $ProtectKeyFile)
+                $null = Test-PraProtectionKey
+            }
             if ($Import) {
                 if (-not $BackupFolder) { throw 'The backup folder is required to import.' }
                 # The same checks as the command line, before anything is extracted: fingerprint, originals kept here, tenant and domain, .auth file (a key file only: the window cannot type a passphrase).
