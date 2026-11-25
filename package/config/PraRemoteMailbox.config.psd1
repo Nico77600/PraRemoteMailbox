@@ -215,10 +215,25 @@
     # ---------------------------------------------------------------------
     # Files. Backups hold AD attribute values: keep them on a durable, protected volume and copy
     # them outside the server. Each batch is a private folder Backups\Batch-<id>.
+    # Protection at rest (optional, OFF by default): the files that hold directory data are written as an AES-256-GCM envelope.
+    #   Protect               : Off (default) | Certificate | Passphrase, in any letter case. What is protected: the backup files of Convert and Recover (the typed JSON and the raw capture),
+    #                  the AD proof (State file), the Finalize manifest, the phase data of the global report and the transfer packages. NOT protected: the journal (it is appended line
+    #                  by line), the logs, the reports, the retention proofs, the .sha256 and .auth files and the markers.
+    #                  Files that are already there are never rewritten: a protected file and a clear file can sit side by side, and both are read.
+    #   CertificateThumbprint : Protect = Certificate. The thumbprint of a certificate with an RSA key of 2048 bits or more, in CurrentUser\My or LocalMachine\My, with its private key
+    #                  (the tool reads back what it writes). A random 256-bit key protects each file and is wrapped with the public key (RSA-OAEP, SHA-256).
+    #   KeyFile               : Protect = Passphrase, unattended runs. The key file of 32 random bytes (create it with .\Invoke-PraRemoteMailbox.ps1 -NewAuthKeyFile <file>). Empty = the passphrase is
+    #                  typed at a console twice (or given as -ProtectPassphrase, a SecureString) and a key is derived from it (PBKDF2-SHA-256, 600 000 iterations, a random salt).
+    #   Losing the certificate (its private key), the key file or the passphrase means LOSING the backups, the proofs and the packages it protects: nothing can open them. Keep a copy of the key
+    #   (the PFX file of the certificate with its password, or the key file) in a safe place away from the backups. The .sha256 files and the manifests hash the protected bytes, so a copy can be
+    #   checked without the key.
     # ---------------------------------------------------------------------
     Storage = @{
-        BackupFolder         = '.\Backups'
-        ForbiddenBackupRoots = @()           # volumes where backups are refused (e.g. temporary disks 'D:\')
+        BackupFolder          = '.\Backups'
+        ForbiddenBackupRoots  = @()           # volumes where backups are refused (e.g. temporary disks 'D:\')
+        Protect               = 'Off'
+        CertificateThumbprint = ''
+        KeyFile               = ''
     }
     # Logging. Every key after Folder is optional and a configuration without them behaves as before.
     #   WindowsEvents       : Auto (default) = one event in the Windows Application log (source PraRemoteMailbox) when an Apply starts, ends or fails, and one
@@ -286,6 +301,13 @@
         Authenticate          = $false
         RequireAuthentication = $false
         KeyFile               = ''
+    }
+
+    # Cleanup helper (.\Invoke-PraRemoteMailbox.ps1 -Action Cleanup): the Preview lists, -Mode Apply deletes after a typed word. Never automatic.
+    #   OlderThanDays : a batch that is finished (rolled back and verified) is a candidate when it is older than this many days, and so are logs, transcripts, effective configurations, reports and
+    #                  the other leftovers that are older than this. 1 to 3650. A batch that is not finished is never listed.
+    Cleanup = @{
+        OlderThanDays = 90
     }
 
     # The window (-Gui).

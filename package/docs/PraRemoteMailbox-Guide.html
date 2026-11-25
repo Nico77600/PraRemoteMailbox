@@ -449,7 +449,7 @@ live-tenant campaign has been performed for this version (the list to replay is 
 </li>
 <li>On two servers, the cloud server writes a <strong>Finalize package</strong> that the AD server applies (<code>-Action Finalize</code>).</li>
 </ul>
-<h3 id="the-four-actions">The four actions</h3>
+<h3 id="the-actions">The actions</h3>
 <div class="table-wrap"><table>
 <thead>
 <tr>
@@ -478,6 +478,11 @@ live-tenant campaign has been performed for this version (the list to replay is 
 <td><code>Check</code></td>
 <td>is a mailbox provisioned / deprovisioned / retained?</td>
 <td>nothing</td>
+</tr>
+<tr>
+<td><code>Cleanup</code></td>
+<td>lists, then deletes, what the tool left behind (finished batches, old logs and reports), see <a href="#cleaning-up">chapter 10</a></td>
+<td>nothing in a Preview; in an Apply, deletes the listed files after you type <code>CLEANUP</code>; never automatic</td>
 </tr>
 </tbody>
 </table></div>
@@ -1207,6 +1212,14 @@ converge is a <strong>warning that names it</strong>; the synchronisation still 
 <td>Volumes where a backup is refused (temporary disks).</td>
 </tr>
 <tr>
+<td><code>Storage.Protect</code>, <code>Storage.CertificateThumbprint</code>, <code>Storage.KeyFile</code></td>
+<td>Optional encryption of the backups, proofs, phase data and transfer packages (off by default). See <em>Protection of the files at rest</em>.</td>
+</tr>
+<tr>
+<td><code>Cleanup.OlderThanDays</code></td>
+<td>Age, in days (1 to 3650, default 90), from which a finished batch, a log, a transcript, a report or a generated configuration is listed by <code>-Action Cleanup</code> (<a href="#cleaning-up">chapter 10</a>).</td>
+</tr>
+<tr>
 <td><code>Logging.Folder</code>, <code>Report.Folder</code>, <code>Report.Enabled</code></td>
 <td>One log + one transcript per run; CSV + HTML report per run. Inside the package only <code>.\logs</code> and <code>.\reports</code> are accepted; use an external path for another location.</td>
 </tr>
@@ -1216,6 +1229,38 @@ converge is a <strong>warning that names it</strong>; the synchronisation still 
 </tr>
 </tbody>
 </table></div>
+<h3 id="protection-of-the-files-at-rest-optional">Protection of the files at rest (optional)</h3>
+<p>The backups hold the attributes of directory objects, the proofs and the phase data name them, and a transfer package holds all of it. With <code>Storage.Protect</code> on, the tool writes these files as an <strong>AES-256-GCM envelope</strong>, so that a copy of the backup folder, a backup tape or a package left on a share does not give the data away. It is <strong>off by default</strong>: nothing changes until you turn it on, and the tool does not warn about it when it is off.</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>Setting</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Storage.Protect</code></td>
+<td><code>Off</code> (default), <code>Certificate</code> or <code>Passphrase</code>, in any letter case.</td>
+</tr>
+<tr>
+<td><code>Storage.CertificateThumbprint</code></td>
+<td>With <code>Certificate</code>: the thumbprint of a certificate with an <strong>RSA key of 2048 bits or more</strong> and its <strong>private key</strong>, in <code>CurrentUser\My</code> or <code>LocalMachine\My</code> of the account that runs the tool (the tool reads back what it writes, so it needs the private key). Spaces and the invisible marks of a copy from the certificate window are accepted. Each file gets its own random 256-bit key, wrapped with the public key (RSA-OAEP, SHA-256).</td>
+</tr>
+<tr>
+<td><code>Storage.KeyFile</code></td>
+<td>With <code>Passphrase</code>, for unattended runs: a key file made with <code>.\Invoke-PraRemoteMailbox.ps1 -NewAuthKeyFile &lt;file&gt;</code> (32 random bytes, readable by the account, SYSTEM and Administrators only). Empty: the passphrase is typed at a console, twice when files are written (or given as <code>-ProtectPassphrase</code>, a <code>SecureString</code>), and a key is derived from it with PBKDF2-SHA-256 (600 000 iterations, a random salt kept in the file).</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>What is protected.</strong> The backup of a Convert or a Recover (the typed JSON and the raw capture), the AD proof (<code>State-&lt;id&gt;.json</code>), the Finalize manifest, the phase data of the global report (<code>PhaseData-*.json</code> and <code>PhaseEvents-*.jsonl</code>) and the <strong>transfer package</strong> (the whole <code>.zip</code>; the files inside keep the protection they already had). <strong>What is not</strong>: the journals (they are written line by line), the logs, the reports, the retention proofs, the <code>.sha256</code> and <code>.auth</code> files and the markers. The log and the report name objects too: keep their folders protected (<a href="#protection-of-the-folders-optional">Protection of the folders</a>).</p>
+<p><strong>Reading.</strong> Every reader accepts clear and protected files, side by side, so that nothing already on disk has to be converted: a clear backup of an older version loads as before. A protected file is read with the certificate named in its header (the tool looks for it by its thumbprint in the two stores, whatever <code>Storage.Protect</code> says), or with <code>Storage.KeyFile</code>, or with the passphrase. A protected file met without its key stops the run with a message that names the file and the key it needs. A file that was changed, cut or damaged is refused (the authentication tag of each 1 MiB chunk, the header and the end of the file are checked), and the message names it.</p>
+<p><strong>Checksums.</strong> The <code>.sha256</code> files, the manifest of a package and the receipts hash the file <strong>as it is stored</strong>, that is the protected bytes: a copy is checked, and a changed byte is found, without any key. The comparison of a Finalize with the originals kept on the AD server (<code>Transfer.RequireLocalOriginal</code>) compares the stored bytes first and, when they differ, the SHA-256 of the <strong>clear content</strong> of both files (two protected copies of one content do not have the same bytes). A file that this run cannot decrypt is reported as <strong>not comparable</strong>, never as different; with <code>Transfer.RequireLocalOriginal</code> that is a refusal that says which key to give.</p>
+<blockquote>
+<p><strong>Losing the certificate (its private key), the key file or the passphrase means losing the backups, the proofs and the packages it protects.</strong> Nothing can open them, the tool included, and a rollback needs its backup. Export the certificate with its private key to a PFX file with a strong password (or copy the key file) and keep it in a safe place <strong>away from the backups</strong>, and test a restore before you rely on it. Do not keep the key next to the files it protects.</p>
+</blockquote>
+<p>With the protection on, the Preview and the Check say which mode the run uses (the line <em>Protection of the files at rest is on</em>, and the row of <strong>What this run will use</strong>). An Apply stops before it writes anything when the key cannot be used (certificate missing, without an RSA key or without its private key; key file unreadable; no passphrase); a Preview says that it would. The window reads protected batches with a certificate or a key file; it has no keyboard for a typed passphrase, so use one of the two for the window and for scheduled runs.</p>
+<p><strong>Limits.</strong> A protected file is built in memory: a file above 1.5 GB is refused with a message (the largest raw capture and the largest package are far below, for thousands of objects). The nonce of each chunk is the nonce of the file combined with its number. The protection is for the data at rest: while the tool runs, the clear data is in its memory. An administrator of the server who can read the key can read the files.</p>
 <h3 id="records-of-a-run-optional">Records of a run (optional)</h3>
 <p>Every key below is optional: a configuration without them behaves as before, and every one of them is off, or harmless, by default.</p>
 <div class="table-wrap"><table>
@@ -1934,12 +1979,16 @@ the CSV; the files are private like the other reports and backups.</li>
 <td>With <code>Exo.UseSubprocess</code>: the child never ran its script (no start marker): the execution policy is AllSigned or PowerShell is in Constrained Language mode. The child is started once more from a temporary script file in a private folder; nothing was sent to Exchange Online by the first start.</td>
 </tr>
 <tr>
-<td><code>Cloud.IdentityCheck = Off</code></td>
-<td>The Entra ID accounts are found by UPN only. Recorded as a safety override (event 4200).</td>
-</tr>
-<tr>
 <td><code>Folder permissions: …</code></td>
 <td>See <em>Protection of the folders</em>.</td>
+</tr>
+<tr>
+<td><code>Protection of the files at rest is on (…)</code></td>
+<td>Information: the mode used by this run (<code>Storage.Protect</code>). Keep a copy of the key away from the backups: losing it means losing the files.</td>
+</tr>
+<tr>
+<td><code>N object(s) are likely to be refused by Active Directory when this is applied</code></td>
+<td>The Preview of the AD part found, in the security descriptor of an object, a <em>Deny</em> entry for the account that runs the tool (or one of its groups, by SID) on a property that the Apply writes, an object protected by AdminSDHolder (<code>adminCount = 1</code>), or an object that blocks inheritance and has no entry that lets the account write. See <em>Rights probe</em> below. Run <code>dsacls &quot;&lt;DN&gt;&quot;</code> on the first object, use an account that has the right, or change the entries before the Apply.</td>
 </tr>
 <tr>
 <td><code>-Verbose or -Debug is on</code></td>
@@ -1967,6 +2016,7 @@ the CSV; the files are private like the other reports and backups.</li>
 </tr>
 </tbody>
 </table></div>
+<p><strong>Rights probe (Preview of the AD part).</strong> While it builds the plan of an object, the tool reads its security descriptor (the same read as for the backup: nothing more is asked of the directory, apart from one query of the schema for the identifiers of the properties, once per run, and one read of the licence group) and evaluates the entries <strong>in memory</strong> against the SIDs of the account and of its groups. It lists, as warnings with the object and the reason, and in the <strong>Warnings</strong> column of the report: a <em>Deny</em> entry that covers a property the Apply writes (for every property, for that property, or for its property set); an object <strong>protected by AdminSDHolder</strong> (<code>adminCount = 1</code>: SDProp resets its permissions every hour and delegated rights are not inherited); and an object that <strong>blocks inheritance</strong> and has no entry that lets the account write the property. It never stops a run and never changes anything. <strong>What it does not cover</strong>: the privileges of the account (backup and restore rights), the <em>Self</em> and <em>Creator Owner</em> entries, the entries on the parents of an object that are not inherited into it, a property set the schema does not name, claims and conditional entries, a Deny-only group in the token, and the rights of the licence group beyond its <code>member</code> property. A schema that cannot be read leaves out the entries that name one property (the entries that cover every property are still evaluated). An object that is not listed can still be refused.</p>
 <p>The <em>Deny</em> entries of a shared mailbox are named in the Preview and in the <strong>Deny entries</strong> line of the report header, with the accounts that are granted access anyway.</p>
 <h3 id="statuses">Statuses</h3>
 <div class="table-wrap"><table>
@@ -2031,7 +2081,7 @@ reports\  PRA_&lt;RunId&gt;_&lt;n&gt;.csv  and  .html
 <li><strong>Batch ID</strong> = the first 8 characters of the folder name; <code>-Batch</code> accepts 8 characters or more, or the path of the JSON file.</li>
 <li>The <strong>State</strong> file is the proof that the AD part was done and verified: the cloud phase and Finalize refuse to write without it.</li>
 <li>Carry <strong>one transfer package</strong> (the zip and its <code>.sha256</code> file, below) between the servers; if you copy folders by hand instead, copy <strong>whole folders</strong>, never single files, and never rename them.</li>
-<li>Keep the batches at least until the Recover is finished and checked; then archive them with the logs.</li>
+<li>Keep the batches at least until the Recover is finished and checked; then archive them with the logs, or clear them with the cleanup helper (below).</li>
 </ul>
 <h3 id="the-transfer-package-one-zip-file-with-its-checksum-file-from-one-server-to-the-other">The transfer package (one zip file, with its checksum file, from one server to the other)</h3>
 <p>At each <strong>handover</strong> of a two-server run (Convert or Recover with <code>-Phase AD</code>, and the cloud phase of a Recover that needs a final AD restore), an Apply writes <strong>one zip file and its <code>.sha256</code> file</strong>
@@ -2090,6 +2140,50 @@ the package replaces the copy of the folders, not the verifications.</p>
 <li><strong>What the batch will use.</strong> A Recover and a Finalize take the licence group, the retention tag and, for a Finalize on a server without <code>DomainController</code>, the domain controller from the stored batch. The run compares the licence group and the tag with the configuration and prints <strong>one warning per difference</strong>; the question of the confirmation names the licence group and the domain controller. The domain controller that only the batch names is checked <strong>before</strong> the run connects to it: a name that is not a host name is not used (the run discovers a domain controller itself), and a name that the domain of this machine does not list as one of its domain controllers is a warning and is not used either (another domain controller of the same domain is normal and says nothing). When the domain cannot answer, the run goes on with a warning, and stops before it connects with <code>Transfer.RequireConfigMatch</code>. The licence group is compared <strong>by GUID</strong> (the configured group is resolved once): a renamed group is the same group, and a record whose DN no longer belongs to its GUID is reported. <code>Transfer.RequireConfigMatch</code> turns these warnings into a stop before the first write. Setting <code>DomainController</code> in the configuration file always wins over the name in a batch.</li>
 </ul>
 <p>A package that was written by the shared secret has a <code>.auth</code> file next to it: see <em>Files that travel between the two servers</em> in <a href="#configuration">chapter 6</a>.</p>
+<h3 id="cleaning-up">Cleaning up</h3>
+<p><code>.\Invoke-PraRemoteMailbox.ps1 -Action Cleanup</code> lists what the tool left behind, and <code>-Mode Apply</code> deletes it. It is <strong>never automatic</strong>: no other action, no scheduled run and no <code>-Force</code> deletes anything. The Preview (the default) lists only: a table with the <strong>path, the kind, the age, the size and the reason</strong> of each item, then the totals; the Apply shows the same list, asks you to <strong>type the word <code>CLEANUP</code></strong> (any letter case) and deletes the items one by one, with <strong>one line in the log</strong> for each. Any other answer, no console (a scheduled run, a redirected input) or <code>-Force</code> alone deletes nothing.</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>Kind</th>
+<th>What is listed</th>
+<th>Marks that must agree with its name</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Finished batch</td>
+<td>a Convert batch <strong>rolled back and verified</strong> (the AD proof of a complete Recover batch restores every object of it), or that never wrote to Active Directory (<code>NOT-APPLIED.txt</code>), older than <code>Cleanup.OlderThanDays</code>, with the Recover batch and the Finalize folders that carry the proof; the Convert folder is deleted first</td>
+<td>folder <code>Batch-&lt;id&gt;</code>, its backup file naming the same batch and Environment, its journal or proof</td>
+</tr>
+<tr>
+<td>Log, transcript</td>
+<td><code>PRA_…_&lt;8 hex&gt;.log</code> and <code>.transcript.txt</code> older than <code>Cleanup.OlderThanDays</code></td>
+<td>the log holds the start of an audit; the transcript names itself</td>
+</tr>
+<tr>
+<td>Report</td>
+<td><code>PRA_…</code> <code>.html</code> and <code>.csv</code> of the reports folder older than that</td>
+<td>the page names the tool; the table starts with its header</td>
+</tr>
+<tr>
+<td>Generated configuration</td>
+<td><code>logs\gui\run-&lt;id&gt;\effective.config.psd1</code> older than that</td>
+<td>its first line</td>
+</tr>
+<tr>
+<td>Preview folder</td>
+<td><code>logs\preview-&lt;id&gt;</code> older than <strong>24 hours</strong></td>
+<td>only the folders of a package inside</td>
+</tr>
+<tr>
+<td>Exchange Online child</td>
+<td><code>praexo_&lt;id&gt;</code> files and folder in the temporary folder of the account, older than <strong>24 hours</strong></td>
+<td>the content of each file (the folder holds only <code>child.ps1</code>)</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>Never listed</strong>: a batch that is not finished (a Convert that is still in force, a Recover that restored only some objects, a partial or missing proof, a proof that cannot be read), a folder or a file that has only the name, anything outside the backup, log and report folders of the configuration (the temporary files of the Exchange Online child excepted), and anything where a <strong>reparse point</strong> that redirects (junction, symbolic link, mount point) is on the way: the tag decides, as everywhere else in the tool. Every item is checked <strong>again just before it is deleted</strong>; one that changed since the list was made is left and counted. The files of the current run are never listed. The window keeps its own <code>logs\gui</code> folder (30 days). The console has no Cleanup page: it is a command-line action.</p>
 <h3 id="batch-size">Batch size</h3>
 <p>A batch of <strong>5,000 objects</strong> is supported. The checks that grew with the square of the batch (the backup fingerprint recomputed for every write, the searches of the whole batch for each object, the console reading every batch file at every refresh) are gone: what is done for one object costs the same in a batch of 50 and in a batch of 5,000.</p>
 <ul>
@@ -2331,6 +2425,30 @@ pwsh -NoProfile -File .\tools\Build-Documentation.ps1       # only the HTML guid
 <td><code>Folder permissions: …</code> (warning)</td>
 <td>other accounts can change or read a folder or a file of the tool</td>
 <td>run the <code>icacls</code> command of the warning (every location is in the log), or list your own administrators in <code>Security.AcceptedWriterSids</code></td>
+<td></td>
+</tr>
+<tr>
+<td><code>The file '…' is protected and this run cannot read it</code></td>
+<td>the file was written with <code>Storage.Protect</code> and this run has not its key</td>
+<td>the message says which: the certificate with the thumbprint it names and its private key (in <code>CurrentUser\My</code> or <code>LocalMachine\My</code> of this account), <code>Storage.KeyFile</code> set to the key file that protected it, or the passphrase (type it, or <code>-ProtectPassphrase</code>). A run does not need <code>Storage.Protect</code> to read; it needs the key</td>
+<td></td>
+</tr>
+<tr>
+<td><code>The file '…' cannot be opened: the passphrase or the key file of this run is not the one that protected it</code> / <code>… was changed or damaged (its authentication tag does not match)</code></td>
+<td>another passphrase or key file, or a file that was changed, cut or damaged</td>
+<td>give the right key; copy the file again from its source (the <code>.sha256</code> file tells whether the copy is the one that was written); a file that fails its tag is never used</td>
+<td></td>
+</tr>
+<tr>
+<td><code>Storage.Protect = Certificate, but the certificate … is not in CurrentUser\My or LocalMachine\My</code> / <code>has no RSA key</code> / <code>has no private key available to this account</code></td>
+<td>the certificate of the setting cannot protect or read files here</td>
+<td>import the certificate with its private key for this account, or fix the thumbprint; an Apply stops before it writes anything</td>
+<td></td>
+</tr>
+<tr>
+<td><code>N file(s) cannot be compared with the originals kept on this server: a protected file cannot be read with the key of this run</code></td>
+<td>the Finalize found protected files that this run cannot decrypt: they are not known to differ</td>
+<td>give the run the key (see above); with <code>Transfer.RequireLocalOriginal</code> the Finalize is refused until then</td>
 <td></td>
 </tr>
 <tr>
@@ -3001,6 +3119,11 @@ $app                                               # -&gt; Cloud.AppId
 <td>every attribute returned by AD, closed descriptors (no native object)</td>
 </tr>
 <tr>
+<td>Protected file (optional, <code>Storage.Protect</code>)</td>
+<td>envelope version 1, any of the files above except the journals</td>
+<td>the 7 bytes <code>PRAPROT</code>, version, mode (1 certificate, 2 passphrase, 3 key file), chunk size (1 MiB), a 12-byte nonce, then the thumbprint and the RSA-OAEP-wrapped key, or the 16-byte salt (with the iteration count for a typed passphrase), then 8 bytes that tell a wrong key from a changed file; then chunks of AES-256-GCM (ciphertext and 16-byte tag), each authenticating the header, its number and whether it is the last. A clear file is read as before.</td>
+</tr>
+<tr>
 <td>AD proof <code>State-&lt;id&gt;.json</code></td>
 <td>schema 2</td>
 <td><code>Kind = ADVerified</code>, <code>BackupFile</code> + <code>BackupHash</code>, <code>Records[]</code> (<code>ObjectGuid</code>, <code>Operation</code>, <code>VerifiedUsnChanged</code>); a Convert batch that stopped at its first error has <code>Partial = true</code> and <code>PlannedCount</code> (the number of objects planned), and lists only the objects verified</td>
@@ -3129,7 +3252,7 @@ $app                                               # -&gt; Cloud.AppId
 </table></div>
 <p>No defect was found in the backup, receipt and proof engine; its logic is unchanged in 2.0.0 and covered by the gate.</p>
 </div></section>
-<footer>PRA Remote Mailbox 3.2.0 · Nicolas Fabert · generated 2026-11-25 17:10 from PraRemoteMailbox-Guide.md</footer></main>
+<footer>PRA Remote Mailbox 3.2.0 · Nicolas Fabert · generated 2026-11-25 20:23 from PraRemoteMailbox-Guide.md</footer></main>
 <button type="button" id="to-top" title="Back to top"><svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 14 6-6 6 6"/></svg></button>
 <dialog id="zoom"></dialog>
 <script>

@@ -657,6 +657,9 @@ Describe 'Release 3.3.0 - comparing a release ZIP with the source committed in g
         CertificateThumbprint = 'AABBCCDDEEFF00112233445566778899AABBCCDD'
         UserPrincipalName = 'admin@contoso.invalid'
     }
+    Storage = @{
+        CertificateThumbprint = 'AABBCCDDEEFF00112233445566778899AABBCCDD'
+    }
 }
 "@
         $script:ExpectedConfig = $config.Replace("'LAB1'", "'PROD'").Replace("'dc01.contoso.invalid'", "''").Replace("'OU=Tests,DC=contoso,DC=invalid'", "''").Replace("'CN=Scope,DC=contoso,DC=invalid'", "''").Replace("'targets.csv'", "''").Replace("'contoso.mail.onmicrosoft.com'", "''").Replace("'CN=License,DC=contoso,DC=invalid'", "''").Replace("'sync01.contoso.invalid'", "''").Replace("'shared.csv'", "''").Replace("@('Administrator', 'svc-sync')", "@('Administrator')").Replace("'00000000-0000-0000-0000-000000000001'", "''").Replace("'contoso.onmicrosoft.com'", "''").Replace("'00000000-0000-0000-0000-000000000002'", "''").Replace("'AABBCCDDEEFF00112233445566778899AABBCCDD'", "''").Replace("'admin@contoso.invalid'", "''")

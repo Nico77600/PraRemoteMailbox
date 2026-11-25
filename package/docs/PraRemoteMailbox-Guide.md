@@ -199,7 +199,7 @@ check | Done | on-premises again
   - Each mailbox that carries the retention tag must be **held by the retention policy** in Exchange Online. When one is not, or when that cannot be checked, the **Apply stops before any change**, with the reason and the commands to go on. The Preview shows the same answer as warnings and says that the Apply will be refused. `-AcceptRetentionRisk` (a checkbox in the console) goes on for one run, and the configuration file can turn the check off (*Retention* in [chapter 6](#6-configuration)).
 - On two servers, the cloud server writes a **Finalize package** that the AD server applies (`-Action Finalize`).
 
-### The four actions
+### The actions
 
 | Action | Purpose | Writes |
 |---|---|---|
@@ -207,6 +207,7 @@ check | Done | on-premises again
 | `Recover` | roll back a Convert batch | AD, Entra Connect |
 | `Finalize` | last step of a Recover on two servers | AD, Entra Connect |
 | `Check` | is a mailbox provisioned / deprovisioned / retained? | nothing |
+| `Cleanup` | lists, then deletes, what the tool left behind (finished batches, old logs and reports), see [chapter 10](#cleaning-up) | nothing in a Preview; in an Apply, deletes the listed files after you type `CLEANUP`; never automatic |
 
 <!-- icon: lightbulb -->
 ## 3. Things to know
@@ -540,8 +541,32 @@ converge is a **warning that names it**; the synchronisation still runs, and the
 |---|---|
 | `Storage.BackupFolder` | Backups (one private folder per batch). Durable, protected, copied outside the server. |
 | `Storage.ForbiddenBackupRoots` | Volumes where a backup is refused (temporary disks). |
+| `Storage.Protect`, `Storage.CertificateThumbprint`, `Storage.KeyFile` | Optional encryption of the backups, proofs, phase data and transfer packages (off by default). See *Protection of the files at rest*. |
+| `Cleanup.OlderThanDays` | Age, in days (1 to 3650, default 90), from which a finished batch, a log, a transcript, a report or a generated configuration is listed by `-Action Cleanup` ([chapter 10](#cleaning-up)). |
 | `Logging.Folder`, `Report.Folder`, `Report.Enabled` | One log + one transcript per run; CSV + HTML report per run. Inside the package only `.\logs` and `.\reports` are accepted; use an external path for another location. |
 | `Execution.Phase` | Default of `-Phase`: `Both` on one server; `AD` or `Cloud` on the servers of a two-server setup. |
+
+### Protection of the files at rest (optional)
+
+The backups hold the attributes of directory objects, the proofs and the phase data name them, and a transfer package holds all of it. With `Storage.Protect` on, the tool writes these files as an **AES-256-GCM envelope**, so that a copy of the backup folder, a backup tape or a package left on a share does not give the data away. It is **off by default**: nothing changes until you turn it on, and the tool does not warn about it when it is off.
+
+| Setting | Meaning |
+|---|---|
+| `Storage.Protect` | `Off` (default), `Certificate` or `Passphrase`, in any letter case. |
+| `Storage.CertificateThumbprint` | With `Certificate`: the thumbprint of a certificate with an **RSA key of 2048 bits or more** and its **private key**, in `CurrentUser\My` or `LocalMachine\My` of the account that runs the tool (the tool reads back what it writes, so it needs the private key). Spaces and the invisible marks of a copy from the certificate window are accepted. Each file gets its own random 256-bit key, wrapped with the public key (RSA-OAEP, SHA-256). |
+| `Storage.KeyFile` | With `Passphrase`, for unattended runs: a key file made with `.\Invoke-PraRemoteMailbox.ps1 -NewAuthKeyFile <file>` (32 random bytes, readable by the account, SYSTEM and Administrators only). Empty: the passphrase is typed at a console, twice when files are written (or given as `-ProtectPassphrase`, a `SecureString`), and a key is derived from it with PBKDF2-SHA-256 (600 000 iterations, a random salt kept in the file). |
+
+**What is protected.** The backup of a Convert or a Recover (the typed JSON and the raw capture), the AD proof (`State-<id>.json`), the Finalize manifest, the phase data of the global report (`PhaseData-*.json` and `PhaseEvents-*.jsonl`) and the **transfer package** (the whole `.zip`; the files inside keep the protection they already had). **What is not**: the journals (they are written line by line), the logs, the reports, the retention proofs, the `.sha256` and `.auth` files and the markers. The log and the report name objects too: keep their folders protected ([Protection of the folders](#protection-of-the-folders-optional)).
+
+**Reading.** Every reader accepts clear and protected files, side by side, so that nothing already on disk has to be converted: a clear backup of an older version loads as before. A protected file is read with the certificate named in its header (the tool looks for it by its thumbprint in the two stores, whatever `Storage.Protect` says), or with `Storage.KeyFile`, or with the passphrase. A protected file met without its key stops the run with a message that names the file and the key it needs. A file that was changed, cut or damaged is refused (the authentication tag of each 1 MiB chunk, the header and the end of the file are checked), and the message names it.
+
+**Checksums.** The `.sha256` files, the manifest of a package and the receipts hash the file **as it is stored**, that is the protected bytes: a copy is checked, and a changed byte is found, without any key. The comparison of a Finalize with the originals kept on the AD server (`Transfer.RequireLocalOriginal`) compares the stored bytes first and, when they differ, the SHA-256 of the **clear content** of both files (two protected copies of one content do not have the same bytes). A file that this run cannot decrypt is reported as **not comparable**, never as different; with `Transfer.RequireLocalOriginal` that is a refusal that says which key to give.
+
+> **Losing the certificate (its private key), the key file or the passphrase means losing the backups, the proofs and the packages it protects.** Nothing can open them, the tool included, and a rollback needs its backup. Export the certificate with its private key to a PFX file with a strong password (or copy the key file) and keep it in a safe place **away from the backups**, and test a restore before you rely on it. Do not keep the key next to the files it protects.
+
+With the protection on, the Preview and the Check say which mode the run uses (the line *Protection of the files at rest is on*, and the row of **What this run will use**). An Apply stops before it writes anything when the key cannot be used (certificate missing, without an RSA key or without its private key; key file unreadable; no passphrase); a Preview says that it would. The window reads protected batches with a certificate or a key file; it has no keyboard for a typed passphrase, so use one of the two for the window and for scheduled runs.
+
+**Limits.** A protected file is built in memory: a file above 1.5 GB is refused with a message (the largest raw capture and the largest package are far below, for thousands of objects). The nonce of each chunk is the nonce of the file combined with its number. The protection is for the data at rest: while the tool runs, the clear data is in its memory. An administrator of the server who can read the key can read the files.
 
 ### Records of a run (optional)
 
@@ -1038,14 +1063,17 @@ Before anything is written, the log header records the version and the path of P
 | `The journal … ends a write that was cut at line …` | A crash or a power loss cut a line while it was written, and the next line carries on the chain. Nothing is blocked, not even with `Logging.RequireJournalChain`. If no run was interrupted, compare the journal with the audit logs. |
 | `The chain of the journal … is broken at line …` | The optional journal chain (`Logging.JournalChain`) finds a line that was edited, cut or removed, or that another program wrote. The journal is read as it is; compare it with the audit logs. `Logging.RequireJournalChain` makes a Recover stop instead. |
 | `The Exchange Online child process did not run from its standard input` | With `Exo.UseSubprocess`: the child never ran its script (no start marker): the execution policy is AllSigned or PowerShell is in Constrained Language mode. The child is started once more from a temporary script file in a private folder; nothing was sent to Exchange Online by the first start. |
-| `Cloud.IdentityCheck = Off` | The Entra ID accounts are found by UPN only. Recorded as a safety override (event 4200). |
 | `Folder permissions: …` | See *Protection of the folders*. |
+| `Protection of the files at rest is on (…)` | Information: the mode used by this run (`Storage.Protect`). Keep a copy of the key away from the backups: losing it means losing the files. |
+| `N object(s) are likely to be refused by Active Directory when this is applied` | The Preview of the AD part found, in the security descriptor of an object, a *Deny* entry for the account that runs the tool (or one of its groups, by SID) on a property that the Apply writes, an object protected by AdminSDHolder (`adminCount = 1`), or an object that blocks inheritance and has no entry that lets the account write. See *Rights probe* below. Run `dsacls "<DN>"` on the first object, use an account that has the right, or change the entries before the Apply. |
 | `-Verbose or -Debug is on` | The transcript and the log record the output of the Microsoft modules: do not share them without reading them. |
 | `This run is started as SYSTEM` | See [chapter 7](#7-unattended-execution). |
 | `Cloud.CertificateThumbprint does not look like a certificate thumbprint`, `Cloud.TenantId … is not a GUID`, `Cloud.Organization … does not look like the domain of the tenant` | A value that an older version accepted looks wrong: it is used as it is, and fails later if it is wrong. Copy it again. |
 | `The backup … holds permission values of an unusual shape` | A shared-permission entry of a backup is not a UPN-like text (at most 320 characters) or a right holds more than 5000 entries. The backup is used as it is. |
 | `The private key of the application certificate can be exported` and `The key file of the application certificate can be used by other accounts` | Anyone who runs as this account can copy the key, or other accounts can use it: create the certificate again with `-KeyExportPolicy NonExportable` ([annex C](#annex-c--certificate-sign-in-application)), or restrict the key file with the `icacls` command shown. |
 | `Trustee … is a built-in account of the domain` | A shared mailbox gives access to a built-in account (RID 500, 516, 517, 520, 521, 526 or 527) that `SharedMailbox.ExcludeTrusteeSamAccountNames` does not name. That list holds names, and the name of the built-in administrator depends on the language of the domain: add the name shown if it must not receive access. The plan is unchanged. |
+
+**Rights probe (Preview of the AD part).** While it builds the plan of an object, the tool reads its security descriptor (the same read as for the backup: nothing more is asked of the directory, apart from one query of the schema for the identifiers of the properties, once per run, and one read of the licence group) and evaluates the entries **in memory** against the SIDs of the account and of its groups. It lists, as warnings with the object and the reason, and in the **Warnings** column of the report: a *Deny* entry that covers a property the Apply writes (for every property, for that property, or for its property set); an object **protected by AdminSDHolder** (`adminCount = 1`: SDProp resets its permissions every hour and delegated rights are not inherited); and an object that **blocks inheritance** and has no entry that lets the account write the property. It never stops a run and never changes anything. **What it does not cover**: the privileges of the account (backup and restore rights), the *Self* and *Creator Owner* entries, the entries on the parents of an object that are not inherited into it, a property set the schema does not name, claims and conditional entries, a Deny-only group in the token, and the rights of the licence group beyond its `member` property. A schema that cannot be read leaves out the entries that name one property (the entries that cover every property are still evaluated). An object that is not listed can still be refused.
 
 The *Deny* entries of a shared mailbox are named in the Preview and in the **Deny entries** line of the report header, with the accounts that are granted access anyway.
 ### Statuses
@@ -1090,7 +1118,7 @@ reports\  PRA_<RunId>_<n>.csv  and  .html
 - **Batch ID** = the first 8 characters of the folder name; `-Batch` accepts 8 characters or more, or the path of the JSON file.
 - The **State** file is the proof that the AD part was done and verified: the cloud phase and Finalize refuse to write without it.
 - Carry **one transfer package** (the zip and its `.sha256` file, below) between the servers; if you copy folders by hand instead, copy **whole folders**, never single files, and never rename them.
-- Keep the batches at least until the Recover is finished and checked; then archive them with the logs.
+- Keep the batches at least until the Recover is finished and checked; then archive them with the logs, or clear them with the cleanup helper (below).
 
 ### The transfer package (one zip file, with its checksum file, from one server to the other)
 
@@ -1137,6 +1165,21 @@ the package replaces the copy of the folders, not the verifications.
 - **What the batch will use.** A Recover and a Finalize take the licence group, the retention tag and, for a Finalize on a server without `DomainController`, the domain controller from the stored batch. The run compares the licence group and the tag with the configuration and prints **one warning per difference**; the question of the confirmation names the licence group and the domain controller. The domain controller that only the batch names is checked **before** the run connects to it: a name that is not a host name is not used (the run discovers a domain controller itself), and a name that the domain of this machine does not list as one of its domain controllers is a warning and is not used either (another domain controller of the same domain is normal and says nothing). When the domain cannot answer, the run goes on with a warning, and stops before it connects with `Transfer.RequireConfigMatch`. The licence group is compared **by GUID** (the configured group is resolved once): a renamed group is the same group, and a record whose DN no longer belongs to its GUID is reported. `Transfer.RequireConfigMatch` turns these warnings into a stop before the first write. Setting `DomainController` in the configuration file always wins over the name in a batch.
 
 A package that was written by the shared secret has a `.auth` file next to it: see *Files that travel between the two servers* in [chapter 6](#6-configuration).
+
+### Cleaning up
+
+`.\Invoke-PraRemoteMailbox.ps1 -Action Cleanup` lists what the tool left behind, and `-Mode Apply` deletes it. It is **never automatic**: no other action, no scheduled run and no `-Force` deletes anything. The Preview (the default) lists only: a table with the **path, the kind, the age, the size and the reason** of each item, then the totals; the Apply shows the same list, asks you to **type the word `CLEANUP`** (any letter case) and deletes the items one by one, with **one line in the log** for each. Any other answer, no console (a scheduled run, a redirected input) or `-Force` alone deletes nothing.
+
+| Kind | What is listed | Marks that must agree with its name |
+|---|---|---|
+| Finished batch | a Convert batch **rolled back and verified** (the AD proof of a complete Recover batch restores every object of it), or that never wrote to Active Directory (`NOT-APPLIED.txt`), older than `Cleanup.OlderThanDays`, with the Recover batch and the Finalize folders that carry the proof; the Convert folder is deleted first | folder `Batch-<id>`, its backup file naming the same batch and Environment, its journal or proof |
+| Log, transcript | `PRA_…_<8 hex>.log` and `.transcript.txt` older than `Cleanup.OlderThanDays` | the log holds the start of an audit; the transcript names itself |
+| Report | `PRA_…` `.html` and `.csv` of the reports folder older than that | the page names the tool; the table starts with its header |
+| Generated configuration | `logs\gui\run-<id>\effective.config.psd1` older than that | its first line |
+| Preview folder | `logs\preview-<id>` older than **24 hours** | only the folders of a package inside |
+| Exchange Online child | `praexo_<id>` files and folder in the temporary folder of the account, older than **24 hours** | the content of each file (the folder holds only `child.ps1`) |
+
+**Never listed**: a batch that is not finished (a Convert that is still in force, a Recover that restored only some objects, a partial or missing proof, a proof that cannot be read), a folder or a file that has only the name, anything outside the backup, log and report folders of the configuration (the temporary files of the Exchange Online child excepted), and anything where a **reparse point** that redirects (junction, symbolic link, mount point) is on the way: the tag decides, as everywhere else in the tool. Every item is checked **again just before it is deleted**; one that changed since the list was made is left and counted. The files of the current run are never listed. The window keeps its own `logs\gui` folder (30 days). The console has no Cleanup page: it is a command-line action.
 
 ### Batch size
 
@@ -1298,6 +1341,10 @@ After a change of the engine, repeat the campaign of [annex B](#annex-b--lab-tes
 | `Configuration: unknown setting X` | typing mistake or setting of another version | compare with [chapter 6](#6-configuration) |
 | `Security.RequireProtectedFolders is on and N location(s) are not protected` | the option of [chapter 6](#6-configuration) is on and a folder of the tool can be changed or read by other accounts: the Apply stopped before it wrote anything | run the `icacls` commands of the message in a window opened as administrator, then start the same command again; or turn the option off |
 | `Folder permissions: …` (warning) | other accounts can change or read a folder or a file of the tool | run the `icacls` command of the warning (every location is in the log), or list your own administrators in `Security.AcceptedWriterSids` |
+| `The file '…' is protected and this run cannot read it` | the file was written with `Storage.Protect` and this run has not its key | the message says which: the certificate with the thumbprint it names and its private key (in `CurrentUser\My` or `LocalMachine\My` of this account), `Storage.KeyFile` set to the key file that protected it, or the passphrase (type it, or `-ProtectPassphrase`). A run does not need `Storage.Protect` to read; it needs the key |
+| `The file '…' cannot be opened: the passphrase or the key file of this run is not the one that protected it` / `… was changed or damaged (its authentication tag does not match)` | another passphrase or key file, or a file that was changed, cut or damaged | give the right key; copy the file again from its source (the `.sha256` file tells whether the copy is the one that was written); a file that fails its tag is never used |
+| `Storage.Protect = Certificate, but the certificate … is not in CurrentUser\My or LocalMachine\My` / `has no RSA key` / `has no private key available to this account` | the certificate of the setting cannot protect or read files here | import the certificate with its private key for this account, or fix the thumbprint; an Apply stops before it writes anything |
+| `N file(s) cannot be compared with the originals kept on this server: a protected file cannot be read with the key of this run` | the Finalize found protected files that this run cannot decrypt: they are not known to differ | give the run the key (see above); with `Transfer.RequireLocalOriginal` the Finalize is refused until then |
 | `Package integrity: reparse point that is not accepted (tag 0x…)` | the package is behind a junction, a symbolic link or a mount point, or a type of reparse point that the tool does not know | install the package in a plain folder, or in a OneDrive folder whose files are downloaded |
 | `Batch <id> not found under ...` | the batch folder is not in `Storage.BackupFolder` | copy the whole `Batch-...` / `Finalize-...` folder there, or give the path of the JSON file |
 | `Recover stopped before any change: the retention policy does not hold N mailbox(es) and M could not be checked` | the retention check before a Recover ([chapter 6](#retention)): a mailbox that carries the retention tag is not held by the policy, or Exchange Online could not be read, or `Retention.PolicyGuid` is empty | nothing was changed. Run the read-only `-Action Check -Batch <id> -Expect Retained` (the Next steps give it), fix the policy or the `PolicyGuid`, and run the Preview again. To go on anyway for one run, add `-AcceptRetentionRisk` to the Apply |
@@ -1490,6 +1537,7 @@ $app                                               # -> Cloud.AppId
 |---|---|---|
 | Backup `<Op>-<Env>-<date>-<id>.json` | schema **3** (schema 1 and 2 of 1.2.x/1.3.0-1.3.2 still read) | `Operation` (Convert, Recover, Finalize), `BatchId`, `Environment`, `Server`, `RawFile` + `RawHash`, `SourceBackupHash` (Recover/Finalize: SHA-256 of the Convert backup), `GrantSettings` (Convert: `Enabled`, `PermissionSource`, `GrantFullAccess`, `GrantSendAs`, `GrantSendOnBehalf` in force at the Convert), `Records[]` (`Attributes` = before, `PlannedAttributes` = after, `Licensing`, `Retention`, `SharedPermissions`, `CapturedUsnChanged`) |
 | Capture `.clixml` | `PraDataOnlyClixml-v1` | every attribute returned by AD, closed descriptors (no native object) |
+| Protected file (optional, `Storage.Protect`) | envelope version 1, any of the files above except the journals | the 7 bytes `PRAPROT`, version, mode (1 certificate, 2 passphrase, 3 key file), chunk size (1 MiB), a 12-byte nonce, then the thumbprint and the RSA-OAEP-wrapped key, or the 16-byte salt (with the iteration count for a typed passphrase), then 8 bytes that tell a wrong key from a changed file; then chunks of AES-256-GCM (ciphertext and 16-byte tag), each authenticating the header, its number and whether it is the last. A clear file is read as before. |
 | AD proof `State-<id>.json` | schema 2 | `Kind = ADVerified`, `BackupFile` + `BackupHash`, `Records[]` (`ObjectGuid`, `Operation`, `VerifiedUsnChanged`); a Convert batch that stopped at its first error has `Partial = true` and `PlannedCount` (the number of objects planned), and lists only the objects verified |
 | Journal `Journal-<id>.jsonl` (AD) and `CloudOperations.jsonl` (cloud phase, folder `<RunId>-cloud`, created after the confirmation) | one JSON per line | `RunId`, `Utc`, `Target`, `Operation`, `Status`, `Detail`. Statuses: **Started**, **Applied**, **Verified** (a write and its re-read), **FailedOrIndeterminate** (AD write failed or unknown), **Failed** (cloud write failed), **Initialized** (cloud journal opened, no cloud write yet), **Completed** (Entra Connect cycle finished) |
 | Finalize package manifest | schema 2, `Operation = RecoverFinalize` | `SourceBackupHash`, `StateHash`, `Items[]` (`RestoreShared`, `RestoreTag`, `DeprovisionConfirmed`) |

@@ -74,7 +74,7 @@ $ErrorActionPreference = 'Stop'
         if ($null -eq $Signature.SignerCertificate -or -not [string]::Equals([string]$Signature.SignerCertificate.Thumbprint, $Thumbprint, [StringComparison]::Ordinal) -or $null -eq $Signature.TimeStamperCertificate) { return $false }
         $chain = $null
         try {
-            $bytes = [IO.File]::ReadAllBytes($Path)
+            $source = [IO.File]::OpenRead($Path); try { $copy = New-Object IO.MemoryStream; $source.CopyTo($copy); $bytes = $copy.ToArray() } finally { $source.Dispose() }
             if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) { return $false }
             $text = [Text.Encoding]::UTF8.GetString($bytes)
             $marker = '# SIG # Begin signature block'

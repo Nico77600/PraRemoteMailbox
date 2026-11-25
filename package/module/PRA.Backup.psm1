@@ -74,7 +74,7 @@ $ErrorActionPreference = 'Stop'
         if ($null -eq $Signature.SignerCertificate -or -not [string]::Equals([string]$Signature.SignerCertificate.Thumbprint, $Thumbprint, [StringComparison]::Ordinal) -or $null -eq $Signature.TimeStamperCertificate) { return $false }
         $chain = $null
         try {
-            $bytes = [IO.File]::ReadAllBytes($Path)
+            $source = [IO.File]::OpenRead($Path); try { $copy = New-Object IO.MemoryStream; $source.CopyTo($copy); $bytes = $copy.ToArray() } finally { $source.Dispose() }
             if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) { return $false }
             $text = [Text.Encoding]::UTF8.GetString($bytes)
             $marker = '# SIG # Begin signature block'
@@ -192,7 +192,7 @@ $script:PraOrdinal = [StringComparison]::Ordinal
 $script:PraRawMemoryClock = $null
 $script:PraRawMemoryText = ''
 $script:PraRawCulture = [Globalization.CultureInfo]::InvariantCulture
-$script:PraRawEscape = [regex]'[_\x00-\x1f\x7f-\x9f\uD800-\uDFFF￾￿]'
+$script:PraRawEscape = [regex]'[_\x00-\x1f\x7f-\x9f\uD800-\uDFFF\uFFFE\uFFFF]'
 $script:PraRawUnescape = [regex]'_x([0-9a-fA-F]{4})_'
 # Closed vocabularies of the codec. On .NET with ICU every culture-sensitive comparison (the PowerShell comparison operators, switch, ...) ignores
 # zero-weight characters, so "Binary<U+0001>" would equal "Binary". Wire and JSON values are therefore compared with explicit ORDINAL comparers only:
@@ -559,12 +559,14 @@ function Write-PraRawProgress {
 function Write-PraRawCapture {
     <# .SYNOPSIS
     Creates an exclusive CLIXML stream in the caller's already-private directory. Never overwrites.
+    With -Protection (Storage.Protect on) the stream is built in memory and written as a protected envelope: the clear file is never on disk.
     #>
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions','',Justification='Mandatory immutable backup artifact; target mutation and private-directory approval belong to the caller.')]
     [CmdletBinding()]
     param([Parameter(Mandatory)]$Context,[Parameter(Mandatory)][string]$LiteralPath,
-        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Snapshots)
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Snapshots, $Protection = $null)
     if ($Snapshots.Count -eq 0) { throw 'Raw: empty snapshot sequence.' }
+    $protect = ($null -ne $Protection -and -not [string]::Equals([string]$Protection.Mode, 'Off', [StringComparison]::Ordinal))
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($snapshot in $Snapshots) {
         Assert-PraRawSnapshot $snapshot
@@ -572,7 +574,8 @@ function Write-PraRawCapture {
     }
     $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LiteralPath)
     if (-not [IO.Directory]::Exists([IO.Path]::GetDirectoryName($path))) { throw 'Raw: private parent directory must already exist.' }
-    $stream = [IO.FileStream]::new($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None,65536)
+    if ($protect -and [IO.File]::Exists($path)) { throw 'Raw: the capture file already exists.' }
+    $stream = if ($protect) { [IO.MemoryStream]::new() } else { [IO.FileStream]::new($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None,65536) }
     $writer = $null
     try {
         $settings = [Xml.XmlWriterSettings]::new(); $settings.Encoding = [Text.UTF8Encoding]::new($true)
@@ -605,7 +608,8 @@ function Write-PraRawCapture {
             $writer.Flush()
             Write-PraRawProgress $Context $snapshot $stream.Position 'WRITE END'
         }
-        $writer.WriteEndElement(); $writer.WriteEndDocument(); $writer.Flush(); $stream.Flush($true)
+        $writer.WriteEndElement(); $writer.WriteEndDocument(); $writer.Flush()
+        if ($protect) { Write-PraProtectedFile -Path $path -Stream $stream -Protection $Protection } else { $stream.Flush($true) }
     } finally {
         try { if ($null -ne $writer) { $writer.Dispose() } } finally { $stream.Dispose() }
     }
@@ -985,6 +989,9 @@ function Test-PraRawCapture {
     }
     $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LiteralPath)
     $stream = [IO.FileStream]::new($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,65536)
+    $signature = New-Object byte[] 7
+    $isProtected = ($stream.Read($signature,0,7) -eq 7 -and [string]::Equals([Text.Encoding]::ASCII.GetString($signature), 'PRAPROT', [StringComparison]::Ordinal))
+    if ($isProtected) { $stream.Dispose(); $stream = Open-PraContentStream -Path $path } else { [void]$stream.Seek(0,[IO.SeekOrigin]::Begin) }
     $reader = $null
     try {
         $settings = [Xml.XmlReaderSettings]::new(); $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit

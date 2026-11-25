@@ -4,7 +4,7 @@
     mailboxes (Exchange Online) when the on-premises Exchange servers are lost, and rolls back later.
 
 .DESCRIPTION
-    Four actions, all driven by config\PraRemoteMailbox.config.psd1:
+    Five actions, all driven by config\PraRemoteMailbox.config.psd1:
 
       Convert   On-premises mailbox -> remote mailbox. AD attributes are rewritten (backup first),
                 users are added to the licence group, Entra Connect synchronises, then the tool waits
@@ -14,6 +14,8 @@
       Finalize  Last step of a Recover done on two servers: applies, on the AD server, the Finalize
                 package produced by the cloud phase.
       Check     Read-only Exchange Online check (mailbox provisioned / deprovisioned / retention).
+      Cleanup   Lists what the tool left behind (finished batches, old logs, transcripts, reports, Preview folders, temporary files of the Exchange Online child);
+                -Mode Apply deletes it after you type the word CLEANUP. Never automatic. Cleanup.OlderThanDays sets the age.
 
     Every run starts in Preview: the tool reads, plans and shows the changes, and writes nothing.
     -Mode Apply performs the changes, after one confirmation (or none with -Force). A complete,
@@ -24,7 +26,7 @@
     servers (Phase AD, then Phase Cloud with a copy of the batch folder).
 
 .PARAMETER Action
-    Convert, Recover, Finalize or Check. The value is case-insensitive (convert, CONVERT); the entry script
+    Convert, Recover, Finalize, Check or Cleanup. The value is case-insensitive (convert, CONVERT); the entry script
     rewrites it to its official spelling right after the parameters are bound.
 
 .PARAMETER Mode
@@ -113,9 +115,13 @@
     At a console the tool asks for it (nothing is shown, nothing is stored). It is never written to a log, a report or a file. Both servers must use the same passphrase.
     Example: $secret = Read-Host -AsSecureString; .\Invoke-PraRemoteMailbox.ps1 -Action Finalize -Batch .\package.zip -AuthPassphrase $secret
 
+.PARAMETER ProtectPassphrase
+    Only with Storage.Protect = Passphrase and no Storage.KeyFile: the passphrase that protects the backups, proofs, phase data and transfer packages (and opens the ones already protected), as a SecureString, for an unattended run.
+    At a console the tool asks for it (twice when files are written; nothing is shown, nothing is stored). It is never written to a log, a report or a file. Losing the passphrase means losing the files it protects.
+
 .PARAMETER NewAuthKeyFile
-    Creates the key file of the shared secret (Transfer.KeyFile) at this path and ends: 32 random bytes as base64 text, in a new file that only this account, SYSTEM and Administrators can read. It never overwrites a file.
-    Copy the file to the other server by a channel you trust and give it the same rights there. No -Action is needed.
+    Creates a key file at this path and ends: 32 random bytes as base64 text, in a new file that only this account, SYSTEM and Administrators can read. It never overwrites a file. The file is the key of the shared secret
+    (Transfer.KeyFile) or the key of the protection of the files at rest (Storage.KeyFile). Copy the file to the other server by a channel you trust and give it the same rights there. No -Action is needed.
     Example: .\Invoke-PraRemoteMailbox.ps1 -NewAuthKeyFile D:\PRA\keys\pra.key
 
 .PARAMETER Force
@@ -194,7 +200,7 @@
 #Requires -Version 7.6
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'High', DefaultParameterSetName = 'Run')]
 param(
-    [Parameter(ParameterSetName = 'Run')][ValidateSet('Convert','Recover','Finalize','Check')][string]$Action,
+    [Parameter(ParameterSetName = 'Run')][ValidateSet('Convert','Recover','Finalize','Check','Cleanup')][string]$Action,
     [Parameter(ParameterSetName = 'Run')][ValidateSet('Preview','Apply')][string]$Mode = 'Preview',
     [Parameter(ParameterSetName = 'Run')][ValidateSet('Both','AD','Cloud')][string]$Phase,
     [Parameter(ParameterSetName = 'Run')][string]$Batch,
@@ -212,6 +218,7 @@ param(
     [Parameter(ParameterSetName = 'Run')][string]$IgnoreProof,
     [Parameter(ParameterSetName = 'Run')][string]$ExpectedFingerprint,
     [Parameter(ParameterSetName = 'Run')][securestring]$AuthPassphrase,
+    [Parameter(ParameterSetName = 'Run')][securestring]$ProtectPassphrase,
     [Parameter(ParameterSetName = 'Run')][string]$NewAuthKeyFile,
     [Parameter(ParameterSetName = 'Run')][switch]$Force,
     [Parameter(ParameterSetName = 'Run')][switch]$Once,
@@ -272,7 +279,7 @@ $ProgressPreference = 'SilentlyContinue'
         if ($null -eq $Signature.SignerCertificate -or -not [string]::Equals([string]$Signature.SignerCertificate.Thumbprint, $Thumbprint, [StringComparison]::Ordinal) -or $null -eq $Signature.TimeStamperCertificate) { return $false }
         $chain = $null
         try {
-            $bytes = [IO.File]::ReadAllBytes($Path)
+            $source = [IO.File]::OpenRead($Path); try { $copy = New-Object IO.MemoryStream; $source.CopyTo($copy); $bytes = $copy.ToArray() } finally { $source.Dispose() }
             if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) { return $false }
             $text = [Text.Encoding]::UTF8.GetString($bytes)
             $marker = '# SIG # Begin signature block'
@@ -400,13 +407,13 @@ if ($NewAuthKeyFile) {
     try {
         Import-Module (Join-Path $PSScriptRoot 'PraRemoteMailbox.psd1') -Force -ErrorAction Stop
         $created = New-PraAuthKeyFile -Path $NewAuthKeyFile
-        Write-Host ('Key file created: {0}. Copy it to the other server by a channel you trust, give it the same rights there, and set Transfer.KeyFile to its path in the configuration file of each server.' -f $created)
+        Write-Host ('Key file created: {0}. Set Transfer.KeyFile (shared secret) or Storage.KeyFile (protection of the files at rest, Storage.Protect = Passphrase) to its path in the configuration file. Copy it to the other server by a channel you trust and give it the same rights there; keep another copy in a safe place: losing a key file that protects files means losing those files.' -f $created)
         exit 0
     }
     catch { Write-Error ('The key file was not created: {0}' -f $_.Exception.Message) -ErrorAction Continue; exit 1 }
 }
 if (-not $Action -and -not $Gui) {
-    Write-Error -ErrorAction Continue -Message ('-Action is missing: nothing was done. Give the task: -Action Convert, Recover, Finalize or Check (Preview is the default mode). Example: .\Invoke-PraRemoteMailbox.ps1 -Action Convert -Mode Preview. For the window: -Gui. Help: Get-Help .\Invoke-PraRemoteMailbox.ps1 -Full.')
+    Write-Error -ErrorAction Continue -Message ('-Action is missing: nothing was done. Give the task: -Action Convert, Recover, Finalize, Check or Cleanup (Preview is the default mode). Example: .\Invoke-PraRemoteMailbox.ps1 -Action Convert -Mode Preview. For the window: -Gui. Help: Get-Help .\Invoke-PraRemoteMailbox.ps1 -Full.')
     exit 1
 }
 if ($Gui) {
@@ -615,14 +622,7 @@ function Get-PraJsonHeader {
     #>
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string[]]$Name)
     $head = ''
-    try {
-        $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
-        try {
-            $buffer = New-Object 'byte[]' 8192
-            $count = $stream.Read($buffer, 0, $buffer.Length)
-            $head = [Text.Encoding]::UTF8.GetString($buffer, 0, $count).TrimStart([char]0xFEFF)
-        } finally { $stream.Dispose() }
-    } catch { $head = '' }
+    try { $head = Read-PraFileHead -Path $Path } catch { $head = '' }
     $values = New-Object 'Collections.Generic.Dictionary[string,string]' ([StringComparer]::Ordinal)
     $open = [regex]::Match($head, '\A\s*\{')
     if ($open.Success) {
@@ -639,7 +639,7 @@ function Get-PraJsonHeader {
     }
     $header = [ordered]@{}
     foreach ($field in $Name) {
-        if (-not $values.ContainsKey($field)) { return ([IO.File]::ReadAllText($Path) | ConvertFrom-PraJson) }
+        if (-not $values.ContainsKey($field)) { return (Read-PraFileText -Path $Path | ConvertFrom-PraJson) }
         $header[$field] = $values[$field]
     }
     return [pscustomobject]$header
@@ -686,7 +686,7 @@ function Get-PraBatchFile {
     $found = New-Object 'Collections.Generic.List[string]'
     foreach ($folder in $folders) {
         foreach ($file in @(Get-ChildItem -LiteralPath $folder.FullName -File -Filter '*.json' -ErrorAction Stop | Where-Object { -not (Test-PraBatchSideFile $_.Name) })) {
-            try { $operation = [string](Get-PraJsonHeader $file.FullName @('Operation')).Operation } catch { continue }
+            try { $operation = [string](Get-PraJsonHeader $file.FullName @('Operation')).Operation } catch { if (([string]$_.FullyQualifiedErrorId).StartsWith('PraProtected', [StringComparison]::Ordinal)) { throw }; continue }
             # In a Finalize package only the manifest counts (the other JSON files are copies of the source batches).
             if ((Test-PraOrdinalIn $operation $Operations) -and (($folder.Name -match '^Batch-' -and -not (Test-PraOrdinalEqual $operation 'RecoverFinalize')) -or ((Test-PraOrdinalEqual $operation 'RecoverFinalize') -and $folder.Name -match '^Finalize-'))) { $found.Add($file.FullName) }
         }
@@ -805,7 +805,7 @@ function Save-PraFinalizePackage {
     }
     $runIdentity = Get-PraRunIdentity -Context $context
     foreach ($identityKey in @($runIdentity.Keys)) { $manifest[[string]$identityKey] = [string]$runIdentity[$identityKey] }
-    Write-PraImmutableFile $path ($manifest | ConvertTo-Json -Depth 20)
+    Write-PraImmutableFile $path ($manifest | ConvertTo-Json -Depth 20) -Protect
     Write-PraImmutableFile ($path + '.sha256') (Get-PraHash $path)
     $context.StateFiles.Add($path)
     foreach ($row in $Rows) { $row.RestoreDeferred = $true; $row.FinalStatus = 'Pending'; $row.Detail += ' | Finalize required on the AD server' }
@@ -821,7 +821,7 @@ function Get-PraFinalizeInput {
     <# Reads and checks a Finalize package; returns the objects it authorises to restore. #>
     $path = Get-PraBatchFile -Value $Batch -Operations @('RecoverFinalize')
     $context.CurrentOperation = 'Read-FinalizePackage'
-    $manifest = Get-Content -LiteralPath $path -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-PraJson
+    $manifest = Read-PraFileText -Path $path | ConvertFrom-PraJson
     if ((Get-PraValue $manifest 'SchemaVersion' 0) -ne 2 -or -not (Test-PraOrdinalEqual $manifest.Operation 'RecoverFinalize') -or -not (Test-PraOrdinalIgnoreCaseEqual $manifest.Environment $context.Config.Environment)) { throw 'Finalize package of another version or Environment: nothing restored.' }
     if (-not (Test-PraOrdinalIgnoreCaseEqual (Get-Content -LiteralPath ($path + '.sha256') -Raw -ErrorAction Stop).Trim() (Get-PraHash $path))) { throw 'Finalize package: SHA-256 mismatch.' }
     foreach ($property in @('SourceBackupFile','StateFile')) {
@@ -867,8 +867,9 @@ function Format-PraByteSize {
 }
 
 function Test-PraRunCanPrompt {
-    <# True when a person can type an answer in this run: no -Force, a host with a user, an input that is not redirected, no -NonInteractive on the command line of the process. #>
-    if ($Force) { return $false }
+    <# True when a person can type an answer in this run: no -Force (unless -IgnoreForce), a host with a user, an input that is not redirected, no -NonInteractive on the command line of the process. #>
+    param([switch]$IgnoreForce)
+    if ($Force -and -not $IgnoreForce) { return $false }
     $state = Get-PraRunHostState
     foreach ($argument in $state.CommandLine) { if ($argument -match '(?i)\A(--?|/|[–—])noni') { return $false } }
     return ([bool]$state.UserInteractive -and -not [bool]$state.InputRedirected)
@@ -903,6 +904,71 @@ function Get-PraAuthKey {
         if ($typed.Length) { $script:AuthKey = [pscustomobject]@{ KeyFile = ''; Passphrase = $typed }; return $script:AuthKey }
     }
     return $null
+}
+
+function Invoke-PraCleanupAction {
+    <#
+    .SYNOPSIS
+        -Action Cleanup: lists what the tool left behind (finished batches, old logs, transcripts, reports, effective configurations, Preview folders, temporary files of the Exchange Online child) and, with -Mode Apply and the typed word, deletes it.
+    #>
+    $days = [int]$context.Config.Cleanup.OlderThanDays
+    $found = Get-PraCleanupCandidate -Config $context.Config -OlderThanDays $days -ExcludePath @([string]$context.LogFile, [string]$context.TranscriptPath)
+    foreach ($note in @($found.Notes)) { Write-PraItem -Context $context -Status Warn -Text $note }
+    $apply = [bool]$context.AllowMutation
+    if (-not @($found.Items).Count) {
+        Write-PraItem -Context $context -Status Ok -Icon Batch -Text ('Nothing to clean up: no finished batch, log, report or leftover older than {0} day(s) (Cleanup.OlderThanDays) was found.' -f $days)
+    }
+    else {
+        Write-PraItem -Context $context -Status Info -Icon Batch -Text ('{0} item(s) can be deleted, {1} in all (older than {2} day(s), Cleanup.OlderThanDays; a Preview folder and a temporary file of the Exchange Online child: 24 hours):' -f @($found.Items).Count, (Format-PraCleanupSize $found.TotalBytes), $days)
+        Write-PraLog -Context $context -Level Sub -Message ('{0,-16} {1,8} {2,11}  {3}  [{4}]' -f 'Kind', 'Age (d)', 'Size', 'Path', 'Reason')
+        $shown = 0
+        foreach ($item in @($found.Items)) {
+            $shown++
+            if ($shown -gt 200) { Write-PraLog -Context $context -Level Debug -Message ('{0,-16} {1,8} {2,11}  {3}  [{4}]' -f $item.Kind, $item.AgeDays.ToString('0.0', [Globalization.CultureInfo]::InvariantCulture), (Format-PraCleanupSize $item.SizeBytes), (ConvertTo-PraSafeText ([string]$item.Path)), $item.Reason); continue }
+            Write-PraLog -Context $context -Level Sub -Message ('{0,-16} {1,8} {2,11}  {3}  [{4}]' -f $item.Kind, $item.AgeDays.ToString('0.0', [Globalization.CultureInfo]::InvariantCulture), (Format-PraCleanupSize $item.SizeBytes), (ConvertTo-PraSafeText ([string]$item.Path)), $item.Reason)
+        }
+        if ($shown -gt 200) { Write-PraLog -Context $context -Level Sub -Message ('... and {0} more (all of them are in the log file)' -f ($shown - 200)) }
+        Write-PraItem -Context $context -Status Info -Icon Batch -Text ('Total: {0} item(s), {1}.' -f @($found.Items).Count, (Format-PraCleanupSize $found.TotalBytes))
+    }
+    $keptBatches = @($found.Kept | Where-Object { $_.Path -match '[\\/](Batch|Finalize)-[0-9a-fA-F]{32}\z' })
+    if ($keptBatches.Count) {
+        Write-PraItem -Context $context -Status Info -Icon Batch -Text ('{0} batch folder(s) stay: a batch is listed only when it is finished (rolled back and verified, or nothing was written to Active Directory) and old enough. The reasons are in the log.' -f $keptBatches.Count)
+        foreach ($item in $keptBatches) { Write-PraLog -Context $context -Level Detail -Message ('Cleanup kept | {0} | {1}' -f (ConvertTo-PraSafeText ([string]$item.Path)), $item.Reason) }
+    }
+    if (-not $apply) {
+        if (@($found.Items).Count) { $context.NextSteps = @('Nothing was deleted. To delete the items listed above, run the same command with -Mode Apply: it asks you to type the word CLEANUP first.', (Get-PraCommandLine -ActionName 'Cleanup' -ModeName 'Apply')) }
+        return
+    }
+    if (-not @($found.Items).Count) { return }
+    $word = ''
+    if (Test-PraRunCanPrompt -IgnoreForce) { $word = [string](Read-Host -Prompt ('Type {0} to delete the {1} item(s) listed above (anything else deletes nothing)' -f 'CLEANUP', @($found.Items).Count)) }
+    else { Write-PraItem -Context $context -Status Warn -Text 'This run cannot ask for the typed word (no console, redirected input or -NonInteractive; -Force does not replace it): nothing was deleted. Run the command in an interactive console.' }
+    if (-not (Test-PraOrdinalIgnoreCaseEqual $word.Trim() 'CLEANUP')) {
+        $context.NoChangeMade = $true
+        if ($word) { Write-PraItem -Context $context -Status Warn -Text 'The word typed is not CLEANUP: nothing was deleted.' }
+        $context.NextSteps = @('Nothing was deleted. To delete the items listed above, run the command again and type the word CLEANUP when asked:', (Get-PraCommandLine -ActionName 'Cleanup' -ModeName 'Apply'))
+        return
+    }
+    Write-PraApplyStarted -Context $context
+    $context.ChangesStarted = $true
+    $outcome = Invoke-PraCleanup -Config $context.Config -Item @($found.Items) -ConfirmationWord $word -OlderThanDays $days -ExcludePath @([string]$context.LogFile, [string]$context.TranscriptPath) -Context $context
+    Write-PraItem -Context $context -Status Ok -Icon Batch -Text ('{0} item(s) deleted.' -f @($outcome.Deleted).Count)
+    if (@($outcome.Skipped).Count) { Write-PraItem -Context $context -Status Warn -Text ('{0} item(s) were left: they are no longer candidates (changed since the list was made).' -f @($outcome.Skipped).Count) }
+    if (@($outcome.Failed).Count) { Write-PraItem -Context $context -Status Warn -Text ('{0} item(s) could not be deleted (in use or no right): {1}.' -f @($outcome.Failed).Count, ((@($outcome.Failed | Select-Object -First 3) | ForEach-Object { ConvertTo-PraSafeText ([string]$_) }) -join '; ')) }
+}
+
+function Get-PraProtectPassphrase {
+    <# The typed passphrase of the protection of the files at rest: asked once per run at a console (twice when this run writes files). $null when nobody can type it, or when the two entries differ. #>
+    param([switch]$ForWriting)
+    if ($script:ProtectPrompted -or -not (Test-PraRunCanPrompt)) { return $null }
+    $script:ProtectPrompted = $true
+    $typed = Read-Host -AsSecureString -Prompt 'Passphrase that protects the backups, proofs and packages (not shown, not stored)'
+    if (-not $typed.Length) { return $null }
+    if ($ForWriting) {
+        $again = Read-Host -AsSecureString -Prompt 'Type it again to be sure'
+        if (-not (Test-PraAuthPassphraseEqual $typed $again)) { Write-PraItem -Context $context -Status Warn -Text 'The two passphrases are not the same: no passphrase was set for this run.'; return $null }
+    }
+    return $typed
 }
 
 function Write-PraAuthFile {
@@ -1608,7 +1674,7 @@ function Get-PraPartialSourceProof {
        A State file that cannot be read, or that fails its checks (missing or wrong .sha256, damaged content), gives Unusable = $true with the Reason: the caller falls back to the journal. #>
     $path = Join-Path (Split-Path $context.Source.Path -Parent) ('State-' + [string]$context.Source.Data.BatchId + '.json')
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
-    try { $raw = [IO.File]::ReadAllText($path) | ConvertFrom-PraJson } catch { return [pscustomobject]@{ Unusable = $true; Reason = 'the State file cannot be read' } }
+    try { $raw = Read-PraFileText -Path $path | ConvertFrom-PraJson } catch { return [pscustomobject]@{ Unusable = $true; Reason = $(if (([string]$_.FullyQualifiedErrorId).StartsWith('PraProtected', [StringComparison]::Ordinal)) { [string]$_.Exception.Message } else { 'the State file cannot be read' }) } }
     if ($null -eq $raw -or $null -eq (Get-PraValue $raw 'Kind' $null)) { return [pscustomobject]@{ Unusable = $true; Reason = 'the State file is not an AD proof' } }
     if ((Get-PraValue $raw 'Partial' $false) -ne $true) { return $null }
     try { return (Import-PraProof $context $path $context.Source 'Convert') }
@@ -1794,6 +1860,7 @@ function Get-PraSkipReason {
 # =================================================================================================
 $script:ConfigPathBound = $PSBoundParameters.ContainsKey('ConfigPath')
 $script:AuthKey = $null
+$script:ProtectPrompted = $false
 $script:ImportAuth = ''
 $script:AuthPrompted = $false
 $script:FromWindow = -not [string]::IsNullOrEmpty($env:PRA_EVENT_FILE)
@@ -1827,6 +1894,7 @@ try {
     $context.Config = Import-PraConfiguration -Path $ConfigPath -Root $PSScriptRoot -ScopeOverride $targetOverride -DeferScopeCheck
     $config = $context.Config
     $context.BackupFolder = $config.Storage.BackupFolder
+    Enable-PraProtection (New-PraProtection -Mode ([string]$config.Storage.Protect) -CertificateThumbprint ([string]$config.Storage.CertificateThumbprint) -KeyFile ([string]$config.Storage.KeyFile) -Passphrase $ProtectPassphrase -PassphraseProvider { param($ForWriting) Get-PraProtectPassphrase -ForWriting:$ForWriting })
     $context.LogFolder = $config.Logging.Folder
     $context.ReportFolder = $config.Report.Folder
     $context.NoReport = -not $config.Report.Enabled
@@ -1870,7 +1938,8 @@ try {
     $actionText = $Action
     if ((Test-PraOrdinalIn $Action @('Convert','Recover') -IgnoreCase)) { $actionText += " $dot phase $effectivePhase" }
     if ((Test-PraOrdinalIgnoreCaseEqual $Action 'Check')) { $actionText += " $dot expect $Expect" }
-    $scopeText = if ($Identity) { "one object: $Identity" }
+    $scopeText = if ((Test-PraOrdinalIgnoreCaseEqual $Action 'Cleanup')) { "finished batches, logs and reports older than $($config.Cleanup.OlderThanDays) day(s)" }
+        elseif ($Identity) { "one object: $Identity" }
         elseif ($Batch) { "batch $Batch" + $(if ((-not (Test-PraOrdinalIgnoreCaseEqual $Scope 'All'))) { " $dot $Scope" } else { '' }) }
         else {
             $s = $config.Scope
@@ -1958,6 +2027,7 @@ try {
         }
         'Finalize' { @('Loading the Finalize package','Active Directory connection','Planned restore','Backup and Active Directory changes') + $(if ($replicate) { @('Active Directory replication') } else { @() }) + @('Entra Connect synchronisation') }
         'Check' { @('Objects to check','Exchange Online checks') }
+        'Cleanup' { @('Items to clean up') }
     }
     $context.StepTotal = @($steps).Count
     # The whole ordered list of steps is announced once, for the window (ids are 's' + the position, as in the step and item events).
@@ -1968,6 +2038,23 @@ try {
     $context.CurrentOperation = 'Check-Options'
     foreach ($forbidden in $config.Storage.ForbiddenBackupRoots) {
         if ($context.AllowMutation -and ($context.BackupFolder.TrimEnd('\') + '\').StartsWith($forbidden, [StringComparison]::OrdinalIgnoreCase)) { throw "Backup folder on a forbidden volume (Storage.ForbiddenBackupRoots): $forbidden" }
+    }
+    # Protection of the files at rest: the Preview and the Check say which mode this run uses; an Apply stops before it writes anything when the key is not there.
+    if (Test-PraProtectionOn) {
+        $protectionLabel = Get-PraProtectionLabel
+        Write-PraItem -Context $context -Status Info -Icon Config -Text ('Protection of the files at rest is on ({0}): the backups, the AD proof, the phase data and the transfer packages written by this run are encrypted (AES-256-GCM); the files already there are read as they are. Losing the key means losing those files: keep a copy of it away from the backups.' -f $protectionLabel)
+        if (-not (Test-PraOrdinalIgnoreCaseEqual $Action 'Cleanup')) {
+            $protectionReady = Test-PraProtectionKey -ForWriting:$context.AllowMutation
+            if (-not $protectionReady.Ready) {
+                if ($context.AllowMutation) {
+                    $typedPhase = if ($Phase) { $Phase } else { '' }
+                    $context.NextSteps = @('Fix the key named above, then start the same command again:', (Get-PraCommandLine -ActionName $Action -PhaseName $typedPhase -ModeName $effectiveMode -BatchId $(if ($Batch) { $Batch } else { '' }) -KeepFilters))
+                    $context.NextOnFailure = $true; $context.NoChangeMade = $true
+                    throw ([string]$protectionReady.Reason + ' Nothing was written.')
+                }
+                Write-PraItem -Context $context -Status Warn -Text ('{0} An Apply of this run would stop before it writes anything.' -f $protectionReady.Reason)
+            }
+        }
     }
     # Folder exposure (read only), then the Inbox folder of an Apply (created private when it is missing), then what this run will use.
     $baseFiles = @(if ($BaseConfigPath) { Resolve-PraPath $BaseConfigPath 'BaseConfigPath' $PSScriptRoot })
@@ -2045,7 +2132,11 @@ try {
     # ---------------------------------------------------------------------------------------------
     # FINALIZE - AD server, after the cloud phase of a Recover.
     # ---------------------------------------------------------------------------------------------
-    if ((Test-PraOrdinalIgnoreCaseEqual $Action 'Finalize')) {
+    if ((Test-PraOrdinalIgnoreCaseEqual $Action 'Cleanup')) {
+        Write-PraStep -Context $context -Title 'Items to clean up' -Icon Batch
+        Invoke-PraCleanupAction
+    }
+    elseif ((Test-PraOrdinalIgnoreCaseEqual $Action 'Finalize')) {
         Write-PraStep -Context $context -Title 'Loading the Finalize package' -Icon Batch
         $finalizeEntries = @(Get-PraFinalizeInput)
         Send-PraPlanCount $finalizeEntries.Count
@@ -2726,6 +2817,7 @@ finally {
     # What a failed run proposes when no step set a more specific next step.
     try { $context.FallbackNext = @(Get-PraFallbackNext) }
     catch { $context.FallbackNext = @('Fix the problem named above, then run the same command again with the same options.') }
+    Disable-PraProtection
     $result = Complete-PraRun -Context $context
     # A run whose pipeline was stopped gives its exit code to the process only through the host.
     if ($interrupted -and (Test-PraOwnEntryProcess)) { try { $Host.SetShouldExit([int]$result.ExitCode) } catch { $null = $_ } }

@@ -62,7 +62,7 @@ $ErrorActionPreference = 'Stop'
         if ($null -eq $Signature.SignerCertificate -or -not [string]::Equals([string]$Signature.SignerCertificate.Thumbprint, $Thumbprint, [StringComparison]::Ordinal) -or $null -eq $Signature.TimeStamperCertificate) { return $false }
         $chain = $null
         try {
-            $bytes = [IO.File]::ReadAllBytes($Path)
+            $source = [IO.File]::OpenRead($Path); try { $copy = New-Object IO.MemoryStream; $source.CopyTo($copy); $bytes = $copy.ToArray() } finally { $source.Dispose() }
             if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) { return $false }
             $text = [Text.Encoding]::UTF8.GetString($bytes)
             $marker = '# SIG # Begin signature block'
@@ -378,7 +378,7 @@ function Get-PraGuiBatchCore {
     $core = [pscustomobject]@{ Stamp=$stamp; Operation='?'; BatchId=''; Error=''; Data=$null; Schema=0; Problem=$null }
     # An answer about the content is kept; a failure to read the file (a lock, a sharing violation, a missing right) is not: the next refresh reads it again.
     try {
-        try { $text = [IO.File]::ReadAllText($Path) } catch { $core.Error = $_.Exception.Message; return $core }
+        try { $text = Read-PraFileText -Path $Path } catch { $core.Error = $_.Exception.Message; return $core }
         $data = $text | ConvertFrom-PraJson
         $core.Operation = [string](Get-PraGuiValue $data 'Operation' '?')
         $core.BatchId = [string](Get-PraGuiValue $data 'BatchId' ((Split-Path (Split-Path $Path -Parent) -Leaf) -replace '^(Batch|Finalize)-',''))
@@ -466,6 +466,11 @@ function Read-PraGuiState {
     $state = [pscustomobject]@{ Root=$Root; ConfigPath=$ConfigPath; Config=$null; ConfigError=''; Batches=@(); OtherEnvironment=@(); BatchError='' }
     try { $state.Config = Import-PraConfiguration -Path $ConfigPath -Root $Root -ScopeOverride $ScopeOverride -DeferScopeCheck }
     catch { $state.ConfigError=$_.Exception.Message; return $state }
+    try {
+        $storage = $state.Config.Storage
+        Enable-PraProtection (New-PraProtection -Mode ([string](Get-PraGuiValue $storage 'Protect' 'Off')) -CertificateThumbprint ([string](Get-PraGuiValue $storage 'CertificateThumbprint' '')) -KeyFile ([string](Get-PraGuiValue $storage 'KeyFile' '')))
+    }
+    catch { Write-Verbose $_.Exception.Message }
     $folder = [string]$state.Config.Storage.BackupFolder
     if (-not (Test-Path -LiteralPath $folder)) { $state.BatchError='Backup folder not present yet: '+$folder; return $state }
     try {
@@ -549,7 +554,7 @@ function Get-PraGuiGuard {
         }
         if ((Test-GuiOrdinalIn $Request.Action @('Convert','Recover') -IgnoreCase) -and (Test-GuiOrdinal $Request.Phase 'Cloud' -IgnoreCase)) {
             $proofPath = Join-Path $batch.Folder ('State-'+$batch.Data.BatchId+'.json')
-            $proof = [IO.File]::ReadAllText($proofPath) | ConvertFrom-PraJson
+            $proof = Read-PraFileText -Path $proofPath | ConvertFrom-PraJson
             if (-not (Test-GuiOrdinal (Get-PraGuiValue $proof 'Kind' '') 'ADVerified') -or -not (Test-GuiOrdinal (Get-PraGuiValue $proof 'Operation' '') $Request.Action) -or
                 -not (Test-GuiOrdinal (Get-PraGuiValue $proof 'Environment' '') $state.Config.Environment -IgnoreCase) -or
                 -not (Test-GuiOrdinal (ConvertTo-PraGuiHash ([IO.File]::ReadAllText($proofPath+'.sha256'))) (Get-PraGuiFileHash $proofPath) -IgnoreCase)) { throw 'Missing, invalid or mismatched AD proof.' }
@@ -1700,7 +1705,7 @@ function Get-PraGuiPartialText {
     param([string]$ProofPath)
     try {
         if (-not (Test-Path -LiteralPath $ProofPath -PathType Leaf)) { return '' }
-        $proof=[IO.File]::ReadAllText($ProofPath) | ConvertFrom-PraJson
+        $proof=Read-PraFileText -Path $ProofPath | ConvertFrom-PraJson
         if ((Get-PraGuiValue $proof 'Partial' $false) -ne $true) { return '' }
         return 'Partial: {0} of {1} converted' -f @(Get-PraGuiValue $proof 'Records' @()).Count,(Get-PraGuiValue $proof 'PlannedCount' '?')
     } catch { return '' }
@@ -1726,7 +1731,7 @@ function Read-PraGuiPhaseHeader {
                 } finally { $stream.Dispose() }
                 $token=([IO.File]::ReadAllText($sidecar).Trim() -split '\s+')[0]
                 if (Test-GuiOrdinal $token $digest -IgnoreCase) {
-                    $text=[Text.Encoding]::UTF8.GetString($buffer,0,$read).TrimStart([char]0xFEFF)
+                    $text=if (Test-PraProtectedFile -Path $Path) { $clearHead=Read-PraFileHead -Path $Path -Length 65536; $read=$(if ($clearHead.Length -lt 65536) { 0 } else { $buffer.Length }); $clearHead } else { [Text.Encoding]::UTF8.GetString($buffer,0,$read).TrimStart([char]0xFEFF) }
                     $cut=$text.IndexOf(',"Omitted":',[StringComparison]::Ordinal)
                     if ($cut -lt 0) { $cut=$text.IndexOf(',"Objects":',[StringComparison]::Ordinal) }
                     $json=if ($cut -gt 0) { $text.Substring(0,$cut)+'}' } elseif ($read -lt $buffer.Length) { $text } else { '' }

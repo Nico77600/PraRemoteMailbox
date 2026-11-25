@@ -178,6 +178,17 @@ function Get-GateSha {
     try { ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-','').ToLowerInvariant() }
     finally { $stream.Dispose(); $sha.Dispose() }
 }
+function Test-GateProtected {
+    param([string]$Path)
+    $stream = [IO.File]::OpenRead($Path)
+    try { $bytes = New-Object byte[] 7; $read = $stream.Read($bytes, 0, 7); return ($read -eq 7 -and [Text.Encoding]::ASCII.GetString($bytes) -ceq 'PRAPROT') } finally { $stream.Dispose() }
+}
+function Get-GateClearLength {
+    param([string]$Path)
+    if (-not (Test-GateProtected $Path)) { return (Get-Item -LiteralPath $Path).Length }
+    $stream = Open-PraContentStream -Path $Path
+    try { return $stream.Length } finally { $stream.Dispose() }
+}
 function Assert-GateBackupBarrier {
     if ($global:PraGateAd.ContainsKey('RequireProductReadbacks') -and $global:PraGateAd.RequireProductReadbacks) {
         if ($global:PraGate.Counters.Readbacks -lt 1 -or @($global:PraGateAd.ExpectedGuids | Where-Object { $_ -notin $global:PraGate.Counters.ReadbackIds }).Count) { throw 'GATE: product has not reread all target backups before mutation.' }
@@ -187,7 +198,7 @@ function Assert-GateBackupBarrier {
     if (-not $files.Count) { throw 'GATE: mutation before backup.' }
     $verified = $false
     foreach ($file in $files) {
-        $json = [IO.File]::ReadAllText($file.FullName) | ConvertFrom-Json -DateKind String
+        $json = $(if (Test-GateProtected $file.FullName) { Read-PraFileText -Path $file.FullName } else { [IO.File]::ReadAllText($file.FullName) }) | ConvertFrom-Json -DateKind String
         if ($json.SchemaVersion -ne 3 -or $json.RawFormat -cne 'PraDataOnlyClixml-v1' -or $json.Operation -notin @('Convert','Recover','Finalize')) { continue }
         $ids = @($json.Records | ForEach-Object { [string]$_.ObjectGuid })
         if (@($global:PraGateAd.ExpectedGuids | Where-Object { $_ -notin $ids }).Count) { continue }
@@ -206,10 +217,10 @@ function Assert-GateBackupBarrier {
         $codec=Get-Module PRA.Backup -All | Select-Object -First 1
         if ($null -eq $codec) { throw 'GATE: real streaming codec module missing.' }
         $checked=& $codec { param($p,$r,$f) Test-PraRawCapture -Context @{LogFile='';VerboseEnabled=$false} -LiteralPath $p -Records $r -RawFormat $f } $rawPath @($json.Records) $json.RawFormat
-        if ($checked.Count -ne $global:PraGateAd.ExpectedGuids.Count -or $checked.Bytes -ne (Get-Item -LiteralPath $rawPath).Length -or $checked.Format -cne 'PraDataOnlyClixml-v1') { throw 'GATE: streaming capture count/bytes/format inconsistent.' }
+        if ($checked.Count -ne $global:PraGateAd.ExpectedGuids.Count -or $checked.Bytes -ne (Get-GateClearLength $rawPath) -or $checked.Format -cne 'PraDataOnlyClixml-v1') { throw 'GATE: streaming capture count/bytes/format inconsistent.' }
         # Only this explicitly bounded gate fixture is imported, never a native user graph.
         if ($checked.Count -gt 13 -or $checked.Bytes -gt 8MB) { throw 'GATE: bounded fixture exceeded.' }
-        $raw=@(Import-Clixml -LiteralPath $rawPath)
+        $raw=@(if (Test-GateProtected $rawPath) { [Management.Automation.PSSerializer]::DeserializeAsList((Read-PraFileText -Path $rawPath)) } else { Import-Clixml -LiteralPath $rawPath })
         if ($raw.Count -ne $global:PraGateAd.ExpectedGuids.Count) { throw 'GATE: not all targets in CLIXML.' }
         foreach ($id in $global:PraGateAd.ExpectedGuids) {
             $record=@($json.Records | Where-Object ObjectGuid -eq $id)
@@ -1092,9 +1103,11 @@ Describe 'Directory internal invariants - synthetic modules only' {
             Mock Write-PraImmutableFile { param($Path,$Text) & $script:GateActualImmutable $Path $Text }
             Mock Get-PraHash { param($Path) & $script:GateActualHash $Path }
             Mock Get-Content { param($LiteralPath) [IO.File]::ReadAllText($LiteralPath) }
+            $script:GateActualRead=(Get-Command Read-PraFileText).ScriptBlock
+            Mock Read-PraFileText { param($Path) & $script:GateActualRead $Path }
             switch ($global:PraGate.Fault) {
                 'Write' { Mock Write-PraImmutableFile { $global:PraGate.Counters.FaultReached++; throw 'SYNTHETIC: write refused' } }
-                'JsonRead' { Mock Get-Content { $global:PraGate.Counters.FaultReached++; throw 'SYNTHETIC: JSON read refused' } -ParameterFilter { $LiteralPath -like '*.json' } }
+                'JsonRead' { Mock Read-PraFileText { $global:PraGate.Counters.FaultReached++; throw 'SYNTHETIC: JSON read refused' } -ParameterFilter { $Path -like '*.json' } }
                 'CliXmlRead' { Mock Get-PraHash { $global:PraGate.Counters.FaultReached++; throw 'SYNTHETIC: CLIXML read refused' } -ParameterFilter { $Path -like '*.clixml' } }
                 'CliXmlDeserialize' { Mock Write-PraRawCapture { param($Context,$LiteralPath,$Snapshots) $global:PraGate.Counters.FaultReached++; [IO.File]::WriteAllText($LiteralPath,'deliberately invalid CLIXML, with a matching SHA') } }
                 'ShaWrite' { Mock Write-PraImmutableFile { $global:PraGate.Counters.FaultReached++; throw 'SYNTHETIC: SHA write refused' } -ParameterFilter { $Path -like '*.sha256' } }
@@ -11144,7 +11157,7 @@ Export-ModuleMember -Function Get-EXOMailbox,Get-EXORecipient,Get-MgUser,Get-MgU
         [string]$context.Issues[0].Message | Should -Match 'The Exchange Online mailbox is not the Microsoft Entra ID account confirmed for this object: user1@gate\.invalid'
         $global:PraGate.CloudRow.CloudStatus | Should -BeExactly 'Error'
     }
-    It 'Cloud.IdentityCheck = Off finds accounts by UPN only, reads nothing in Microsoft Entra ID for the identity, and says so in ONE warning for the run' {
+    It 'Cloud.IdentityCheck = Off finds accounts by UPN only, reads nothing in Microsoft Entra ID for the identity, and says so ONCE for the run' {
         $global:PraGate.CloudContext.Config.Cloud.IdentityCheck = 'oFf'
         $global:PraGate.R7Mailbox = [pscustomobject]@{ RecipientTypeDetails = 'UserMailbox'; EmailAddresses = [string[]]@('SMTP:x@gate.invalid'); ExternalDirectoryObjectId = 'aaaaaaaa-0000-0000-0000-000000000001' }
         $global:PraGate.CloudRows = @((New-R7Row -Upn 'user1@gate.invalid'), (New-R7Row -Upn 'user2@gate.invalid' -Guid 'cd34ef56-0000-4000-8000-0000000000aa'))
@@ -11161,9 +11174,8 @@ Export-ModuleMember -Function Get-EXOMailbox,Get-EXORecipient,Get-MgUser,Get-MgU
         $global:PraGate.R7NeedGraph | Should -BeFalse -Because 'nothing else needs Microsoft Graph in this configuration'
         $context.Issues.Count | Should -Be 0
         @($global:PraGate.CloudRows | Where-Object { $_.CloudStatus -ceq 'Success' }).Count | Should -Be 2
-        $context.Warnings | Should -Be 1 -Because 'an explicit setting that removes a check is a warning, said once'
+        $context.Warnings | Should -Be 0 -Because 'an explicit setting is a notice, not a warning'
         @(Get-PraList $context 'Journey' | Where-Object { $_.Text -match 'Cloud\.IdentityCheck = Off: the Microsoft Entra ID accounts are found by UPN only' }).Count | Should -Be 1
-        $context['WarningList'][0].Message | Should -BeLike '*Cloud.IdentityCheck = Off*'
     }
     It 'a record without any Active Directory identity (a Check given a UPN) is found by UPN with ONE warning that says how to have it confirmed; a write is refused for it' {
         $context = New-GateContext $global:PraGate.Runtime -Mode Preview -Action Check
@@ -12517,7 +12529,7 @@ Export-ModuleMember -Function Get-EXORecipient, Get-EXOMailbox, Get-Mailbox, Get
         }
         $context = $global:PraGate.R10Context
         $context.Issues.Count | Should -Be 0
-        $context.Warnings | Should -Be 2 -Because 'the sign-out and the identity check that this configuration turns off'
+        $context.Warnings | Should -Be 1
         @($context['WarningList'] | Where-Object { $_.Message -like '*sign-out*' -or $_.Message -like '*SYNTHETIC sign-out refused*' }).Count | Should -Be 1
         @($global:PraGate.R10Rows | Where-Object { $_.CloudStatus -ceq 'Success' }).Count | Should -Be 2
     }
@@ -19193,5 +19205,838 @@ exit 3
         { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*child process code=1*'
         ($global:PraGate.L330DModes -join ',') | Should -BeExactly $Expected
         $context.Warnings | Should -Be 0
+    }
+}
+
+Describe 'Release 3.3.0 - protection of the files at rest: the envelope, the three keys, the refusals (production Common module, synthetic files)' -Tag 'Release330E' {
+    BeforeAll {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        Register-PraTestProxy PRA.Common 'Read-PraFileByte', 'Get-PraProtectedInfo', 'Get-PraProtectedClearLength', 'Get-PraContentSha256', 'Read-PraProtectedStream'
+        $script:E330Root = Join-Path $global:PraGate.Root ('prot-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $null = New-Item -ItemType Directory -Path $script:E330Root -Force
+        $script:E330Certificates = New-Object 'Collections.Generic.List[object]'
+        function script:New-E330Path([string]$Extension = '.json') { Join-Path $script:E330Root ([guid]::NewGuid().ToString('N').Substring(0, 8) + $Extension) }
+        function script:New-E330Secret([string]$Text) { $secure = New-Object Security.SecureString; foreach ($character in $Text.ToCharArray()) { $secure.AppendChar($character) }; $secure.MakeReadOnly(); $secure }
+        function script:Use-E330Culture {
+            param([string]$Name, [scriptblock]$Do)
+            $old = [Globalization.CultureInfo]::CurrentCulture; $oldUi = [Globalization.CultureInfo]::CurrentUICulture
+            try { [Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($Name); [Globalization.CultureInfo]::CurrentUICulture = [Globalization.CultureInfo]::GetCultureInfo($Name); & $Do }
+            finally { [Globalization.CultureInfo]::CurrentCulture = $old; [Globalization.CultureInfo]::CurrentUICulture = $oldUi }
+        }
+        function script:New-E330Certificate {
+            param([string]$Name, [switch]$Ecdsa, [switch]$PublicOnly)
+            $hash = [Security.Cryptography.HashAlgorithmName]::SHA256
+            if ($Ecdsa) { $key = [Security.Cryptography.ECDsa]::Create([Security.Cryptography.ECCurve]::CreateFromFriendlyName('nistP256')); $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=' + $Name, $key, $hash) }
+            else { $key = [Security.Cryptography.RSA]::Create(2048); $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=' + $Name, $key, $hash, [Security.Cryptography.RSASignaturePadding]::Pkcs1) }
+            $made = $request.CreateSelfSigned([DateTimeOffset]::UtcNow.AddDays(-1), [DateTimeOffset]::UtcNow.AddDays(30))
+            $password = [guid]::NewGuid().ToString('N')
+            $stored = if ($PublicOnly) { [Security.Cryptography.X509Certificates.X509Certificate2]::new($made.Export([Security.Cryptography.X509Certificates.X509ContentType]::Cert)) }
+                else { [Security.Cryptography.X509Certificates.X509Certificate2]::new($made.Export([Security.Cryptography.X509Certificates.X509ContentType]::Pfx, $password), $password, ([Security.Cryptography.X509Certificates.X509KeyStorageFlags]::PersistKeySet -bor [Security.Cryptography.X509Certificates.X509KeyStorageFlags]::UserKeySet)) }
+            $store = [Security.Cryptography.X509Certificates.X509Store]::new('My', 'CurrentUser')
+            try { $store.Open([Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite); $store.Add($stored) } finally { $store.Dispose() }
+            $script:E330Certificates.Add($stored)
+            $made.Dispose(); $key.Dispose()
+            $stored
+        }
+        function script:Remove-E330Certificate($Certificate) {
+            $store = [Security.Cryptography.X509Certificates.X509Store]::new('My', 'CurrentUser')
+            try { $store.Open([Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite); $store.Remove($Certificate) } finally { $store.Dispose() }
+        }
+        function script:Set-E330Byte([string]$Path, [int]$FromEnd) { $bytes = [IO.File]::ReadAllBytes($Path); $bytes[$bytes.Length - $FromEnd] = $bytes[$bytes.Length - $FromEnd] -bxor 1; [IO.File]::WriteAllBytes($Path, $bytes) }
+        $script:E330Text = ('{"Records":[{"SamAccountName":"contoso-user","proxyAddresses":["smtp:user@contoso.invalid"]}],"Note":"' + ('synthetic ' * 30) + '"}')
+    }
+    AfterAll {
+        Disable-PraProtection
+        foreach ($certificate in $script:E330Certificates) {
+            try {
+                $private = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($certificate)
+                Remove-E330Certificate $certificate
+                if ($private -is [Security.Cryptography.RSACng]) { try { $private.Key.Delete() } catch { $null = $_ } }
+            } catch { $null = $_ }
+        }
+    }
+    AfterEach { Disable-PraProtection }
+    It 'protects a file with a passphrase and reads it back: the clear text is not in the file, another passphrase, none, a changed byte and a cut file are refused, each message names the file (<Culture>)' -ForEach @(@{ Culture = 'en-US' }, @{ Culture = 'fr-FR' }) {
+        Use-E330Culture $Culture {
+            $path = New-E330Path
+            Enable-PraProtection (New-PraProtection -Mode 'pAsSpHrAsE' -Passphrase (New-E330Secret 'Correct Horse Battery'))
+            Test-PraProtectionOn | Should -BeTrue
+            Write-PraProtectedFile -Path $path -Content ([Text.Encoding]::UTF8.GetBytes($script:E330Text))
+            Test-PraProtectedFile -Path $path | Should -BeTrue
+            [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($path)) | Should -Not -Match 'contoso-user'
+            Read-PraFileText -Path $path | Should -BeExactly $script:E330Text
+            (Get-PraProtectedInfo -Path $path).Mode | Should -BeExactly 'Passphrase'
+            Enable-PraProtection (New-PraProtection -Mode Off -Passphrase (New-E330Secret 'another passphrase'))
+            { Read-PraFileText -Path $path } | Should -Throw -ErrorId 'PraProtectedWrongKey' -ExpectedMessage ("*'" + (Split-Path $path -Leaf) + "'*passphrase*")
+            Enable-PraProtection (New-PraProtection -Mode Off)
+            { Read-PraFileText -Path $path } | Should -Throw -ErrorId 'PraProtectedNoKey' -ExpectedMessage ("*'" + (Split-Path $path -Leaf) + "'*protected*passphrase*")
+            Enable-PraProtection (New-PraProtection -Mode Off -Passphrase (New-E330Secret 'Correct Horse Battery'))
+            $changed = New-E330Path; Copy-Item -LiteralPath $path -Destination $changed; Set-E330Byte $changed 40
+            { Read-PraFileText -Path $changed } | Should -Throw -ErrorId 'PraProtectedTampered' -ExpectedMessage ("*'" + (Split-Path $changed -Leaf) + "'*changed or damaged*")
+            $cut = New-E330Path; $bytes = [IO.File]::ReadAllBytes($path); [IO.File]::WriteAllBytes($cut, [byte[]]$bytes[0..($bytes.Length - 17)])
+            { Read-PraFileText -Path $cut } | Should -Throw -ErrorId 'PraProtectedTampered'
+            Read-PraFileText -Path $path | Should -BeExactly $script:E330Text
+        }
+    }
+    It 'protects a file of several chunks, authenticates the header and the order of the chunks, and reads the clear content by length and by hash without the file ever being clear on disk' {
+        $path = New-E330Path '.clixml'
+        $content = New-Object byte[] (2621440 + 17)
+        (New-Object Random 7).NextBytes($content)
+        Enable-PraProtection (New-PraProtection -Mode Passphrase -Passphrase (New-E330Secret 'chunks'))
+        Write-PraProtectedFile -Path $path -Content $content
+        (Get-PraProtectedClearLength -Path $path) | Should -Be $content.Length
+        (Read-PraFileByte -Path $path).Length | Should -Be $content.Length
+        (Get-PraContentSha256 -Path $path) | Should -BeExactly ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($content)).ToLowerInvariant())
+        @(Get-ChildItem -LiteralPath $script:E330Root -Filter '*.tmp').Count | Should -Be 0
+        $header = New-E330Path; $bytes = [IO.File]::ReadAllBytes($path); $bytes[20] = $bytes[20] -bxor 1; [IO.File]::WriteAllBytes($header, $bytes)
+        { Read-PraFileByte -Path $header } | Should -Throw -ErrorId 'PraProtectedWrongKey' -Because 'the nonce is part of the header: the key check no longer fits'
+        $swapped = New-E330Path
+        $chunk = 1048576 + 16; $headerLength = ([IO.File]::ReadAllBytes($path)).Length - (2621440 + 17) - 16 * 3
+        $all = [IO.File]::ReadAllBytes($path)
+        $reordered = [byte[]]($all[0..($headerLength - 1)] + $all[($headerLength + $chunk)..($headerLength + 2 * $chunk - 1)] + $all[$headerLength..($headerLength + $chunk - 1)] + $all[($headerLength + 2 * $chunk)..($all.Length - 1)])
+        [IO.File]::WriteAllBytes($swapped, $reordered)
+        { Read-PraFileByte -Path $swapped } | Should -Throw -ErrorId 'PraProtectedTampered'
+        $dropped = New-E330Path; [IO.File]::WriteAllBytes($dropped, [byte[]]$all[0..($headerLength + $chunk - 1)])
+        { Read-PraFileByte -Path $dropped } | Should -Throw -ErrorId 'PraProtectedTampered' -Because 'the first chunk is no longer the last one'
+    }
+    It 'reads a clear file as it always did, a protected one the same way, never overwrites, and an empty protected file reads as empty' {
+        $clear = New-E330Path
+        [IO.File]::WriteAllText($clear, $script:E330Text, (New-Object Text.UTF8Encoding($true)))
+        Read-PraFileText -Path $clear | Should -BeExactly $script:E330Text
+        Test-PraProtectedFile -Path $clear | Should -BeFalse
+        (Read-PraFileHead -Path $clear -Length 15) | Should -BeExactly $script:E330Text.Substring(0, 12)
+        Enable-PraProtection (New-PraProtection -Mode Passphrase -Passphrase (New-E330Secret 'same'))
+        $protected = New-E330Path
+        Write-PraProtectedFile -Path $protected -Content ([Text.Encoding]::UTF8.GetBytes($script:E330Text))
+        (Read-PraFileHead -Path $protected -Length 12) | Should -BeExactly $script:E330Text.Substring(0, 12)
+        { Write-PraProtectedFile -Path $protected -Content ([byte[]](1, 2, 3)) } | Should -Throw '*already exists*'
+        { Write-PraProtectedFile -Path $clear -Content ([byte[]](1, 2, 3)) } | Should -Throw '*already exists*'
+        Read-PraFileText -Path $clear | Should -BeExactly $script:E330Text
+        $empty = New-E330Path
+        Write-PraProtectedFile -Path $empty -Content ([byte[]]@())
+        Test-PraProtectedFile -Path $empty | Should -BeTrue
+        (Read-PraFileByte -Path $empty).Length | Should -Be 0
+        (Get-PraProtectedClearLength -Path $empty) | Should -Be 0
+        $stream = Open-PraContentStream -Path $protected
+        try { (New-Object IO.StreamReader($stream)).ReadToEnd() | Should -BeExactly $script:E330Text } finally { $stream.Dispose() }
+    }
+    It 'protects with a key file made by New-PraAuthKeyFile, refuses another key file and none, and names the key file as the need' {
+        $keyFile = New-E330Path '.key'; $null = New-PraAuthKeyFile -Path $keyFile
+        $other = New-E330Path '.key'; $null = New-PraAuthKeyFile -Path $other
+        $path = New-E330Path
+        Enable-PraProtection (New-PraProtection -Mode Passphrase -KeyFile $keyFile)
+        Get-PraProtectionLabel | Should -Match 'key file'
+        (Test-PraProtectionKey).Ready | Should -BeTrue
+        Write-PraProtectedFile -Path $path -Content ([Text.Encoding]::UTF8.GetBytes($script:E330Text))
+        (Get-PraProtectedInfo -Path $path).Mode | Should -BeExactly 'KeyFile'
+        Read-PraFileText -Path $path | Should -BeExactly $script:E330Text
+        [IO.File]::ReadAllText($keyFile).Trim() | Should -Not -BeNullOrEmpty
+        Enable-PraProtection (New-PraProtection -Mode Off -KeyFile $other)
+        { Read-PraFileText -Path $path } | Should -Throw -ErrorId 'PraProtectedWrongKey' -ExpectedMessage '*key file*'
+        Enable-PraProtection (New-PraProtection -Mode Off)
+        { Read-PraFileText -Path $path } | Should -Throw -ErrorId 'PraProtectedNoKey' -ExpectedMessage '*Storage.KeyFile*'
+        Enable-PraProtection (New-PraProtection -Mode Passphrase -KeyFile (New-E330Path '.key'))
+        (Test-PraProtectionKey).Ready | Should -BeFalse
+        (Test-PraProtectionKey).Reason | Should -Match 'Storage.KeyFile cannot be used'
+    }
+    It 'protects with a certificate: a random key per file wrapped with RSA-OAEP, the certificate found by the thumbprint of the header, refusals for a missing certificate, an EC key and a certificate without its private key (<Culture>)' -ForEach @(@{ Culture = 'en-US' }, @{ Culture = 'fr-FR' }) {
+        Use-E330Culture $Culture {
+            $certificate = New-E330Certificate ('pra-e330-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+            $path = New-E330Path; $second = New-E330Path
+            Enable-PraProtection (New-PraProtection -Mode 'cErTiFiCaTe' -CertificateThumbprint ($certificate.Thumbprint.ToLowerInvariant() -replace '(..)', '$1 ').Trim())
+            Get-PraProtectionLabel | Should -BeExactly ('certificate ' + $certificate.Thumbprint)
+            (Test-PraProtectionKey).Ready | Should -BeTrue
+            Write-PraProtectedFile -Path $path -Content ([Text.Encoding]::UTF8.GetBytes($script:E330Text))
+            Write-PraProtectedFile -Path $second -Content ([Text.Encoding]::UTF8.GetBytes($script:E330Text))
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) | Should -Not -BeExactly ([Convert]::ToBase64String([IO.File]::ReadAllBytes($second))) -Because 'each file has its own key and nonce'
+            $info = Get-PraProtectedInfo -Path $path
+            $info.Mode | Should -BeExactly 'Certificate'
+            $info.KeyId | Should -BeExactly $certificate.Thumbprint
+            Enable-PraProtection (New-PraProtection -Mode Off)
+            Read-PraFileText -Path $path | Should -BeExactly $script:E330Text -Because 'the certificate is found by the thumbprint of the header, whatever the settings say'
+            Set-E330Byte $second 30
+            { Read-PraFileText -Path $second } | Should -Throw -ErrorId 'PraProtectedTampered'
+            $headerChanged = New-E330Path; $bytes = [IO.File]::ReadAllBytes($path); $bytes[60] = $bytes[60] -bxor 1; [IO.File]::WriteAllBytes($headerChanged, $bytes)
+            { Read-PraFileText -Path $headerChanged } | Should -Throw -ErrorId 'PraProtectedWrongKey' -ExpectedMessage ('*' + $certificate.Thumbprint + '*')
+            Remove-E330Certificate $certificate
+            { Read-PraFileText -Path $path } | Should -Throw -ErrorId 'PraProtectedNoKey' -ExpectedMessage ("*'" + (Split-Path $path -Leaf) + "'*" + $certificate.Thumbprint + '*')
+            Enable-PraProtection (New-PraProtection -Mode Certificate -CertificateThumbprint $certificate.Thumbprint)
+            (Test-PraProtectionKey).Ready | Should -BeFalse
+            (Test-PraProtectionKey).Reason | Should -Match 'is not in CurrentUser\\My or LocalMachine\\My'
+            { Write-PraProtectedFile -Path (New-E330Path) -Content ([byte[]](1)) } | Should -Throw -ErrorId 'PraProtectionNotReady'
+            @(Get-ChildItem -LiteralPath $script:E330Root -Filter '*.tmp').Count | Should -Be 0 -Because 'a refused write leaves no partial file'
+        }
+    }
+    It 'refuses a certificate that has no RSA key and a certificate without its private key, with a clear message' {
+        $ec = New-E330Certificate ('pra-e330-ec-' + [guid]::NewGuid().ToString('N').Substring(0, 6)) -Ecdsa
+        Enable-PraProtection (New-PraProtection -Mode Certificate -CertificateThumbprint $ec.Thumbprint)
+        $answer = Test-PraProtectionKey
+        $answer.Ready | Should -BeFalse
+        $answer.Reason | Should -Match 'has no RSA key'
+        { Write-PraProtectedFile -Path (New-E330Path) -Content ([byte[]](1)) } | Should -Throw -ErrorId 'PraProtectionNotReady' -ExpectedMessage '*has no RSA key*'
+        $public = New-E330Certificate ('pra-e330-pub-' + [guid]::NewGuid().ToString('N').Substring(0, 6)) -PublicOnly
+        Enable-PraProtection (New-PraProtection -Mode Certificate -CertificateThumbprint $public.Thumbprint)
+        (Test-PraProtectionKey).Ready | Should -BeFalse
+        (Test-PraProtectionKey).Reason | Should -Match 'no private key'
+        $withKey = New-E330Certificate ('pra-e330-rsa-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        Enable-PraProtection (New-PraProtection -Mode Certificate -CertificateThumbprint $withKey.Thumbprint)
+        $path = New-E330Path
+        Write-PraProtectedFile -Path $path -Content ([byte[]](1, 2, 3))
+        Remove-E330Certificate $withKey
+        $publicCopy = [Security.Cryptography.X509Certificates.X509Certificate2]::new($withKey.Export([Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+        $store = [Security.Cryptography.X509Certificates.X509Store]::new('My', 'CurrentUser')
+        try { $store.Open([Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite); $store.Add($publicCopy) } finally { $store.Dispose() }
+        $script:E330Certificates.Add($publicCopy)
+        { Read-PraFileByte -Path $path } | Should -Throw -ErrorId 'PraProtectedNoKey' -ExpectedMessage '*has no private key*'
+    }
+    It 'keeps no key after use: disabling the protection clears the keys derived from a passphrase, and a write that fails leaves no temporary file' {
+        Enable-PraProtection (New-PraProtection -Mode Passphrase -Passphrase (New-E330Secret 'cached'))
+        $path = New-E330Path
+        Write-PraProtectedFile -Path $path -Content ([byte[]](1, 2, 3))
+        $cache = & (Get-Module PRA.Common) { $script:PraProtectionKeys }
+        $cache.Count | Should -BeGreaterThan 0
+        $kept = @($cache.Values)[0]
+        Disable-PraProtection
+        $cache.Count | Should -Be 0
+        (@($kept | Where-Object { $_ -ne 0 }).Count) | Should -Be 0 -Because 'the bytes of the key are cleared'
+        Get-PraProtection | Should -BeNullOrEmpty
+        Enable-PraProtection (New-PraProtection -Mode Passphrase -Passphrase (New-E330Secret 'cached'))
+        { Write-PraProtectedFile -Path (Join-Path $script:E330Root 'no-folder\file.json') -Content ([byte[]](1)) } | Should -Throw
+        @(Get-ChildItem -LiteralPath $script:E330Root -Recurse -Filter '*.tmp').Count | Should -Be 0
+    }
+    It 'accepts the settings in any letter case, resolves the key file, refuses what cannot work, and keeps the shipped file equal to the defaults' {
+        $make = { param($body) $path = Join-Path $global:PraGate.Root ('cfg-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.psd1'); [IO.File]::WriteAllText($path, "@{ Environment='SYNTHETIC'; Scope=@{Mode='Auto'}; Licensing=@{Enabled=`$false}; $body }", (New-Object Text.UTF8Encoding($true))); $path }
+        $plain = Import-PraConfiguration -Path (& $make '') -Root $global:PraGate.Source -DeferScopeCheck
+        $plain.Storage.Protect | Should -BeExactly 'Off'
+        $plain.Storage.CertificateThumbprint | Should -BeExactly ''
+        $plain.Storage.KeyFile | Should -BeExactly ''
+        $plain.Cleanup.OlderThanDays | Should -Be 90
+        $thumbprint = 'ab' * 20
+        $config = Import-PraConfiguration -Path (& $make "Storage=@{Protect='cErTiFiCaTe';CertificateThumbprint='$(($thumbprint -replace '(.{4})', '$1 ').Trim())'}; Cleanup=@{OlderThanDays=30}") -Root $global:PraGate.Source -DeferScopeCheck
+        $config.Storage.Protect | Should -BeExactly 'Certificate'
+        $config.Storage.CertificateThumbprint | Should -BeExactly $thumbprint.ToUpperInvariant()
+        $config.Cleanup.OlderThanDays | Should -Be 30
+        $marked = Import-PraConfiguration -Path (& $make "Storage=@{Protect='certificate';CertificateThumbprint='$([char]0x200E)$thumbprint$([char]0x200F)'}") -Root $global:PraGate.Source -DeferScopeCheck
+        $marked.Storage.CertificateThumbprint | Should -BeExactly $thumbprint.ToUpperInvariant() -Because 'the invisible marks of a thumbprint copied from the certificate window are dropped'
+        (Import-PraConfiguration -Path (& $make "Storage=@{Protect='PASSPHRASE';KeyFile='keys\pra.key'}") -Root $global:PraGate.Source -DeferScopeCheck).Storage.KeyFile | Should -BeExactly (Join-Path $global:PraGate.Source 'keys\pra.key')
+        (Import-PraConfiguration -Path (& $make "Storage=@{Protect='off'}") -Root $global:PraGate.Source -DeferScopeCheck).Storage.Protect | Should -BeExactly 'Off'
+        { Import-PraConfiguration -Path (& $make "Storage=@{Protect='Aes'}") -Root $global:PraGate.Source -DeferScopeCheck } | Should -Throw '*Storage.Protect must be Off, Certificate or Passphrase*'
+        { Import-PraConfiguration -Path (& $make "Storage=@{Protect='Certificate'}") -Root $global:PraGate.Source -DeferScopeCheck } | Should -Throw '*requires Storage.CertificateThumbprint*'
+        { Import-PraConfiguration -Path (& $make "Storage=@{CertificateThumbprint='not a thumbprint'}") -Root $global:PraGate.Source -DeferScopeCheck } | Should -Throw '*40 hexadecimal characters*'
+        { Import-PraConfiguration -Path (& $make "Storage=@{KeyFile=5}") -Root $global:PraGate.Source -DeferScopeCheck } | Should -Throw '*Storage.KeyFile must be text*'
+        { Import-PraConfiguration -Path (& $make "Cleanup=@{OlderThanDays=0}") -Root $global:PraGate.Source -DeferScopeCheck } | Should -Throw '*Cleanup.OlderThanDays must be between 1 and 3650*'
+        { Import-PraConfiguration -Path (& $make "Cleanup=@{Bogus=1}") -Root $global:PraGate.Source -DeferScopeCheck } | Should -Throw '*unknown setting Cleanup.Bogus*'
+        $shipped = Import-PowerShellDataFile -LiteralPath (Join-Path $global:PraGate.Source 'config\PraRemoteMailbox.config.psd1')
+        $shipped.Storage.Protect | Should -BeExactly 'Off'
+        $shipped.Storage.CertificateThumbprint | Should -BeExactly ''
+        $shipped.Storage.KeyFile | Should -BeExactly ''
+        $shipped.Cleanup.OlderThanDays | Should -Be 90
+        $text = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'config\PraRemoteMailbox.config.psd1'))
+        foreach ($name in 'Protect', 'CertificateThumbprint', 'KeyFile', 'OlderThanDays') { $text | Should -Match ('#\s+' + $name) -Because ('the file documents ' + $name) }
+        $text | Should -Match 'LOSING the backups'
+    }
+    It 'shows the mode in what this run will use and never a passphrase' {
+        $make = { param($body) $path = Join-Path $global:PraGate.Root ('cfg-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.psd1'); [IO.File]::WriteAllText($path, "@{ Environment='SYNTHETIC'; Scope=@{Mode='Auto'}; Licensing=@{Enabled=`$false}; $body }", (New-Object Text.UTF8Encoding($true))); $path }
+        $rows = { param($body) $config = Import-PraConfiguration -Path (& $make $body) -Root $global:PraGate.Source -DeferScopeCheck; @(& (Get-Module PRA.Common) { param($c) Get-PraRunSetting -Config $c } $config) | Where-Object Name -EQ 'Protection of the files at rest' }
+        (& $rows '').Value | Should -BeExactly 'off'
+        (& $rows "Storage=@{Protect='Certificate';CertificateThumbprint='$('cd' * 20)'}").Value | Should -BeExactly ('certificate ' + ('CD' * 20) + ' (AES-256-GCM)')
+        (& $rows "Storage=@{Protect='Passphrase'}").Value | Should -BeExactly 'typed passphrase (AES-256-GCM)'
+        (& $rows "Storage=@{Protect='Passphrase';KeyFile='D:\keys\pra.key'}").Value | Should -Match 'key file D:\\keys\\pra\.key'
+    }
+}
+
+Describe 'Release 3.3.0 - protected phase data, protected transfer package, and the comparison with the originals when files are protected (production Common module, synthetic folders)' -Tag 'Release330E' {
+    BeforeAll {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        $script:E331Root = Join-Path $global:PraGate.Root ('protb-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $null = New-Item -ItemType Directory -Path $script:E331Root -Force
+        $script:E331Counter = 0
+        function script:New-E331Work { $script:E331Counter++; $path = Join-Path $script:E331Root ('w' + $script:E331Counter); $null = New-Item -ItemType Directory -Path $path -Force; $path }
+        function script:New-E331Secret([string]$Text) { $secure = New-Object Security.SecureString; foreach ($character in $Text.ToCharArray()) { $secure.AppendChar($character) }; $secure.MakeReadOnly(); $secure }
+        function script:Use-E331Culture {
+            param([string]$Name, [scriptblock]$Do)
+            $old = [Globalization.CultureInfo]::CurrentCulture; $oldUi = [Globalization.CultureInfo]::CurrentUICulture
+            try { [Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($Name); [Globalization.CultureInfo]::CurrentUICulture = [Globalization.CultureInfo]::GetCultureInfo($Name); & $Do }
+            finally { [Globalization.CultureInfo]::CurrentCulture = $old; [Globalization.CultureInfo]::CurrentUICulture = $oldUi }
+        }
+        function script:Get-E331Sha([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
+        # A batch folder as the AD server keeps it: the backup (protected or not), its raw file, and the checksum file of the backup (the SHA-256 of the file as it is stored).
+        function script:New-E331Folder {
+            param([string]$Parent, [string]$Name, [string]$Json, [switch]$Protect, [string]$BatchId = 'cccccccc33333333cccccccc33333333')
+            $folder = Join-Path $Parent $Name
+            $null = New-Item -ItemType Directory -Path $folder -Force
+            $jsonBytes = [Text.Encoding]::UTF8.GetBytes('{"Operation":"Convert","BatchId":"' + $BatchId + '",' + $Json.TrimStart().Substring(1))
+            $rawBytes = [byte[]](1..300 | ForEach-Object { [byte](($_ * 7) % 251) })
+            if ($Protect) { Write-PraProtectedFile -Path (Join-Path $folder 'Convert-x.json') -Content $jsonBytes; Write-PraProtectedFile -Path (Join-Path $folder 'raw.clixml') -Content $rawBytes }
+            else { [IO.File]::WriteAllBytes((Join-Path $folder 'Convert-x.json'), $jsonBytes); [IO.File]::WriteAllBytes((Join-Path $folder 'raw.clixml'), $rawBytes) }
+            [IO.File]::WriteAllText((Join-Path $folder 'Convert-x.json.sha256'), (Get-E331Sha (Join-Path $folder 'Convert-x.json')), (New-Object Text.UTF8Encoding($false)))
+            $folder
+        }
+        function script:Get-E331Files { param([string]$Folder, [string]$Id = 'cccccccc33333333cccccccc33333333', [string[]]$Leaf = @('Convert-x.json', 'raw.clixml')) @($Leaf | ForEach-Object { [pscustomobject]@{ Path = (Join-Path $Folder $_); Role = 'Convert backup'; BatchId = $Id } }) }
+    }
+    AfterEach { Disable-PraProtection }
+    It 'writes the phase data and its events protected, hashes the file as it is stored, and reads it back with the key; without the key the report says which file and which key, and goes on (<Culture>)' -ForEach @(@{ Culture = 'en-US' }, @{ Culture = 'fr-FR' }) {
+        Use-E331Culture $Culture {
+            $folder = Join-Path (New-E331Work) 'Batch-abcd1234ef'
+            $null = New-Item -ItemType Directory -Path $folder -Force
+            $context = @{ Root = $global:PraGate.Package; Version = '3.3.0'; RunId = ((Get-Date -Format 'yyyyMMdd_HHmmss') + '-' + [guid]::NewGuid().ToString('N')); StartTime = (Get-Date); Action = 'Convert'; Mode = 'Apply'; Phase = 'AD'
+                CurrentPhase = 'Start'; CurrentOperation = ''; CurrentIdentity = ''; StepIndex = 0; StepTotal = 0; Warnings = 0; Issues = (New-Object 'Collections.Generic.List[object]'); Rows = (New-Object 'Collections.Generic.List[object]')
+                Server = 'dc01.contoso.com'; Config = @{ Environment = 'GATE' }; AllowMutation = $true; BatchId = 'abcd1234'; LogFile = ''; NextSteps = @(); ExitCode = 0; ResultStatus = ''; CloudConnectFailed = $false }
+            $guid = [guid]::NewGuid().ToString()
+            $context.Rows.Add([pscustomobject]@{ ObjectGuid = $guid; SamAccountName = 'alice'; UserPrincipalName = 'alice@contoso.com'; Action = 'Convert'; IsShared = $false; ADApplied = $true; ADVerified = $true; BackupPath = ''; CloudStatus = 'N/A'; CloudDetail = ''; FinalStatus = 'Pending'; Detail = 'detail'; Warnings = ''; LastOperation = ''; GroupAction = ''
+                CloudMailbox = $null; CloudLicense = $null; PreserveCloudMailbox = $false; PreserveLicense = $false; DeprovisionConfirmed = $false; PermDetail = ''; PermMissing = @() })
+            Register-PraObjectName $context $guid 'alice@contoso.com'
+            $context.CurrentIdentity = $guid
+            Write-PraStep -Context $context -Title 'Backup and Active Directory changes' | Out-Null
+            Write-PraItem -Context $context -Status Ok -Text 'backup written on the AD side'
+            Enable-PraProtection (New-PraProtection -Mode Passphrase -Passphrase (New-E331Secret 'phase passphrase'))
+            $file = Save-PraPhaseData -Context $context -Folder $folder
+            $events = Join-Path $folder (([IO.Path]::GetFileName($file)) -replace '^PhaseData-', 'PhaseEvents-' -replace '\.json\z', '.jsonl')
+            Test-PraProtectedFile -Path $file | Should -BeTrue
+            Test-PraProtectedFile -Path $events | Should -BeTrue
+            [IO.File]::ReadAllText($file + '.sha256').Trim() | Should -BeExactly (Get-E331Sha $file) -Because 'the checksum is over the bytes as they are stored'
+            [IO.File]::ReadAllText($events + '.sha256').Trim() | Should -BeExactly (Get-E331Sha $events)
+            [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($events)) | Should -Not -Match 'backup written'
+            $read = Read-PraPhaseData -Folder @($folder) -Environment 'gate'
+            @($read.Problems).Count | Should -Be 0 -Because ($read.Problems -join ' | ')
+            @($read.Phases).Count | Should -Be 1
+            $read.Phases[0].Phase.Action | Should -BeExactly 'Convert'
+            @(@($read.Phases[0].Objects)[0].Steps | Where-Object { $_.Text -eq 'backup written on the AD side' }).Count | Should -Be 1
+            Enable-PraProtection (New-PraProtection -Mode Off)
+            $without = Read-PraPhaseData -Folder @($folder) -Environment 'gate'
+            @($without.Phases).Count | Should -Be 0
+            @($without.Problems).Count | Should -Be 1
+            $without.Problems[0] | Should -BeLike ('*' + [IO.Path]::GetFileName($file) + '*protected*passphrase*left out of the report*')
+        }
+    }
+    It 'protects the transfer package as a whole, hashes the stored bytes in the sidecar, reads it with the key, names the file and the key without it, and refuses a changed byte with or without a rewritten sidecar' {
+        $work = New-E331Work
+        $id = 'cccccccc33333333cccccccc33333333'
+        Enable-PraProtection (New-PraProtection -Mode Passphrase -Passphrase (New-E331Secret 'package passphrase'))
+        $folder = New-E331Folder $work "Batch-$id" '{"Items":["genuine"]}' -Protect
+        $outbox = Join-Path $work 'Outbox'
+        $package = New-PraTransferPackage -Kind Convert -Environment GATE -BatchId $id -Folders @($folder) -OutboxFolder $outbox -NextCommand 'next' -ToolVersion '3.3.0'
+        $package.Verified | Should -BeTrue
+        Test-PraProtectedFile -Path $package.Path | Should -BeTrue
+        [IO.File]::ReadAllText($package.Sidecar).Trim() | Should -BeExactly (Get-E331Sha $package.Path)
+        $package.Fingerprint | Should -BeExactly (Format-PraFingerprint (Get-E331Sha $package.Path))
+        @(Get-ChildItem -LiteralPath $outbox -Filter '*.tmp').Count | Should -Be 0
+        $info = Get-PraTransferPackage -Path $package.Path -Environment GATE
+        $info.Valid | Should -BeTrue -Because $info.Error
+        $info.Sha256 | Should -BeExactly (Get-E331Sha $package.Path)
+        $imported = Import-PraTransferPackage -Path $package.Path -BackupFolder (Join-Path $work 'Backups') -Environment GATE
+        Get-E331Sha (Join-Path $imported.Folders[0] 'Convert-x.json') | Should -BeExactly (Get-E331Sha (Join-Path $folder 'Convert-x.json')) -Because 'the files inside travel as they are stored'
+        Test-PraProtectedFile -Path (Join-Path $imported.Folders[0] 'Convert-x.json') | Should -BeTrue
+        Enable-PraProtection (New-PraProtection -Mode Off)
+        $blind = Get-PraTransferPackage -Path $package.Path -Environment GATE
+        $blind.Valid | Should -BeFalse
+        $blind.Error | Should -BeLike ('*' + $package.Name + '*protected*passphrase*')
+        Enable-PraProtection (New-PraProtection -Mode Passphrase -Passphrase (New-E331Secret 'package passphrase'))
+        $changed = Join-Path $work 'changed'; $null = New-Item -ItemType Directory -Path $changed
+        $copy = Join-Path $changed $package.Name; Copy-Item -LiteralPath $package.Path -Destination $copy; Copy-Item -LiteralPath $package.Sidecar -Destination ($copy + '.sha256')
+        $bytes = [IO.File]::ReadAllBytes($copy); $bytes[$bytes.Length - 40] = $bytes[$bytes.Length - 40] -bxor 1; [IO.File]::WriteAllBytes($copy, $bytes)
+        $byHash = Get-PraTransferPackage -Path $copy -Environment GATE
+        $byHash.Valid | Should -BeFalse
+        $byHash.Error | Should -Match 'does not match its \.sha256 file' -Because 'the stored bytes are hashed: no key is needed to see a changed file'
+        [IO.File]::WriteAllText(($copy + '.sha256'), (Get-E331Sha $copy), (New-Object Text.UTF8Encoding($false)))
+        $byTag = Get-PraTransferPackage -Path $copy -Environment GATE
+        $byTag.Valid | Should -BeFalse
+        $byTag.Error | Should -BeLike ('*' + $package.Name + '*changed or damaged*')
+    }
+    It 'still reads a clear package and clear files when the protection is on, and writes a clear package when it is off' {
+        $work = New-E331Work
+        $id = 'cccccccc33333333cccccccc33333333'
+        $folder = New-E331Folder $work "Batch-$id" '{"Items":["clear"]}'
+        $package = New-PraTransferPackage -Kind Convert -Environment GATE -BatchId $id -Folders @($folder) -OutboxFolder (Join-Path $work 'Outbox') -ToolVersion '3.3.0'
+        Test-PraProtectedFile -Path $package.Path | Should -BeFalse
+        Enable-PraProtection (New-PraProtection -Mode Passphrase -Passphrase (New-E331Secret 'on later'))
+        (Get-PraTransferPackage -Path $package.Path -Environment GATE).Valid | Should -BeTrue
+        Read-PraFileText -Path (Join-Path $folder 'Convert-x.json') | Should -Match '"Items":\["clear"\]'
+    }
+    It 'compares protected files with the originals by content: a copy, a file protected again, a clear file against a protected original and the reverse all match; a changed file differs (<Culture>)' -ForEach @(@{ Culture = 'en-US' }, @{ Culture = 'fr-FR' }) {
+        Use-E331Culture $Culture {
+            $work = New-E331Work
+            Enable-PraProtection (New-PraProtection -Mode Passphrase -Passphrase (New-E331Secret 'originals'))
+            $backups = Join-Path $work 'Backups'
+            $original = New-E331Folder $backups 'Batch-cccccccc33333333cccccccc33333333' '{"Items":["genuine"]}' -Protect
+            $copy = Join-Path $work 'copy'; $null = New-Item -ItemType Directory -Path $copy
+            Copy-Item -Path (Join-Path $original '*') -Destination $copy
+            $same = Get-PraFinalizeOriginalComparison -File (Get-E331Files $copy) -BackupFolder $backups
+            $same.Status | Should -BeExactly 'Match'
+            @($same.Matched).Count | Should -Be 2
+            $again = New-E331Folder (Join-Path $work 'again') 'Finalize-x' '{"Items":["genuine"]}' -Protect
+            Get-E331Sha (Join-Path $again 'Convert-x.json') | Should -Not -BeExactly (Get-E331Sha (Join-Path $original 'Convert-x.json')) -Because 'each protected file has its own nonce'
+            $reprotected = Get-PraFinalizeOriginalComparison -File (Get-E331Files $again) -BackupFolder $backups
+            $reprotected.Status | Should -BeExactly 'Match' -Because 'the same content under another envelope is the same file'
+            $clearCopy = New-E331Folder (Join-Path $work 'clear') 'Finalize-x' '{"Items":["genuine"]}'
+            (Get-PraFinalizeOriginalComparison -File (Get-E331Files $clearCopy) -BackupFolder $backups).Status | Should -BeExactly 'Match' -Because 'a clear file against a protected original'
+            Disable-PraProtection
+            $clearOriginals = Join-Path $work 'ClearBackups'
+            $null = New-E331Folder $clearOriginals 'Batch-cccccccc33333333cccccccc33333333' '{"Items":["genuine"]}'
+            Enable-PraProtection (New-PraProtection -Mode Passphrase -Passphrase (New-E331Secret 'originals'))
+            (Get-PraFinalizeOriginalComparison -File (Get-E331Files $again) -BackupFolder $clearOriginals).Status | Should -BeExactly 'Match' -Because 'a protected file against a clear original'
+            $forged = New-E331Folder (Join-Path $work 'forged') 'Finalize-x' '{"Items":["rewritten"]}' -Protect
+            $different = Get-PraFinalizeOriginalComparison -File (Get-E331Files $forged) -BackupFolder $backups
+            $different.Status | Should -BeExactly 'Different'
+            @($different.NotComparable).Count | Should -Be 0
+        }
+    }
+    It 'says "not comparable" and never "different" when a protected file cannot be decrypted, on either side, and Transfer.RequireLocalOriginal refuses it with the key to give (<Culture>)' -ForEach @(@{ Culture = 'en-US' }, @{ Culture = 'fr-FR' }) {
+        Use-E331Culture $Culture {
+            $work = New-E331Work
+            Enable-PraProtection (New-PraProtection -Mode Passphrase -Passphrase (New-E331Secret 'originals'))
+            $backups = Join-Path $work 'Backups'
+            $null = New-E331Folder $backups 'Batch-cccccccc33333333cccccccc33333333' '{"Items":["genuine"]}' -Protect
+            $again = New-E331Folder (Join-Path $work 'again') 'Finalize-x' '{"Items":["genuine"]}' -Protect
+            $clearCopy = New-E331Folder (Join-Path $work 'clear') 'Finalize-x' '{"Items":["genuine"]}'
+            Enable-PraProtection (New-PraProtection -Mode Off)
+            foreach ($loaded in @($again, $clearCopy)) {
+                $blind = Get-PraFinalizeOriginalComparison -File (Get-E331Files $loaded) -BackupFolder $backups
+                $blind.Status | Should -BeExactly 'NotComparable'
+                @($blind.Different).Count | Should -Be 0
+                @($blind.NotComparable).Count | Should -BeGreaterThan 0
+                $finding = Get-PraOriginalFinding -Comparison $blind
+                @($finding.Refusals).Count | Should -Be 0
+                $finding.Warnings[0] | Should -Match 'cannot be compared with the originals kept on this server: a protected file cannot be read with the key of this run'
+                $finding.Warnings[0] | Should -Not -Match 'differ from the originals'
+                $strict = Get-PraOriginalFinding -Comparison $blind -RequireLocalOriginal
+                @($strict.Refusals).Count | Should -Be 1
+                $strict.Refusals[0] | Should -Match 'Transfer\.RequireLocalOriginal is on:.*Nothing was restored'
+            }
+            $loadedProtected = Get-PraFinalizeOriginalComparison -File (Get-E331Files $again) -BackupFolder (Join-Path $work 'NoBackups')
+            $loadedProtected.Status | Should -BeExactly 'NoOriginal' -Because 'a server that holds no batch of that name has no original, whatever the key'
+        }
+    }
+}
+
+Describe 'Release 3.3.0 - protected backups and AD proof through the production Directory and Backup modules (synthetic AD)' -Tag 'Release330E' {
+    BeforeEach {
+        $global:PraGate.Runtime = New-GateRuntime -Name 'protect-e'
+        $env:PRA_GATE_STATE = $global:PraGate.Runtime.StatePath
+        $env:PSModulePath = $global:PraGate.Runtime.Modules + ';' + (Join-Path $PSHOME 'Modules')
+        Import-Module ActiveDirectory -Force -Global
+        $global:PraGate.Context = New-GateContext $global:PraGate.Runtime
+        $global:PraGate.Context.LogFile = Join-Path $global:PraGate.Runtime.Root 'logs\unit.log'
+        $script:E332Secret = New-Object Security.SecureString; foreach ($character in 'backup passphrase'.ToCharArray()) { $script:E332Secret.AppendChar($character) }; $script:E332Secret.MakeReadOnly()
+    }
+    AfterEach { Disable-PraProtection }
+    It 'writes the backup, the raw capture and the AD proof protected, hashes what is stored, and a new run reads them with the key, names the file without it, and refuses a changed byte (<Culture>)' -ForEach @(@{ Culture = 'en-US' }, @{ Culture = 'fr-FR' }) {
+        $old = [Globalization.CultureInfo]::CurrentCulture
+        try {
+            [Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($Culture)
+            Enable-PraProtection (New-PraProtection -Mode pAsSpHrAsE -Passphrase $script:E332Secret)
+            $context = $global:PraGate.Context
+            $bundles = New-GateSourceBundles $context -ApplySnapshots
+            $folder = Split-Path $bundles.Source -Parent
+            $source = Import-PraBackup $context $bundles.Source
+            $rawPath = Join-Path $folder $source.Data.RawFile
+            foreach ($path in @($bundles.Source, $rawPath, $bundles.State)) { Test-PraProtectedFile -Path $path | Should -BeTrue -Because $path }
+            [IO.File]::ReadAllText($bundles.Source + '.sha256').Trim() | Should -BeExactly (Get-PraHash $bundles.Source)
+            [IO.File]::ReadAllText($bundles.State + '.sha256').Trim() | Should -BeExactly (Get-PraHash $bundles.State)
+            [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($bundles.Source)) | Should -Not -Match 'SamAccountName'
+            [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($rawPath)) | Should -Not -Match 'Objs'
+            $fresh = New-GateContext $global:PraGate.Runtime
+            $receipt = Import-PraBackup $fresh $bundles.Source
+            @($receipt.Data.Records).Count | Should -Be 2
+            $proof = Import-PraProof $fresh $bundles.State $receipt 'Recover'
+            $proof.Data.Operation | Should -BeExactly 'Recover'
+            Enable-PraProtection (New-PraProtection -Mode Off)
+            $blind = New-GateContext $global:PraGate.Runtime
+            { Import-PraBackup $blind $bundles.Source } | Should -Throw -ExpectedMessage ("*'" + (Split-Path $bundles.Source -Leaf) + "'*protected*passphrase*")
+            Enable-PraProtection (New-PraProtection -Mode Passphrase -Passphrase $script:E332Secret)
+            $bytes = [IO.File]::ReadAllBytes($bundles.Source); $bytes[$bytes.Length - 30] = $bytes[$bytes.Length - 30] -bxor 1; [IO.File]::WriteAllBytes($bundles.Source, $bytes)
+            { Import-PraBackup (New-GateContext $global:PraGate.Runtime) $bundles.Source } | Should -Throw -ExpectedMessage '*changed or damaged*'
+        }
+        finally { [Globalization.CultureInfo]::CurrentCulture = $old }
+    }
+    It 'keeps loading a clear backup and a clear AD proof (schema 3) when the protection is on, and writes clear files when it is off' {
+        $context = $global:PraGate.Context
+        $bundles = New-GateSourceBundles $context -ApplySnapshots
+        foreach ($path in @($bundles.Source, $bundles.State)) { Test-PraProtectedFile -Path $path | Should -BeFalse }
+        Enable-PraProtection (New-PraProtection -Mode Passphrase -Passphrase $script:E332Secret)
+        $fresh = New-GateContext $global:PraGate.Runtime
+        $receipt = Import-PraBackup $fresh $bundles.Source
+        @($receipt.Data.Records).Count | Should -Be 2
+        (Import-PraProof $fresh $bundles.State $receipt 'Recover').Data.Kind | Should -BeExactly 'ADVerified'
+    }
+}
+
+Describe 'Release 3.3.0 - the effective-rights probe: what the Apply is likely to be refused, read from the security descriptor already in memory (production Directory module, synthetic AD)' -Tag 'Release330E' {
+    BeforeAll {
+        function script:New-E333Descriptor {
+            param([object[]]$Rule, [switch]$Protected)
+            Add-Type -AssemblyName System.DirectoryServices
+            $descriptor = New-Object DirectoryServices.ActiveDirectorySecurity
+            $descriptor.SetOwner((New-Object Security.Principal.SecurityIdentifier('S-1-5-18')))
+            $descriptor.SetAccessRuleProtection([bool]$Protected, $false)
+            foreach ($item in $Rule) {
+                $type = if ($item.ContainsKey('Type')) { [guid]$item.Type } else { [guid]::Empty }
+                $inheritance = if ($item.ContainsKey('Inheritance')) { [DirectoryServices.ActiveDirectorySecurityInheritance]$item.Inheritance } else { [DirectoryServices.ActiveDirectorySecurityInheritance]::None }
+                [void]$descriptor.AddAccessRule((New-Object DirectoryServices.ActiveDirectoryAccessRule((New-Object Security.Principal.SecurityIdentifier([string]$item.Sid)), [DirectoryServices.ActiveDirectoryRights]$item.Rights, [Security.AccessControl.AccessControlType]$item.Access, $type, $inheritance)))
+            }
+            $descriptor
+        }
+    }
+    BeforeEach {
+        $global:PraGate.Runtime = New-GateRuntime -Name 'rights-e' -Extra @{ NativeShared = $true; AclCount = 100 }
+        $env:PRA_GATE_STATE = $global:PraGate.Runtime.StatePath
+        $env:PSModulePath = $global:PraGate.Runtime.Modules + ';' + (Join-Path $PSHOME 'Modules')
+        Import-Module ActiveDirectory -Force -Global
+        $global:PraGate.Context = New-GateContext $global:PraGate.Runtime
+        $global:PraGate.Context.LogFile = Join-Path $global:PraGate.Runtime.Root 'logs\unit.log'
+        $global:PraGate.TokenE333 = @('S-1-5-21-100-200-300-1111', 'S-1-5-21-100-200-300-2222', 'S-1-1-0')
+    }
+    AfterEach { $global:PraGateAd.Remove('DenyGenericAll') }
+    It 'names the object with a Deny entry for this account in the Preview, reads the descriptor once, writes nothing, and does not name an object whose Deny entry is for another account (<Culture>)' -ForEach @(@{ Culture = 'en-US' }, @{ Culture = 'fr-FR' }) {
+        $old = [Globalization.CultureInfo]::CurrentCulture
+        try {
+            [Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($Culture)
+            $context = $global:PraGate.Context
+            $global:PraGateAd.DenyGenericAll = 'S-1-5-21-100-200-300-1111'
+            $plans = InModuleScope PRA.Directory {
+                Mock Get-PraTokenSid { $global:PraGate.TokenE333 }
+                @(New-PraPlan $global:PraGate.Context 'user1' 'Convert'; New-PraPlan $global:PraGate.Context 'user2' 'Convert')
+            }
+            @($plans[0].Rights).Count | Should -BeGreaterThan 0
+            ($plans[0].Rights -join ' ') | Should -Match 'a Deny entry for \*S-1-5-21-100-200-300-1111 \(this account\) covers every property'
+            $plans[0].Row.Warnings | Should -Match 'Rights probe: a Deny entry'
+            $global:PraGateAd.DenyGenericAll = 'S-1-5-21-100-200-300-4444'
+            $other = InModuleScope PRA.Directory { Mock Get-PraTokenSid { $global:PraGate.TokenE333 }; New-PraPlan $global:PraGate.Context 'user1' 'Convert' }
+            @($other.Rights).Count | Should -Be 0 -Because 'the Deny entry is for an account that is not this one'
+            $other.Row.Warnings | Should -Not -Match 'Rights probe'
+            $global:PraGateAd.DenyGenericAll = 'S-1-5-21-100-200-300-1111'
+            $first = InModuleScope PRA.Directory { Mock Get-PraTokenSid { $global:PraGate.TokenE333 }; New-PraPlan $global:PraGate.Context 'user1' 'Convert' }
+            $text = Invoke-PraAdPreview $context @($first) *>&1 | Out-String
+            $text | Should -Match '1 object\(s\) are likely to be refused by Active Directory when this is applied'
+            $text | Should -Match 'dsacls "CN='
+            $context.Warnings | Should -BeGreaterThan 0
+            @(Get-GateWrites $global:PraGate.Runtime).Count | Should -Be 0
+            @(Get-GateEvents $global:PraGate.Runtime | Where-Object { $_.Operation -eq 'Get-ADUser' -and @($_.Detail.Properties) -contains 'nTSecurityDescriptor' }).Count | Should -BeGreaterThan 0
+        }
+        finally { [Globalization.CultureInfo]::CurrentCulture = $old }
+    }
+    It 'sees a Deny entry for a group of the account (by SID), an object protected by AdminSDHolder, and says nothing for an object that has neither' {
+        $global:PraGateAd.DenyGenericAll = 'S-1-5-21-100-200-300-2222'
+        $viaGroup = InModuleScope PRA.Directory { Mock Get-PraTokenSid { $global:PraGate.TokenE333 }; New-PraPlan $global:PraGate.Context 'user1' 'Convert' }
+        ($viaGroup.Rights -join ' ') | Should -Match '\*S-1-5-21-100-200-300-2222 \(a group of this account\)'
+        $global:PraGateAd.Remove('DenyGenericAll')
+        $global:PraGateAd.Users[0] | Add-Member -NotePropertyName adminCount -NotePropertyValue 1 -Force
+        $protected = InModuleScope PRA.Directory { Mock Get-PraTokenSid { $global:PraGate.TokenE333 }; New-PraPlan $global:PraGate.Context 'user1' 'Convert' }
+        ($protected.Rights -join ' ') | Should -Match 'protected by AdminSDHolder \(adminCount = 1\)'
+        $global:PraGateAd.Users[0].adminCount = 0
+        $clean = InModuleScope PRA.Directory { Mock Get-PraTokenSid { $global:PraGate.TokenE333 }; New-PraPlan $global:PraGate.Context 'user1' 'Convert' }
+        @($clean.Rights).Count | Should -Be 0
+        @($clean.Row.Warnings | Where-Object { $_ -match 'Rights probe' }).Count | Should -Be 0
+    }
+    It 'evaluates the entries in memory: a Deny entry on one property, on its property set, an entry that only children inherit, a blocked inheritance with and without an Allow entry, and a schema that cannot be read' {
+        $proxy = [guid]'11111111-1111-1111-1111-111111111111'; $set = [guid]'22222222-2222-2222-2222-222222222222'; $target = [guid]'33333333-3333-3333-3333-333333333333'
+        $global:PraGate.E333 = @{
+            Mine = New-E333Descriptor -Rule @(@{ Sid = 'S-1-5-21-100-200-300-1111'; Rights = 'WriteProperty'; Access = 'Deny'; Type = $proxy })
+            ViaSet = New-E333Descriptor -Rule @(@{ Sid = 'S-1-5-21-100-200-300-2222'; Rights = 'WriteProperty'; Access = 'Deny'; Type = $set })
+            Other = New-E333Descriptor -Rule @(@{ Sid = 'S-1-5-21-100-200-300-1111'; Rights = 'WriteProperty'; Access = 'Deny'; Type = $target })
+            ChildrenOnly = New-E333Descriptor -Rule @(@{ Sid = 'S-1-5-21-100-200-300-1111'; Rights = 'GenericAll'; Access = 'Deny'; Inheritance = 'Descendents' })
+            ReadOnly = New-E333Descriptor -Rule @(@{ Sid = 'S-1-5-21-100-200-300-1111'; Rights = 'ReadProperty'; Access = 'Deny' })
+            BlockedNone = New-E333Descriptor -Protected -Rule @(@{ Sid = 'S-1-5-21-100-200-300-9999'; Rights = 'GenericAll'; Access = 'Allow' })
+            BlockedAllowed = New-E333Descriptor -Protected -Rule @(@{ Sid = 'S-1-5-21-100-200-300-2222'; Rights = 'WriteProperty'; Access = 'Allow' })
+            DenyAll = New-E333Descriptor -Rule @(@{ Sid = 'S-1-5-21-100-200-300-1111'; Rights = 'GenericAll'; Access = 'Deny' })
+            OpenNone = New-E333Descriptor -Rule @(@{ Sid = 'S-1-5-21-100-200-300-9999'; Rights = 'GenericAll'; Access = 'Allow' })
+        }
+        $answers = InModuleScope PRA.Directory {
+            Mock Get-PraTokenSid { $global:PraGate.TokenE333 }
+            Mock Get-ADRootDSE { [pscustomobject]@{ schemaNamingContext = 'CN=Schema,CN=Configuration,DC=gate,DC=invalid' } }
+            Mock Get-ADObject { @([pscustomobject]@{ lDAPDisplayName = 'proxyAddresses'; schemaIDGuid = ([guid]'11111111-1111-1111-1111-111111111111').ToByteArray(); attributeSecurityGUID = ([guid]'22222222-2222-2222-2222-222222222222').ToByteArray() }, [pscustomobject]@{ lDAPDisplayName = 'targetAddress'; schemaIDGuid = ([guid]'44444444-4444-4444-4444-444444444444').ToByteArray(); attributeSecurityGUID = $null }) }
+            $result = @{}
+            foreach ($name in $global:PraGate.E333.Keys) {
+                $context = @{ Server = $global:PraGate.Context.Server; LogFile = ''; VerboseEnabled = $false; Warnings = 0 }
+                $user = [pscustomobject]@{ nTSecurityDescriptor = $global:PraGate.E333[$name]; adminCount = 0 }
+                $result[$name] = @(Get-PraRightsFinding -Context $context -User $user -Attribute @('proxyAddresses', 'targetAddress'))
+            }
+            Mock Get-ADObject { throw 'SYNTHETIC: the schema is not readable.' }
+            $context = @{ Server = $global:PraGate.Context.Server; LogFile = ''; VerboseEnabled = $false; Warnings = 0 }
+            $result['BlockedNoSchema'] = @(Get-PraRightsFinding -Context $context -User ([pscustomobject]@{ nTSecurityDescriptor = $global:PraGate.E333['BlockedNone']; adminCount = 0 }) -Attribute @('proxyAddresses'))
+            $result['DenyAllNoSchema'] = @(Get-PraRightsFinding -Context $context -User ([pscustomobject]@{ nTSecurityDescriptor = $global:PraGate.E333['DenyAll']; adminCount = 0 }) -Attribute @('proxyAddresses'))
+            $result
+        }
+        ($answers.Mine -join ' ') | Should -Match 'Deny entry for \*S-1-5-21-100-200-300-1111 \(this account\) covers proxyAddresses'
+        ($answers.Mine -join ' ') | Should -Not -Match 'targetAddress'
+        ($answers.ViaSet -join ' ') | Should -Match 'a group of this account\) covers proxyAddresses' -Because 'a Deny entry on the property set of the attribute covers it'
+        @($answers.Other).Count | Should -Be 0 -Because 'a Deny entry on another property'
+        @($answers.ChildrenOnly).Count | Should -Be 0 -Because 'an entry that only the children inherit does not apply to the object'
+        @($answers.ReadOnly).Count | Should -Be 0 -Because 'a Deny entry for reading is not a refusal to write'
+        ($answers.BlockedNone -join ' ') | Should -Match 'inheritance is blocked on this object and none of its entries lets this account write proxyAddresses, targetAddress'
+        @($answers.BlockedAllowed).Count | Should -Be 0
+        @($answers.OpenNone).Count | Should -Be 0 -Because 'only an object that blocks inheritance is reported for a missing Allow entry'
+        @($answers.BlockedNoSchema).Count | Should -Be 0 -Because 'without the schema a missing Allow entry cannot be told'
+        ($answers.DenyAllNoSchema -join ' ') | Should -Match 'covers every property' -Because 'an entry that covers every property needs no schema'
+    }
+}
+
+Describe 'Release 3.3.0 - the cleanup helper: what it lists, what it never lists, and what it deletes only with the typed word (production Common module, synthetic folders)' -Tag 'Release330E' {
+    BeforeAll {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        $script:E334Root = Join-Path $global:PraGate.Root ('clean-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $null = New-Item -ItemType Directory -Path $script:E334Root -Force
+        $script:E334Counter = 0
+        function script:Use-E334Culture {
+            param([string]$Name, [scriptblock]$Do)
+            $old = [Globalization.CultureInfo]::CurrentCulture; $oldUi = [Globalization.CultureInfo]::CurrentUICulture
+            try { [Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($Name); [Globalization.CultureInfo]::CurrentUICulture = [Globalization.CultureInfo]::GetCultureInfo($Name); & $Do }
+            finally { [Globalization.CultureInfo]::CurrentCulture = $old; [Globalization.CultureInfo]::CurrentUICulture = $oldUi }
+        }
+        # A tree as the tool leaves it: the three configured folders and a temporary folder of the account.
+        function script:New-E334Tree {
+            $script:E334Counter++
+            $root = Join-Path $script:E334Root ('t' + $script:E334Counter)
+            foreach ($name in 'Backups', 'logs', 'reports', 'tmp') { $null = New-Item -ItemType Directory -Path (Join-Path $root $name) -Force }
+            [pscustomobject]@{ Root = $root; Backups = (Join-Path $root 'Backups'); Logs = (Join-Path $root 'logs'); Reports = (Join-Path $root 'reports'); Temp = (Join-Path $root 'tmp')
+                Config = @{ Environment = 'LAB'; Storage = @{ BackupFolder = (Join-Path $root 'Backups') }; Logging = @{ Folder = (Join-Path $root 'logs') }; Report = @{ Folder = (Join-Path $root 'reports') }; Cleanup = @{ OlderThanDays = 30 } } }
+        }
+        function script:Set-E334Age { param([string]$Path, [double]$Days = 100, [double]$Hours = 0) $when = [datetime]::UtcNow.AddDays(-$Days).AddHours(-$Hours); foreach ($item in @(Get-ChildItem -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue) + @(Get-Item -LiteralPath $Path -Force)) { $item.LastWriteTimeUtc = $when } }
+        function script:New-E334File { param([string]$Path, [string]$Text, [double]$Days = 100, [double]$Hours = 0) [IO.File]::WriteAllText($Path, $Text, (New-Object Text.UTF8Encoding($false))); Set-E334Age $Path $Days $Hours; $Path }
+        function script:Get-E334Sha([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
+        # A Convert batch folder, or a Recover batch folder whose proof says that every object of the Convert batch is restored.
+        function script:New-E334Batch {
+            param([string]$Backups, [string]$Id, [string]$Operation = 'Convert', [string[]]$Guid = @('00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000002'), [string]$SourceHash = '', [string[]]$Restored = @(), [switch]$Partial, [switch]$NoJournal, [switch]$NotApplied, [switch]$NoState, [double]$Days = 100, [string]$Environment = 'LAB')
+            $folder = Join-Path $Backups ('Batch-' + $Id)
+            $null = New-Item -ItemType Directory -Path $folder -Force
+            $records = ($Guid | ForEach-Object { '{"ObjectGuid":"' + $_ + '"}' }) -join ','
+            $json = Join-Path $folder ($Operation + '-LAB-20260101_000000-' + $Id.Substring(0, 8) + '.json')
+            [IO.File]::WriteAllText($json, ('{"SchemaVersion":3,"Operation":"' + $Operation + '","BatchId":"' + $Id + '","Environment":"' + $Environment + '","Records":[' + $records + ']}'), (New-Object Text.UTF8Encoding($false)))
+            if (-not $NoJournal) { [IO.File]::WriteAllText((Join-Path $folder ('Journal-' + $Id + '.jsonl')), '{"Operation":"Backup","Status":"Verified","Target":"*"}', (New-Object Text.UTF8Encoding($false))) }
+            if ($NotApplied) { [IO.File]::WriteAllText((Join-Path $folder 'NOT-APPLIED.txt'), 'Nothing was written.', (New-Object Text.UTF8Encoding($false))) }
+            if (-not $NoState -and -not $NotApplied) {
+                $recordsState = (@($Restored | ForEach-Object { '{"ObjectGuid":"' + $_ + '","Operation":"Recover","ADVerified":true}' }) -join ',')
+                $state = '{"SchemaVersion":2,"Operation":"' + $Operation + '","Kind":"ADVerified","Environment":"' + $Environment + '","SourceBackupHash":"' + $SourceHash + '"' + $(if ($Partial) { ',"Partial":true' } else { '' }) + ',"Records":[' + $(if ($Operation -eq 'Recover') { $recordsState } else { $records }) + ']}'
+                [IO.File]::WriteAllText((Join-Path $folder ('State-' + $Id + '.json')), $state, (New-Object Text.UTF8Encoding($false)))
+            }
+            Set-E334Age $folder $Days
+            [pscustomobject]@{ Folder = $folder; Json = $json; Sha = (Get-E334Sha $json); Id = $Id }
+        }
+        $script:E334Convert = 'aaaaaaaa11111111aaaaaaaa11111111'; $script:E334Recover = 'bbbbbbbb22222222bbbbbbbb22222222'
+        $script:E334Guids = @('00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000002')
+    }
+    It 'lists the stale Preview folders (more than 24 hours, made of the folders of a package) and nothing else of the logs folder, and deletes them only in the Apply with the typed word (<Culture>)' -ForEach @(@{ Culture = 'en-US' }, @{ Culture = 'fr-FR' }) {
+        Use-E334Culture $Culture {
+            $tree = New-E334Tree
+            $stale = Join-Path $tree.Logs 'preview-0123456789ab'; $null = New-Item -ItemType Directory -Path (Join-Path $stale ('Batch-' + $script:E334Convert)) -Force; New-E334File (Join-Path $stale ('Batch-' + $script:E334Convert + '\a.json')) '{}' 3 | Out-Null; Set-E334Age $stale 2
+            $fresh = Join-Path $tree.Logs 'preview-fedcba987654'; $null = New-Item -ItemType Directory -Path (Join-Path $fresh ('Batch-' + $script:E334Convert)) -Force; Set-E334Age $fresh 0 2
+            $foreign = Join-Path $tree.Logs 'preview-aaaaaaaaaaaa'; $null = New-Item -ItemType Directory -Path $foreign -Force; New-E334File (Join-Path $foreign 'notes.txt') 'mine' 5 | Out-Null; Set-E334Age $foreign 5
+            $other = Join-Path $tree.Logs 'preview-notahexname'; $null = New-Item -ItemType Directory -Path (Join-Path $other ('Batch-' + $script:E334Convert)) -Force; Set-E334Age $other 5
+            $found = Get-PraCleanupCandidate -Config $tree.Config -TempFolder $tree.Temp
+            @($found.Items).Count | Should -Be 1
+            $found.Items[0].Path | Should -BeExactly $stale
+            $found.Items[0].Kind | Should -BeExactly 'PreviewLeftover'
+            $found.Items[0].AgeDays | Should -BeGreaterThan 1
+            @($found.Kept | Where-Object { $_.Path -eq $foreign }).Count | Should -Be 1 -Because 'a preview- folder that holds something else is left alone and said so'
+            (Format-PraCleanupSize 1536) | Should -BeExactly '1.5 KB'
+            $logFile = Join-Path $tree.Root 'run.log'
+            $context = @{ LogFile = $logFile; VerboseEnabled = $false; Warnings = 0 }
+            foreach ($word in '', 'delete', 'cleanu', 'yes') {
+                $none = Invoke-PraCleanup -Config $tree.Config -Item @($found.Items) -ConfirmationWord $word -TempFolder $tree.Temp -Context $context
+                $none.Confirmed | Should -BeFalse
+                @($none.Deleted).Count | Should -Be 0
+            }
+            Test-Path -LiteralPath $stale | Should -BeTrue -Because 'without the typed word nothing is deleted'
+            $done = Invoke-PraCleanup -Config $tree.Config -Item @($found.Items) -ConfirmationWord '  cLeAnUp ' -TempFolder $tree.Temp -Context $context
+            $done.Confirmed | Should -BeTrue
+            @($done.Deleted) | Should -Be @($stale)
+            Test-Path -LiteralPath $stale | Should -BeFalse
+            foreach ($left in $fresh, $foreign, $other) { Test-Path -LiteralPath $left | Should -BeTrue }
+            @([IO.File]::ReadAllLines($logFile) | Where-Object { $_ -like '*Cleanup deleted | PreviewLeftover | *' }).Count | Should -Be 1 -Because 'one line per item deleted'
+        }
+    }
+    It 'never lists the folder of a batch that is not finished: an applied Convert with no Recover, a Recover that restored only some objects, a partial or missing proof, another Environment (<Culture>)' -ForEach @(@{ Culture = 'en-US' }, @{ Culture = 'fr-FR' }) {
+        Use-E334Culture $Culture {
+            $tree = New-E334Tree
+            $applied = New-E334Batch $tree.Backups $script:E334Convert
+            $half = New-E334Batch $tree.Backups ('c' * 32)
+            $null = New-E334Batch $tree.Backups ('d' * 32) -Operation Recover -SourceHash $half.Sha -Restored @($script:E334Guids[0])
+            $partial = New-E334Batch $tree.Backups ('e' * 32)
+            $null = New-E334Batch $tree.Backups ('f' * 32) -Operation Recover -SourceHash $partial.Sha -Restored $script:E334Guids -Partial
+            $noProof = New-E334Batch $tree.Backups ('1' * 32) -Operation Recover -NoState -SourceHash 'x'
+            $foreignEnvironment = New-E334Batch $tree.Backups ('2' * 32) -Environment 'OTHER'
+            $unknown = Join-Path $tree.Backups ('Batch-' + ('3' * 32)); $null = New-Item -ItemType Directory -Path $unknown -Force; Set-E334Age $unknown 400
+            $found = Get-PraCleanupCandidate -Config $tree.Config -OlderThanDays 1 -TempFolder $tree.Temp
+            @($found.Items | Where-Object Kind -EQ 'Batch').Count | Should -Be 0
+            foreach ($folder in $applied.Folder, $half.Folder, $partial.Folder, (Join-Path $tree.Backups ('Batch-' + ('d' * 32))), (Join-Path $tree.Backups ('Batch-' + ('f' * 32))), $noProof.Folder, $foreignEnvironment.Folder, $unknown) {
+                Test-Path -LiteralPath $folder | Should -BeTrue
+                @($found.Items | Where-Object { $_.Path -eq $folder }).Count | Should -Be 0 -Because $folder
+            }
+            foreach ($folder in $applied.Folder, $half.Folder, $partial.Folder, (Join-Path $tree.Backups ('Batch-' + ('f' * 32))), $noProof.Folder, $foreignEnvironment.Folder, $unknown) {
+                @($found.Kept | Where-Object { $_.Path -eq $folder }).Count | Should -BeGreaterOrEqual 1 -Because $folder
+            }
+            (@($found.Kept | Where-Object { $_.Path -eq $applied.Folder })[0].Reason) | Should -Match 'not finished'
+            (@($found.Kept | Where-Object { $_.Path -eq $half.Folder })[0].Reason) | Should -Match '1 object\(s\) are not proven restored'
+        }
+    }
+    It 'lists a finished batch (every object restored by the proof of a Recover batch, or nothing written to Active Directory) when it is old enough, with its Recover batch after it, and deletes the Convert folder first' {
+        $tree = New-E334Tree
+        $convert = New-E334Batch $tree.Backups $script:E334Convert
+        $recover = New-E334Batch $tree.Backups $script:E334Recover -Operation Recover -SourceHash $convert.Sha -Restored $script:E334Guids
+        $idle = New-E334Batch $tree.Backups ('4' * 32) -NotApplied
+        $young = New-E334Batch $tree.Backups ('5' * 32) -NotApplied -Days 3
+        $found = Get-PraCleanupCandidate -Config $tree.Config -TempFolder $tree.Temp
+        @($found.Items | ForEach-Object { Split-Path $_.Path -Leaf } | Sort-Object) | Should -Be @(@($convert.Folder, $recover.Folder, $idle.Folder) | ForEach-Object { Split-Path $_ -Leaf } | Sort-Object)
+        @($found.Items | Where-Object Path -EQ $convert.Folder)[0].Reason | Should -Match 'rolled back and verified'
+        @($found.Items | Where-Object Path -EQ $idle.Folder)[0].Reason | Should -Match 'nothing was written to Active Directory'
+        @($found.Items | ForEach-Object Root | Get-PraOrdinalUnique) | Should -Be @($tree.Backups) -Because 'every item is inside a configured folder'
+        (@($found.Kept | Where-Object { $_.Path -eq $young.Folder })[0].Reason) | Should -Match 'kept until it is 30 day'
+        $order = New-Object 'Collections.Generic.List[string]'
+        $context = @{ LogFile = (Join-Path $tree.Root 'run.log'); VerboseEnabled = $false; Warnings = 0 }
+        $done = Invoke-PraCleanup -Config $tree.Config -Item @($found.Items) -ConfirmationWord 'CLEANUP' -TempFolder $tree.Temp -Context $context
+        @($done.Deleted).Count | Should -Be 3
+        [array]::IndexOf(@($done.Deleted), $convert.Folder) | Should -BeLessThan ([array]::IndexOf(@($done.Deleted), $recover.Folder)) -Because 'the proof of the rollback goes last'
+        Test-Path -LiteralPath $young.Folder | Should -BeTrue
+        $again = Get-PraCleanupCandidate -Config $tree.Config -TempFolder $tree.Temp
+        @($again.Items).Count | Should -Be 0
+    }
+    It 'refuses a reparse point: a batch that holds a junction is not listed and its target is never touched, a junction put in an item after the list was made makes it skipped, and a folder that is a junction is not searched' {
+        $tree = New-E334Tree
+        $outside = Join-Path $tree.Root 'outside'; $null = New-Item -ItemType Directory -Path $outside -Force; [IO.File]::WriteAllText((Join-Path $outside 'precious.txt'), 'keep')
+        $convert = New-E334Batch $tree.Backups $script:E334Convert
+        $recover = New-E334Batch $tree.Backups $script:E334Recover -Operation Recover -SourceHash $convert.Sha -Restored $script:E334Guids
+        $null = New-Item -ItemType Junction -Path (Join-Path $convert.Folder 'link') -Target $outside
+        Set-E334Age $recover.Folder 100
+        $found = Get-PraCleanupCandidate -Config $tree.Config -TempFolder $tree.Temp
+        @($found.Items | Where-Object Kind -EQ 'Batch').Count | Should -Be 0
+        (@($found.Kept | Where-Object { $_.Path -eq $convert.Folder })[0].Reason) | Should -Match 'reparse point that is not accepted is inside'
+        Test-Path -LiteralPath (Join-Path $outside 'precious.txt') | Should -BeTrue
+        $stale = Join-Path $tree.Logs 'preview-0123456789ab'; $null = New-Item -ItemType Directory -Path (Join-Path $stale ('Batch-' + $script:E334Convert)) -Force; Set-E334Age $stale 3
+        $listed = Get-PraCleanupCandidate -Config $tree.Config -TempFolder $tree.Temp
+        @($listed.Items | Where-Object Path -EQ $stale).Count | Should -Be 1
+        $null = New-Item -ItemType Junction -Path (Join-Path $stale ('Batch-' + $script:E334Convert) + '\sneaky') -Target $outside
+        $done = Invoke-PraCleanup -Config $tree.Config -Item @($listed.Items | Where-Object Path -EQ $stale) -ConfirmationWord 'cleanup' -TempFolder $tree.Temp
+        @($done.Deleted).Count | Should -Be 0
+        @($done.Skipped) | Should -Be @($stale)
+        Test-Path -LiteralPath (Join-Path $outside 'precious.txt') | Should -BeTrue
+        $linkedLogs = Join-Path $tree.Root 'linked-logs'
+        $null = New-Item -ItemType Junction -Path $linkedLogs -Target $outside
+        $config = @{ Environment = 'LAB'; Storage = @{ BackupFolder = $tree.Backups }; Logging = @{ Folder = $linkedLogs }; Report = @{ Folder = $tree.Reports }; Cleanup = @{ OlderThanDays = 30 } }
+        [IO.File]::WriteAllText((Join-Path $outside 'PRA_x_1a2b3c4d.log'), 'Audit: host=x'); Set-E334Age (Join-Path $outside 'PRA_x_1a2b3c4d.log') 100
+        $viaLink = Get-PraCleanupCandidate -Config $config -TempFolder $tree.Temp
+        @($viaLink.Items | Where-Object Kind -EQ 'Log').Count | Should -Be 0
+        @($viaLink.Notes).Count | Should -Be 1
+        $viaLink.Notes[0] | Should -Match 'is a reparse point that is not accepted: nothing is listed in it'
+    }
+    It 'lists the logs, transcripts, reports and effective configurations that carry the mark of the tool and are old enough, never the current run, and never a file that only has the name (<Culture>)' -ForEach @(@{ Culture = 'en-US' }, @{ Culture = 'fr-FR' }) {
+        Use-E334Culture $Culture {
+            $tree = New-E334Tree
+            $log = New-E334File (Join-Path $tree.Logs 'PRA_20260101_000000-aa_1a2b3c4d.log') 'Audit started: run x'
+            $transcript = New-E334File (Join-Path $tree.Logs 'PRA_20260101_000000-aa_1a2b3c4d.transcript.txt') ('Transcript started, output file is C:\x\PRA_20260101_000000-aa_1a2b3c4d.transcript.txt' + "`r`n")
+            $nameOnly = New-E334File (Join-Path $tree.Logs 'PRA_20260101_000000-bb_1a2b3c4e.log') 'somebody else wrote this'
+            $nameOnlyTranscript = New-E334File (Join-Path $tree.Logs 'PRA_20260101_000000-bb_1a2b3c4e.transcript.txt') 'no file name in it'
+            $young = New-E334File (Join-Path $tree.Logs 'PRA_20260101_000000-cc_1a2b3c4f.log') 'Audit: host' 5
+            $current = New-E334File (Join-Path $tree.Logs 'PRA_20260101_000000-dd_1a2b3c50.log') 'Audit: host' 100
+            $html = New-E334File (Join-Path $tree.Reports 'PRA_20260101_000000-aa_1a2b3c4d.html') '<html><title>PRA Remote Mailbox</title></html>'
+            $csv = New-E334File (Join-Path $tree.Reports 'PRA_20260101_000000-aa_1a2b3c4d.csv') ('"ObjectGuid";"SamAccountName"' + "`r`n")
+            $foreignHtml = New-E334File (Join-Path $tree.Reports 'PRA_20260101_000000-ee_1a2b3c51.html') '<html>a page of mine</html>'
+            $other = New-E334File (Join-Path $tree.Reports 'budget.csv') '"a";"b"'
+            $gui = Join-Path $tree.Logs 'gui\run-0123456789abcdef0123456789abcdef'; $null = New-Item -ItemType Directory -Path $gui -Force
+            $null = New-E334File (Join-Path $gui 'effective.config.psd1') "# Generated effective configuration for one run - never edit - the base file is unchanged.`r`n@{}"
+            Set-E334Age $gui 100
+            $guiForeign = Join-Path $tree.Logs 'gui\run-fedcba9876543210fedcba9876543210'; $null = New-Item -ItemType Directory -Path $guiForeign -Force
+            $null = New-E334File (Join-Path $guiForeign 'effective.config.psd1') '@{ MyOwn = 1 }'; Set-E334Age $guiForeign 100
+            $found = Get-PraCleanupCandidate -Config $tree.Config -TempFolder $tree.Temp -ExcludePath @($current)
+            @($found.Items | ForEach-Object Path | Sort-Object) | Should -Be @(@($log, $transcript, $html, $csv, $gui) | Sort-Object)
+            @($found.Items | Where-Object Path -EQ $log)[0].Kind | Should -BeExactly 'Log'
+            @($found.Items | Where-Object Path -EQ $transcript)[0].Kind | Should -BeExactly 'Transcript'
+            @($found.Items | Where-Object Path -EQ $gui)[0].Kind | Should -BeExactly 'EffectiveConfig'
+            $found.TotalBytes | Should -BeGreaterThan 0
+            foreach ($item in $found.Items) { $item.AgeDays | Should -BeGreaterThan 99; $item.Reason | Should -Not -BeNullOrEmpty }
+            $done = Invoke-PraCleanup -Config $tree.Config -Item @($found.Items) -ConfirmationWord 'CLEANUP' -TempFolder $tree.Temp -ExcludePath @($current)
+            @($done.Deleted).Count | Should -Be 5
+            foreach ($kept in $nameOnly, $nameOnlyTranscript, $young, $current, $foreignHtml, $other, $guiForeign) { Test-Path -LiteralPath $kept | Should -BeTrue -Because $kept }
+        }
+    }
+    It 'lists the temporary files of the Exchange Online child only when the name, the content and the age (24 hours) agree, and never outside the temporary folder' {
+        $tree = New-E334Tree
+        $id = 'ab' * 16
+        $started = New-E334File (Join-Path $tree.Temp ('praexo_' + $id + '.started')) '1' 0 30
+        $connected = New-E334File (Join-Path $tree.Temp ('praexo_' + $id + '.connected')) '1' 0 30
+        $applied = New-E334File (Join-Path $tree.Temp ('praexo_' + $id + '.applied.json')) '{"Receipts":[]}' 0 30
+        $progress = New-E334File (Join-Path $tree.Temp ('praexo_' + $id + '.progress.jsonl')) '{"Step":1}' 0 30
+        $freshOne = New-E334File (Join-Path $tree.Temp ('praexo_' + ('cd' * 16) + '.started')) '1' 0 2
+        $wrongContent = New-E334File (Join-Path $tree.Temp ('praexo_' + ('ef' * 16) + '.started')) 'someone else' 0 30
+        $badName = New-E334File (Join-Path $tree.Temp 'praexo_notahexid.started') '1' 0 30
+        $notJson = New-E334File (Join-Path $tree.Temp ('praexo_' + ('12' * 16) + '.applied.json')) 'plain text' 0 30
+        $folder = Join-Path $tree.Temp ('praexo_' + ('34' * 16)); $null = New-Item -ItemType Directory -Path $folder -Force
+        $null = New-E334File (Join-Path $folder 'child.ps1') "throw 'Invalid Exchange Online request.'" 0 30; Set-E334Age $folder 0 30
+        $foreignFolder = Join-Path $tree.Temp ('praexo_' + ('56' * 16)); $null = New-Item -ItemType Directory -Path $foreignFolder -Force
+        $null = New-E334File (Join-Path $foreignFolder 'child.ps1') 'Write-Host hello' 0 30; Set-E334Age $foreignFolder 0 30
+        $found = Get-PraCleanupCandidate -Config $tree.Config -TempFolder $tree.Temp
+        @($found.Items | Where-Object Kind -EQ 'ExoTemp' | ForEach-Object Path | Sort-Object) | Should -Be @(@($started, $connected, $applied, $progress, $folder) | Sort-Object)
+        foreach ($item in $found.Items) { $item.Root | Should -BeExactly ([IO.Path]::GetFullPath($tree.Temp).TrimEnd('\')) }
+        $done = Invoke-PraCleanup -Config $tree.Config -Item @($found.Items) -ConfirmationWord 'cleanup' -TempFolder $tree.Temp
+        @($done.Deleted).Count | Should -Be 5
+        foreach ($kept in $freshOne, $wrongContent, $badName, $notJson, $foreignFolder) { Test-Path -LiteralPath $kept | Should -BeTrue -Because $kept }
+    }
+}
+
+Describe 'Release 3.3.0 - the entry script: -Action Cleanup lists in a Preview and deletes nothing in an Apply that cannot ask for the typed word; Storage.Protect protects what the run writes and says which mode it uses (real main, synthetic AD and cloud barrier)' -Tag 'Release330E' {
+    It 'lists the old logs in a Preview with the table and the totals, deletes nothing, and in an Apply without a console (-Force does not replace the typed word) deletes nothing and says so' {
+        $runtime = New-GateRuntime -Name 'e-cleanup'
+        $log = Join-Path $runtime.Root 'logs\PRA_20260101_000000-aa_1a2b3c4d.log'
+        [IO.File]::WriteAllText($log, 'Audit: host=x'); (Get-Item -LiteralPath $log).LastWriteTimeUtc = [datetime]::UtcNow.AddDays(-120)
+        $stale = Join-Path $runtime.Root 'logs\preview-0123456789ab'; $null = New-Item -ItemType Directory -Path (Join-Path $stale ('Batch-' + ('a' * 32))) -Force
+        foreach ($item in @($stale, (Join-Path $stale ('Batch-' + ('a' * 32))))) { (Get-Item -LiteralPath $item).LastWriteTimeUtc = [datetime]::UtcNow.AddDays(-3) }
+        $preview = Invoke-GateProcess $runtime @{ Action = 'Cleanup'; Mode = 'Preview'; ConfigPath = $runtime.ConfigPath } -TimeoutSeconds 120
+        $preview.ExitCode | Should -Be 0
+        $preview.Output | Should -BeLike '*Items to clean up*2 item(s) can be deleted*'
+        $preview.Output | Should -Match 'Log\s+\d+\.\d\s+\d+ bytes\s+\S*PRA_20260101_000000-aa_1a2b3c4d\.log'
+        $preview.Output | Should -Match 'PreviewLeftover\s+\d+\.\d'
+        $preview.Output | Should -BeLike '*Total: 2 item(s)*'
+        $preview.Output | Should -BeLike '*Nothing was deleted. To delete the items listed above, run the same command with -Mode Apply*CLEANUP*'
+        Test-Path -LiteralPath $log | Should -BeTrue
+        $apply = Invoke-GateProcess $runtime @{ Action = 'Cleanup'; Mode = 'Apply'; Force = $true; ConfigPath = $runtime.ConfigPath } -TimeoutSeconds 120
+        $apply.ExitCode | Should -BeIn @(0, 2)
+        $apply.Output | Should -BeLike '*cannot ask for the typed word*-Force does not replace it*nothing was deleted*'
+        Test-Path -LiteralPath $log | Should -BeTrue
+        Test-Path -LiteralPath $stale | Should -BeTrue
+        @(Get-GateWrites $runtime).Count | Should -Be 0
+    }
+    It 'with Storage.Protect on, a Preview says which mode it will use and warns when the key is not there; an Apply stops before it writes anything; off, nothing is said' {
+        $runtime = New-GateRuntime -Name 'e-protect-missing'
+        $off = Invoke-GateProcess $runtime @{ Action = 'Convert'; Phase = 'AD'; Mode = 'Preview'; ConfigPath = $runtime.ConfigPath; SearchBase = 'OU=Gate,DC=gate,DC=invalid' } -TimeoutSeconds 120
+        $off.Output | Should -Not -BeLike '*Protection of the files at rest is on*'
+        $off.Output | Should -Match 'Protection of the files at rest\s+off\s+\[configuration file\]'
+        Set-GateConfigText $runtime { param($text) $text.Replace("Execution=@{Phase='Both'}", "Execution=@{Phase='Both'}`n Storage=@{BackupFolder='$($runtime.State.BackupFolder)';Protect='CERTIFICATE';CertificateThumbprint='$('0a' * 20)'}").Replace("Storage=@{BackupFolder='$($runtime.State.BackupFolder)';ForbiddenBackupRoots=@()}", '') }
+        $preview = Invoke-GateProcess $runtime @{ Action = 'Convert'; Phase = 'AD'; Mode = 'Preview'; ConfigPath = $runtime.ConfigPath; SearchBase = 'OU=Gate,DC=gate,DC=invalid' } -TimeoutSeconds 120
+        $preview.ExitCode | Should -BeIn @(0, 2)
+        $preview.Output | Should -BeLike ('*Protection of the files at rest is on (certificate ' + ('0A' * 20) + ')*Losing the key means losing those files*')
+        $preview.Output | Should -BeLike '*is not in CurrentUser\My or LocalMachine\My*An Apply of this run would stop before it writes anything*'
+        @(Get-GateWrites $runtime).Count | Should -Be 0
+        $apply = Invoke-GateProcess $runtime @{ Action = 'Convert'; Phase = 'AD'; Mode = 'Apply'; Force = $true; ConfigPath = $runtime.ConfigPath } -TimeoutSeconds 120
+        $apply.ExitCode | Should -Be 1
+        $apply.Output | Should -BeLike '*is not in CurrentUser\My or LocalMachine\My*Nothing was written*'
+        @(Get-GateWrites $runtime).Count | Should -Be 0
+        @(Get-ChildItem -LiteralPath $runtime.State.BackupFolder -Filter 'Convert-*.json' -Recurse -ErrorAction SilentlyContinue).Count | Should -Be 0
+    }
+    It 'with a key file, a Convert writes protected files that the run reads back, a later Recover Preview reads them with the key, names the file and the setting when the key is gone, and still reads them when the protection is off but the key file is set' {
+        $runtime = New-GateRuntime -Name 'e-protect-keyfile'
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        $keyFile = Join-Path $runtime.Root 'pra.key'; $null = New-PraAuthKeyFile -Path $keyFile
+        $withKey = { param($mode) Set-GateConfigText $runtime { param($text) ($text -replace "Storage=@\{[^}]*\}", "Storage=@{BackupFolder='$($runtime.State.BackupFolder)';ForbiddenBackupRoots=@();Protect='$mode';KeyFile='$keyFile'}") } }
+        & $withKey 'passPHRASE'
+        $convert = Invoke-GateProcess $runtime @{ Action = 'Convert'; Phase = 'AD'; Mode = 'Apply'; Force = $true; ConfigPath = $runtime.ConfigPath } -TimeoutSeconds 120
+        $convert.ExitCode | Should -BeIn @(0, 2) -Because $convert.Output
+        $convert.Output | Should -BeLike '*Protection of the files at rest is on (passphrase from the key file*'
+        $json = @(Get-ChildItem -LiteralPath $runtime.State.BackupFolder -Filter 'Convert-*.json' -Recurse)
+        $json.Count | Should -Be 1
+        Test-PraProtectedFile -Path $json[0].FullName | Should -BeTrue
+        foreach ($leaf in 'State-*.json', '*.clixml') { Test-PraProtectedFile -Path (@(Get-ChildItem -LiteralPath $json[0].DirectoryName -Filter $leaf)[0].FullName) | Should -BeTrue -Because $leaf }
+        [IO.File]::ReadAllText($json[0].FullName + '.sha256').Trim() | Should -BeExactly (Get-FileHash -LiteralPath $json[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        $batch = $convert.MainResult.BatchId
+        $batch | Should -Not -BeNullOrEmpty
+        $recover = Invoke-GateProcess $runtime @{ Action = 'Recover'; Phase = 'AD'; Mode = 'Preview'; Batch = $batch; ConfigPath = $runtime.ConfigPath } -TimeoutSeconds 120
+        $recover.ExitCode | Should -BeIn @(0, 2) -Because $recover.Output
+        $recover.Output | Should -Not -BeLike '*is protected and this run cannot read it*'
+        & $withKey 'Off'
+        $off = Invoke-GateProcess $runtime @{ Action = 'Recover'; Phase = 'AD'; Mode = 'Preview'; Batch = $batch; ConfigPath = $runtime.ConfigPath } -TimeoutSeconds 120
+        $off.ExitCode | Should -BeIn @(0, 2) -Because 'a protected file is read with the key file even when the protection is off'
+        Set-GateConfigText $runtime { param($text) ($text -replace "Storage=@\{[^}]*\}", "Storage=@{BackupFolder='$($runtime.State.BackupFolder)';ForbiddenBackupRoots=@()}") }
+        $blind = Invoke-GateProcess $runtime @{ Action = 'Recover'; Phase = 'AD'; Mode = 'Preview'; Batch = $batch; ConfigPath = $runtime.ConfigPath } -TimeoutSeconds 120
+        $blind.ExitCode | Should -Be 1
+        $blind.Output | Should -BeLike ("*'" + $json[0].Name + "'*is protected and this run cannot read it*Storage.KeyFile*")
+        @(Get-GateWrites $runtime).Count | Should -BeGreaterThan 0
     }
 }

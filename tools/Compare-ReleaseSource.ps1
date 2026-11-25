@@ -46,7 +46,7 @@ $maximumTotalBytes = 2GB
 $emptiedKeys = @(
     @{ Key = 'DomainController'; Count = 1 }, @{ Key = 'SearchBase'; Count = 1 }, @{ Key = 'GroupDN'; Count = 2 }, @{ Key = 'CsvPath'; Count = 2 },
     @{ Key = 'RoutingDomain'; Count = 1 }, @{ Key = 'Server'; Count = 1 }, @{ Key = 'TenantId'; Count = 1 }, @{ Key = 'Organization'; Count = 1 },
-    @{ Key = 'AppId'; Count = 1 }, @{ Key = 'CertificateThumbprint'; Count = 1 }, @{ Key = 'UserPrincipalName'; Count = 1 }
+    @{ Key = 'AppId'; Count = 1 }, @{ Key = 'CertificateThumbprint'; Count = 2 }, @{ Key = 'UserPrincipalName'; Count = 1 }
 )
 $configurationPath = 'config/PraRemoteMailbox.config.psd1'
 

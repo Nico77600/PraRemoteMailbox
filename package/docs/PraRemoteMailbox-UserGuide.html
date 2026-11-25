@@ -898,6 +898,26 @@ footer { margin-top: 48px; padding-top: 20px; border-top: 1px solid var(--cp-bor
 <td>Give the line to your administrator. It holds the command that closes the door.</td>
 </tr>
 <tr>
+<td><em>The file '…' is protected and this run cannot read it</em></td>
+<td>Your administrator turned on the protection of the backups and packages. This server or this account does not have the key (a certificate, a key file or a passphrase). <strong>Nothing was changed.</strong></td>
+<td>Give the message to your administrator: it names the file and the key it needs. Do not copy the file again, it is not damaged.</td>
+</tr>
+<tr>
+<td><em>The file '…' was changed or damaged (its authentication tag does not match)</em></td>
+<td>A protected file is not the one that was written. It is refused.</td>
+<td>Copy the file again from the other server. If it stays the same, stop and ask.</td>
+</tr>
+<tr>
+<td>An orange line <em>N object(s) are likely to be refused by Active Directory when this is applied</em></td>
+<td>The Preview read the permissions of these people in the directory. Your account may be refused when it writes them. <strong>Nothing was changed.</strong></td>
+<td>Give the line to your administrator. It holds the command that shows the permissions of the first person. The run is not stopped: the real run stops at the first refusal.</td>
+</tr>
+<tr>
+<td>An orange line <em>N file(s) cannot be compared with the originals kept on this server</em></td>
+<td>The files of the package are protected and this server cannot open them. It cannot tell whether they are the same as the files it kept. They are <strong>not</strong> known to differ.</td>
+<td>Ask your administrator to give this server the key.</td>
+</tr>
+<tr>
 <td>An orange line <em>No Windows event is written in this run …</em></td>
 <td>Your administrator did not yet register the place where the tool records each Apply in the Windows event log. The tool goes on.</td>
 <td>Give the line to your administrator. It holds the command, to run once as administrator.</td>
@@ -911,11 +931,6 @@ footer { margin-top: 48px; padding-top: 20px; border-top: 1px solid var(--cp-bor
 <td>An orange line <em>Package integrity: the certificate chain of the publisher cannot be built</em></td>
 <td>This computer cannot check the certificate of the publisher (no Internet, as on an isolated server). The signature itself is valid, so the tool starts.</td>
 <td>Nothing to do. Your administrator can install the publisher certificate to remove the line.</td>
-</tr>
-<tr>
-<td>An orange line <em>Cloud.IdentityCheck = Off</em></td>
-<td>Your administrator turned off the check of the Microsoft 365 account of each person. The run records it.</td>
-<td>Read it to your administrator.</td>
 </tr>
 <tr>
 <td>The button <strong>Choose a task</strong> is <strong>grey</strong></td>
@@ -1209,7 +1224,7 @@ footer { margin-top: 48px; padding-top: 20px; border-top: 1px solid var(--cp-bor
 </tbody>
 </table></div>
 </div></section>
-<footer>PRA Remote Mailbox 3.2.0 · Nicolas Fabert · generated 2026-11-25 17:11 from PraRemoteMailbox-Guide.md</footer></main>
+<footer>PRA Remote Mailbox 3.2.0 · Nicolas Fabert · generated 2026-11-25 20:23 from PraRemoteMailbox-Guide.md</footer></main>
 <button type="button" id="to-top" title="Back to top"><svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 14 6-6 6 6"/></svg></button>
 <dialog id="zoom"></dialog>
 <script>
