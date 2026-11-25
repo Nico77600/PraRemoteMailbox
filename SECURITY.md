@@ -26,7 +26,7 @@ Obtain releases from the official Nico77600 repository only, from the *Assets* o
 
 - **Signing certificate.** Every PowerShell file of the package and the manifest `PackageIntegrity.psd1` carry the owner's timestamped Authenticode signature. The thumbprint of the certificate is `0F28E442889F17B5F4D251E8F96E7CC6E2C9C6D6`. The tool checks the signatures and every other file against the signed manifest at every start, and has no unsigned mode.
 - **Attestation.** A workflow of this repository attests the published ZIP.
-- **Bill of materials.** Each release carries a bill of materials (`PraRemoteMailbox-<version>.zip.spdx.json`, SPDX 2.3) and a dependency declaration (`PraRemoteMailbox-<version>-dependencies.md`). No third-party code is bundled: PowerShell and the modules that the tool requires are declared as required, not shipped.
+- **Bill of materials.** Each release from 3.3.0 carries a bill of materials (`PraRemoteMailbox-<version>.zip.spdx.json`, SPDX 2.3) and a dependency declaration (`PraRemoteMailbox-<version>-dependencies.md`). No third-party code is bundled: PowerShell and the modules that the tool requires are declared as required, not shipped.
 - **Immutable releases.** New immutable releases preserve their published assets and associated tag. Existing releases are not made immutable retroactively. Corrections are published as a new version rather than replacing a released file.
 
 ### Verify a release
@@ -54,9 +54,9 @@ The signing certificate ends on 13 October 2027. Its renewal follows this runboo
 
 1. The renewal starts 90 days before the end date. A monthly check of the repository warns from that day and fails once the certificate has ended.
 2. The new certificate has an RSA key of 3072 bits or more, or an ECDSA P-384 key.
-3. Every signed file is signed again, with a timestamp. The manifest is generated again from the signed bytes and signed. The thumbprint is changed, in one change, in every place that holds it: the eleven signed files, the pin file of the repository checks (with the end date), the package builder, the tests and the documents.
+3. Every signed file is signed again, with a timestamp. The manifest is generated again from the signed bytes and signed. The thumbprint is changed, in one change, in every place that holds it: the ten signed files that hold it (all eleven signed files are signed again), the pin file of the repository checks (with the end date), the package builder, the tests and the documents.
 4. The next release is signed with the new certificate. Its notes and this page give the new thumbprint and the date of the change.
-5. Earlier releases stay verifiable, because their signatures are timestamped, but they keep the old thumbprint and receive no fix.
+5. Earlier releases stay verifiable, because their signatures are timestamped, but they keep the old thumbprint and receive no fix. On a server without the publisher's root certificate, a release signed with the old certificate stops starting after the old certificate ends (the offline acceptance needs a certificate that is valid on the day): install the root certificate, or move to a release signed with the new one.
 
 What it changes for you: if you trust the publisher by its certificate (the `AllSigned` execution policy, an application control rule), add the new certificate before you install the first release signed with it, after comparing its thumbprint with the one given here and in the release notes.
 

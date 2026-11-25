@@ -131,7 +131,12 @@ Describe 'No private name in the documents' {
     ) {
         $text = Read-Doc $Path
         $text = [regex]::Replace($text, 'data:image/png;base64,[A-Za-z0-9+/=]+', 'data:image')
-        $text | Should -Not -Match '(?i)nfabert|REDMOND|DESKTOP-[A-Z0-9]|C:\\Users\\|\\AppData\\|scratchpad|Temp\\claude'
+        $generic = 'Administrator', 'SYSTEM', 'WORKGROUP', 'runner', 'runneradmin'
+        $local = foreach ($value in $env:USERNAME, $env:USERDOMAIN, [IO.Path]::GetTempPath().TrimEnd('\')) {
+            if (-not [string]::IsNullOrWhiteSpace($value) -and $value.Length -ge 4 -and $value -notin $generic) { [regex]::Escape($value) }
+        }
+        $pattern = '(?i)' + ((@('DESKTOP-[A-Z0-9]', 'C:\\Users\\', '\\AppData\\') + @($local)) -join '|')
+        $text | Should -Not -Match $pattern
     }
 }
 

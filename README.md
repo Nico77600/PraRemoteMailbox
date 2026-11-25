@@ -35,7 +35,7 @@
 > The `Install-Module` commands in this documentation use `-Force`, so they also update or reinstall a module that is already installed. If an older version still conflicts, close every PowerShell window, open a new one (as administrator for `-Scope AllUsers`), run `Uninstall-Module <ModuleName> -AllVersions -Force`, then run the `Install-Module` command again.
 
 > [!IMPORTANT]
-> **PowerShell 7.6 is required (`pwsh.exe`).** Windows PowerShell 5.1 and PowerShell 7.5 or earlier are refused before any code runs; install PowerShell 7.6 LTS first (`winget install Microsoft.PowerShell`, or the MSI from https://aka.ms/powershell). The **2.2.x releases remain the Windows PowerShell 5.1 version** for servers that cannot have PowerShell 7. Backups, proofs and Finalize packages written by older versions are still read and restore unchanged (the formats did not change, [reference guide](package/docs/PraRemoteMailbox-Guide.md) annex D).
+> **PowerShell 7.6 is required (`pwsh.exe`).** Windows PowerShell 5.1 and PowerShell 7.5 or earlier are refused before any code runs; install PowerShell 7.6 LTS first (`winget install Microsoft.PowerShell`, or the MSI from https://aka.ms/powershell). The **2.2.x releases remain the Windows PowerShell 5.1 version** for servers that cannot have PowerShell 7; 2.2.x is no longer supported and receives no fix. Backups, proofs and Finalize packages written by older versions are still read and restore unchanged (the formats did not change, [reference guide](package/docs/PraRemoteMailbox-Guide.md) annex D).
 
 ## Why
 
@@ -231,7 +231,7 @@ Every run writes a log, a PowerShell transcript, a CSV and an HTML report. Exit 
 | Item | Requirement |
 |---|---|
 | Scenario | Hybrid Exchange organisation (Exchange Server + Exchange Online) synchronised by **Entra Connect**. Exchange on-premises is not needed (it is down); Active Directory and Entra Connect must work (both lost: [PRA Cloud Mailbox](https://github.com/Nico77600/PraCloudMailbox)) |
-| PowerShell | **PowerShell 7.6** (`pwsh.exe`) for the operations and the window. Windows PowerShell 5.1 and PowerShell 7.5 or earlier are refused (use the 2.2.x release on Windows PowerShell 5.1) |
+| PowerShell | **PowerShell 7.6** (`pwsh.exe`) for the operations and the window. Windows PowerShell 5.1 and PowerShell 7.5 or earlier are refused (use the 2.2.x release on Windows PowerShell 5.1; 2.2.x is no longer supported and receives no fix) |
 | Modules | RSAT `ActiveDirectory` (native in PowerShell 7 on Windows 10 1809+ / Windows Server 2019+), `ExchangeOnlineManagement` 3.10.1 or later and `Microsoft.Graph.Authentication` / `Microsoft.Graph.Users` 2.41.1 or later (both Graph modules in one same version), installed **for PowerShell 7**; `ADSync` on the Entra Connect server (loaded through the Windows PowerShell compatibility layer when used locally) |
 | Licences | A licence group that gives Exchange Online to the users (shared mailboxes need no licence) |
 | Console | Windows Terminal for emoji and colours; the classic console shows symbols |
@@ -292,7 +292,7 @@ The gate runs the real entry script against a synthetic Active Directory, Entra 
 ## Security and support
 
 - **Supported version.** Only the latest release receives fixes. A fix is a new version that replaces the package folder; watch the releases and the security advisories of this repository to be told. No support period is promised: this is a personal project, provided AS-IS.
-- **Verify what you download.** The ZIP is signed by its owner, attested, and comes with a bill of materials. The checks, the thumbprint of the signing certificate and the renewal of the certificate are in [SECURITY.md](SECURITY.md); the commands are in the [reference guide, chapter 5](package/docs/PraRemoteMailbox-Guide.md#verify-what-you-downloaded).
+- **Verify what you download.** The files in the ZIP are signed by their owner; the ZIP is attested and comes with a bill of materials. The checks, the thumbprint of the signing certificate and the renewal of the certificate are in [SECURITY.md](SECURITY.md); the commands are in the [reference guide, chapter 5](package/docs/PraRemoteMailbox-Guide.md#verify-what-you-downloaded).
 - **Report a vulnerability** privately through the Security tab of this repository. Reports go to the maintainer only, and contributions (pull requests) are not accepted.
 - **Your data.** The organisation that runs the tool is the controller of the data that the tool extracts and stores (a backup of every attribute of the users in scope with their security descriptors, the permission reports, the packages). Keep it protected and delete it once the rollback is verified: [reference guide, chapter 10](package/docs/PraRemoteMailbox-Guide.md#data-handling).
 

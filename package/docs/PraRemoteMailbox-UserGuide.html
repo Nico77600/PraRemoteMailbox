@@ -404,7 +404,7 @@ footer { margin-top: 48px; padding-top: 20px; border-top: 1px solid var(--cp-bor
 </ul>
 <h3 id="ask-your-administrator-for-these-rights">Ask your administrator for these rights</h3>
 <p>You do not need to understand these lists. Give them to your administrator. There are two lists. The <strong>quick list</strong> works fast, but it gives more than the tool needs. The <strong>exact list</strong> gives only what the tool needs. The exact technical table is in the <a href="PraRemoteMailbox-Guide.html#permissions">reference guide, chapter 4</a>. The reference guide is the file <code>PraRemoteMailbox-Guide.html</code>, in the same <code>docs</code> folder as this guide.</p>
-<p><strong>The quick list.</strong> Use it to try the tool, or for a first run. Your administrator never has to give these rights. Review them after the test.</p>
+<p><strong>The quick list.</strong> Use it to try the tool, or for a first run. These rights are not required. The exact list below is enough. Review them after the test.</p>
 <div class="table-wrap"><table>
 <thead>
 <tr>
@@ -721,7 +721,7 @@ footer { margin-top: 48px; padding-top: 20px; border-top: 1px solid var(--cp-bor
 <li>Press <strong>Open folder</strong>. The folder with the file opens.</li>
 <li><strong>Copy these two files</strong> to the cloud server, into the same folder. They are the <code>.zip</code> file and the <code>.zip.sha256</code> file. Use a USB key, a shared folder, or any way your company allows. Do not rename them. Without the <code>.sha256</code> file, the cloud server refuses the package.</li>
 <li>Keep the files. Do not delete them on the first server.</li>
-<li>If the way you carry the files is not safe, call the person at the other server. Read to him the <strong>fingerprint</strong> of the package. It is 20 letters and digits, like <code>3FA9-C21B-07DE-55A0-91C4</code>. The run of the first server shows it. The cloud server shows the same one. If they differ, do not go on.</li>
+<li>If the way you carry the files is not safe, call the person at the other server. Read to them the <strong>fingerprint</strong> of the package. It is 20 letters and digits, like <code>3FA9-C21B-07DE-55A0-91C4</code>. The run of the first server shows it. The cloud server shows the same one. If they differ, do not go on.</li>
 </ol>
 <p><strong>If not:</strong> if the page says <strong>Pending</strong>, this is <strong>normal</strong>. It means: &quot;The directory part is done. The cloud part remains.&quot; It is not an error.</p>
 <p><strong>Part 2 · On the cloud server</strong> (the machine that reaches Microsoft 365). Open the console there. On <strong>Setup</strong>, a red light for <strong>RSAT ActiveDirectory</strong> is normal here. Press <strong>Choose a task →</strong>. Click <strong>Move mailboxes to Exchange Online</strong>. Click <strong>Continue a batch (cloud part)</strong>.</p>
@@ -877,7 +877,7 @@ footer { margin-top: 48px; padding-top: 20px; border-top: 1px solid var(--cp-bor
 <li>Keep the folders <code>Backups</code>, <code>logs</code> and <code>reports</code> on a protected disk. Only the people who run the tool may read them.</li>
 <li>Do not put them on a shared folder that other people can read.</li>
 <li>Keep each backup until the rollback is finished and checked. The backup is the only way back.</li>
-<li>Then ask your administrator to archive or delete them. The command <code>-Action Cleanup</code> shows what can be deleted. It deletes nothing until you type a word.</li>
+<li>Then ask your administrator to archive or delete them. The command <code>-Action Cleanup</code> shows what can be deleted. It deletes nothing until you type the word <strong>CLEANUP</strong>.</li>
 <li>Delete the copies on USB keys and shared folders too.</li>
 <li>Your company is responsible for this data. Follow its own rules for personal data.</li>
 </ul>
@@ -929,7 +929,7 @@ footer { margin-top: 48px; padding-top: 20px; border-top: 1px solid var(--cp-bor
 <td>Copy the <code>.auth</code> file with the package, <strong>three files</strong> together. If it still does not match, stop and ask.</td>
 </tr>
 <tr>
-<td>An orange line <em>A proof is dated in the future: the clocks of the two servers differ</em></td>
+<td>The <strong>Next steps</strong> say <em>A proof is dated in the future: the clocks of the two servers differ</em></td>
 <td>The time of the two servers is not the same. The tool refuses a proof that comes from the future. <strong>Nothing was changed.</strong></td>
 <td>Ask your administrator to give both servers the same time source. Then run the <strong>Check</strong> again on the cloud server.</td>
 </tr>
@@ -1275,7 +1275,7 @@ footer { margin-top: 48px; padding-top: 20px; border-top: 1px solid var(--cp-bor
 </tbody>
 </table></div>
 </div></section>
-<footer>PRA Remote Mailbox 3.3.0 · Nicolas Fabert · generated 2026-11-25 22:53 from PraRemoteMailbox-Guide.md</footer></main>
+<footer>PRA Remote Mailbox 3.3.0 · Nicolas Fabert · generated 2026-11-25 23:12 from PraRemoteMailbox-Guide.md</footer></main>
 <button type="button" id="to-top" title="Back to top"><svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 14 6-6 6 6"/></svg></button>
 <dialog id="zoom"></dialog>
 <script>

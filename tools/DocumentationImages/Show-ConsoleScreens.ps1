@@ -151,7 +151,7 @@ try {
     $syntheticRoot = 'D:\PRA\PraRemoteMailbox'
     function Walk($element, [scriptblock]$visit) { & $visit $element; $n = [Windows.Media.VisualTreeHelper]::GetChildrenCount($element); for ($i = 0; $i -lt $n; $i++) { Walk ([Windows.Media.VisualTreeHelper]::GetChild($element, $i)) $visit } }
     function Mask($text) { if (-not $text) { return $text }; ([string]$text).Replace((Join-Path $root 'Backups'), 'D:\PRA\Backups').Replace($root, $syntheticRoot) }
-    $leak = (@($real | ForEach-Object { [regex]::Escape($_) }) + @('REDMOND', 'DESKTOP-', 'C:\\Users', '\\AppData\\', 'scratchpad', 'Temp\\claude')) -join '|'
+    $leak = (@($real | ForEach-Object { [regex]::Escape($_) }) + @([regex]::Escape([IO.Path]::GetTempPath().TrimEnd('\')), 'DESKTOP-', 'C:\\Users', '\\AppData\\')) -join '|'
     $null = New-Item -ItemType Directory -Path $Shots -Force
     $theme = $Theme.ToLowerInvariant()
     function Get-Bounds($name) {

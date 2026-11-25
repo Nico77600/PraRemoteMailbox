@@ -52,7 +52,7 @@ The **window** opens with `pwsh -STA -File .\Invoke-PraRemoteMailbox.ps1 -Gui` (
 It starts no operation automatically. The offline test gate checks every version. Live validation is recorded in [annex B](#annex-b--lab-test-campaign-2026-09-30) and in the README for the versions that had it: the last full lab campaign used 3.2.0, on two servers (Convert, Recover, the retention check before a Recover, interrupted runs). The checks added since are proven by the gate; replay the list of [annex B](#annex-b--lab-test-campaign-2026-09-30) in your own rehearsal before the real day.
 
 > [!IMPORTANT]
-> **PowerShell 7.6 is required.** PowerShell 7.6 LTS is the only supported PowerShell 7 line. Windows PowerShell 5.1 (`powershell.exe`) and PowerShell 7.5 or earlier are refused by `#Requires` before any code runs: install PowerShell 7.6 LTS (`winget install Microsoft.PowerShell`, or the MSI from https://aka.ms/powershell, with Microsoft Update) before the upgrade. The **2.2.x releases remain the Windows PowerShell 5.1 version**: keep them for a server that cannot have PowerShell 7. **Backups, proofs and Finalize packages written by older versions are still read and restore unchanged** (same formats, [annex D](#annex-d--file-formats)), and the files written by 3.0.0 stay readable by 2.2.x.
+> **PowerShell 7.6 is required.** PowerShell 7.6 LTS is the only supported PowerShell 7 line. Windows PowerShell 5.1 (`powershell.exe`) and PowerShell 7.5 or earlier are refused by `#Requires` before any code runs: install PowerShell 7.6 LTS (`winget install Microsoft.PowerShell`, or the MSI from https://aka.ms/powershell, with Microsoft Update) before the upgrade. The **2.2.x releases remain the Windows PowerShell 5.1 version**: keep them for a server that cannot have PowerShell 7; 2.2.x is no longer supported and receives no fix. **Backups, proofs and Finalize packages written by older versions are still read and restore unchanged** (same formats, [annex D](#annex-d--file-formats)), and the files written by 3.0.0 stay readable by 2.2.x (not the files written with `Storage.Protect`).
 
 # Part I · Understand
 
@@ -493,7 +493,7 @@ Get-ChildItem .\PraRemoteMailbox-<version> -Recurse -File -Include *.ps1, *.psm1
 
 The thumbprint must be `0F28E442889F17B5F4D251E8F96E7CC6E2C9C6D6`. The status is `Valid` where Windows trusts the publisher; on a computer without the public root it can read `UnknownError` with the right thumbprint (see *An isolated server* below). The tool repeats check 3 at every start and compares every other file with the signed manifest. A valid signature or attestation proves the origin and the integrity of the files, not the absence of vulnerabilities.
 
-For a review, `tools\Compare-ReleaseSource.ps1` (in the repository) compares a ZIP with the commit of its tag, byte for byte, and says what that proves. Each release carries a bill of materials (`PraRemoteMailbox-<version>.zip.spdx.json`) and a dependency declaration (`PraRemoteMailbox-<version>-dependencies.md`): no third-party code is bundled, and the PowerShell and the modules that the tool requires are listed as required, not shipped. The process, the supported versions and the renewal of the signing certificate are in [SECURITY.md](https://github.com/Nico77600/PraRemoteMailbox/blob/main/SECURITY.md).
+For a review, `tools\Compare-ReleaseSource.ps1` (in the repository) compares a ZIP with the commit of its tag, byte for byte, and says what that proves. Each release from 3.3.0 carries a bill of materials (`PraRemoteMailbox-<version>.zip.spdx.json`) and a dependency declaration (`PraRemoteMailbox-<version>-dependencies.md`): no third-party code is bundled, and the PowerShell and the modules that the tool requires are listed as required, not shipped. The process, the supported versions and the renewal of the signing certificate are in [SECURITY.md](https://github.com/Nico77600/PraRemoteMailbox/blob/main/SECURITY.md).
 
 ### Package integrity
 The installed package is verified every time it starts. `module\Test-PackageIntegrity.ps1` and `PackageIntegrity.psd1` must carry the owner's timestamped Authenticode signature (certificate thumbprint `0F28E442889F17B5F4D251E8F96E7CC6E2C9C6D6`), every PowerShell file of the package must be signed by the same owner, and every stable file (modules, XAML, report template, sample CSV files, README, licence, change log, guide, images) must match the signed manifest. A changed, missing, duplicated, unexpected or reparse-point file stops `Invoke-PraRemoteMailbox.ps1`, the modules and the GUI helper **before** any import, window or operation. There is no unsigned mode, no switch and no environment variable to bypass it.
@@ -562,7 +562,7 @@ Do this when the work is finished and the rollback is verified. The tool install
 | The package folder | Delete it with its `Backups`, `logs` and `reports` when you no longer need them (next line). |
 | The backups, the logs, the reports and every copy | `-Action Cleanup` lists and deletes the finished batches, the old logs and the reports ([chapter 10](#cleaning-up)). Copies on a share, on removable media, in a snapshot or in your backup product are yours to delete. **Deleting a file on a share, on an SSD or in a snapshot is not a secure erasure**: follow your own procedure for sensitive data. |
 | The Windows event source | Registered once by the first Apply as administrator: `[System.Diagnostics.EventLog]::DeleteEventSource('PraRemoteMailbox')`. The events already written stay in the *Application* log until your policy clears it. |
-| The application certificate (if you made it) | In `Cert:\CurrentUser\My` of the account that ran the tool: `Remove-Item Cert:\CurrentUser\My\<thumbprint>`; delete the `.cer` file and any exported copy of the key. |
+| The application certificate (if you made it) | In `Cert:\CurrentUser\My` of the account that ran the tool: `Remove-Item Cert:\CurrentUser\My\<thumbprint> -DeleteKey`; delete the `.cer` file and any exported copy of the key. |
 | The application and its consent (if you made it) | `az ad app delete --id <AppId>`, then check that the enterprise application and the assignment of the *Exchange Recipient Administrator* role are gone. |
 | The Entra roles and the consent for the operators | Remove the roles that you gave for the work (*Exchange Recipient Administrator*, *Global Reader*) and the consent to `User.Read.All` if it was given only for the tool. |
 | The delegated rights in Active Directory | `dsacls <OU> /R CONTOSO\PRA-Operators` removes every entry of the group on the OU, and the same on the licence group; then remove the group or its members. |
@@ -1524,7 +1524,7 @@ Release 3.0.0 (2026-11-05, signed and timestamped, PowerShell 7.5+): **764 tests
 
 Release 2.3.0 (2026-11-03, unreleased source, working tree **not yet signed**): **506 tests, 506 passed**, 0 analyzer error; the native-state test accepts the fail-closed state of the unsigned package. Run the gate from a Windows PowerShell whose `PSModulePath` does not start with the PowerShell 7 module folders (the tests start `powershell.exe` children that inherit it).
 
-Release 2.0.0 (2026-10-01, VMLLM): **279 tests, 279 passed**, 0 analyzer error, about 12 minutes — evidence `tests\evidence\gate\v2.0.0-release`. The only analyzer warnings on the delivered files are expected: `Write-Host` in the console module (14, by design) and `ConvertFrom-Markdown` in the documentation builder (6, PowerShell 7 tool). Compared with the 325 tests of 1.3.6, the 61 combinations of the removed path options (`-BackupFile`, `-StateFile`, `-LogPath`, `-TranscriptPath`, `-ReportDirectory`) are replaced by 9 tests of `-Batch` and of the confirmation.
+Release 2.0.0 (2026-10-01, OPS01): **279 tests, 279 passed**, 0 analyzer error, about 12 minutes — evidence `tests\evidence\gate\v2.0.0-release`. The only analyzer warnings on the delivered files are expected: `Write-Host` in the console module (14, by design) and `ConvertFrom-Markdown` in the documentation builder (6, PowerShell 7 tool). Compared with the 325 tests of 1.3.6, the 61 combinations of the removed path options (`-BackupFile`, `-StateFile`, `-LogPath`, `-TranscriptPath`, `-ReportDirectory`) are replaced by 9 tests of `-Batch` and of the confirmation.
 
 ### The documentation and its pictures
 
@@ -1635,9 +1635,9 @@ After a change of the engine, repeat the campaign of [annex B](#annex-b--lab-tes
 
 > **In short:** What was tested in a lab, and what is still to replay for 3.0.0.
 
-Lab Active Directory domain (two domain controllers DC1 and DC2, Entra Connect on AADC, Exchange servers stopped = disaster), Microsoft 365 test tenant, operator account `LAB\pra-operator`, certificate sign-in. Objects of `OU=PRA-PILOT-OU`: `pra-user04`, `pra-user05` (user mailboxes), `pra-shared02`, `pra-shared03` (shared mailboxes, 3 FullAccess + 3 SendAs each).
+Lab Active Directory domain (two domain controllers DC01 and DC02, Entra Connect on SYNC01, Exchange servers stopped = disaster), Microsoft 365 test tenant, operator account `CONTOSO\pra-operator`, certificate sign-in. Objects of `OU=PRA-PILOT-OU`: `pra-user04`, `pra-user05` (user mailboxes), `pra-shared02`, `pra-shared03` (shared mailboxes, 3 FullAccess + 3 SendAs each).
 
-All runs were made with the **real** script on `VMLLM` (Windows PowerShell 5.1), against the real directory, the real Entra Connect server and the real tenant. Result: **28 runs**: 26 PASS, and 2 runs (T17, T18) that found defects 3 and 4, fixed since and covered by the gate (list below).
+All runs were made with the **real** script on `OPS01` (Windows PowerShell 5.1), against the real directory, the real Entra Connect server and the real tenant. Result: **28 runs**: 26 PASS, and 2 runs (T17, T18) that found defects 3 and 4, fixed since and covered by the gate (list below).
 
 | # | Command (short form) | What was checked | Result |
 |---|---|---|---|
@@ -1679,7 +1679,7 @@ Defects found by the campaign and fixed in 2.0.0 (all now covered by the gate):
 
 The lab was left as before the tests: T16 test material removed (groups deleted, `msExchMailboxSecurityDescriptor` identical to its copy taken before the test, `publicDelegates` empty), `pra-shared03` back on-premises.
 
-Lab fixes made before the campaign (outside the tool): domain controller `DC2` had not replicated from `DC1` since 2026-09-18 (Kerberos `0x80090322`, stale KDC ticket); fixed by purging the tickets of the computer account and forcing the replication. Account `LAB\pra-operator` and the lab application ([annex C](#annex-c--certificate-sign-in-application)) were created for the campaign.
+Lab fixes made before the campaign (outside the tool): domain controller `DC02` had not replicated from `DC01` since 2026-09-18 (Kerberos `0x80090322`, stale KDC ticket); fixed by purging the tickets of the computer account and forcing the replication. Account `CONTOSO\pra-operator` and the lab application ([annex C](#annex-c--certificate-sign-in-application)) were created for the campaign.
 
 <!-- icon: key -->
 ### Lab revalidation of the PowerShell 7 engine (3.0.0)
