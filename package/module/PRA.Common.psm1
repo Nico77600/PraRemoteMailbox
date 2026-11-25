@@ -21,7 +21,7 @@
     Version : 3.2.0
     History : see CHANGELOG.md
 #>
-#Requires -Version 7.5
+#Requires -Version 7.6
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 # >>> PRA package integrity bootstrap: identical in every runtime PowerShell file (checked by the tests).
@@ -63,6 +63,98 @@ $ErrorActionPreference = 'Stop'
         if (-not ($tag -band 0x20000000L) -and ((($tag -band 0xFFFF0FFFL) -eq 0x9000001AL) -or $tag -eq 0x80000013L -or $tag -eq 0x80000017L)) { return $null }
         return $tag.ToString('X8')
     }
+    # The publisher is accepted on the pinned thumbprint when only the certificate chain of the signature cannot be built here (an isolated server: no root, no revocation list). The
+    # signature value, the signed digest of the text, the signer and the timestamp token are checked without the chain; the chain, evaluated at the time of the timestamp, may only report an
+    # untrusted root, a partial chain or an unknown revocation status. The timestamp token must verify, cover the signature value and lie within the validity of the signer certificate, which must also be valid now. A changed
+    # text, a changed signature value, another signer, text outside the signature block, a missing or invalid timestamp or any other chain error is refused.
+    function Test-ChainOnlySignature {
+        param([Parameter(Mandatory)]$Signature, [Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Thumbprint)
+        $status = [string]$Signature.Status
+        if (-not [string]::Equals($status, 'UnknownError', [StringComparison]::Ordinal)) { return $false }
+        if ($null -eq $Signature.SignerCertificate -or -not [string]::Equals([string]$Signature.SignerCertificate.Thumbprint, $Thumbprint, [StringComparison]::Ordinal) -or $null -eq $Signature.TimeStamperCertificate) { return $false }
+        $chain = $null
+        try {
+            $bytes = [IO.File]::ReadAllBytes($Path)
+            if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) { return $false }
+            $text = [Text.Encoding]::UTF8.GetString($bytes)
+            $marker = '# SIG # Begin signature block'
+            $endMarker = '# SIG # End signature block'
+            $begin = $text.LastIndexOf($marker, [StringComparison]::Ordinal)
+            $end = $text.LastIndexOf($endMarker, [StringComparison]::Ordinal)
+            if ($begin -lt 2 -or $end -lt $begin) { return $false }
+            $tail = $text.Substring($end)
+            if (-not ([string]::Equals($tail, $endMarker, [StringComparison]::Ordinal) -or [string]::Equals($tail, $endMarker + "`r`n", [StringComparison]::Ordinal))) { return $false }
+            $head = $text.Substring(0, $begin)
+            $lineEnd = if ($head.EndsWith("`r`n", [StringComparison]::Ordinal)) { 2 } elseif ($head.EndsWith("`n", [StringComparison]::Ordinal)) { 1 } else { return $false }
+            $digest = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::Unicode.GetBytes($head.Substring(0, $head.Length - $lineEnd)))
+            $lines = [string[]]($text.Substring($begin + $marker.Length, $end - $begin - $marker.Length) -split "`r?`n")
+            if ($lines.Count -lt 3 -or $lines[0].Length -ne 0 -or $lines[$lines.Count - 1].Length -ne 0) { return $false }
+            $base64 = [Text.StringBuilder]::new()
+            for ($i = 1; $i -lt $lines.Count - 1; $i++) {
+                if (-not $lines[$i].StartsWith('# ', [StringComparison]::Ordinal) -or -not [regex]::IsMatch($lines[$i].Substring(2), '^[A-Za-z0-9+/=]+$')) { return $false }
+                [void]$base64.Append($lines[$i].Substring(2))
+            }
+            $cms = [Security.Cryptography.Pkcs.SignedCms]::new()
+            $cms.Decode([Convert]::FromBase64String($base64.ToString()))
+            $cms.CheckSignature($true)
+            if ($cms.SignerInfos.Count -ne 1 -or -not [string]::Equals($cms.ContentInfo.ContentType.Value, '1.3.6.1.4.1.311.2.1.4', [StringComparison]::Ordinal)) { return $false }
+            $signer = $cms.SignerInfos[0]
+            if (-not [string]::Equals($signer.DigestAlgorithm.Value, '2.16.840.1.101.3.4.2.1', [StringComparison]::Ordinal) -or -not [string]::Equals([string]$signer.Certificate.Thumbprint, $Thumbprint, [StringComparison]::Ordinal)) { return $false }
+            $content = $cms.ContentInfo.Content
+            if ($content.Length -lt 34 -or $content[$content.Length - 34] -ne 0x04 -or $content[$content.Length - 33] -ne 0x20) { return $false }
+            if (-not [Security.Cryptography.CryptographicOperations]::FixedTimeEquals([byte[]]$digest, [byte[]]$content[($content.Length - 32)..($content.Length - 1)])) { return $false }
+            $signatureValue = [byte[]]$signer.GetSignature()
+            $stamp = $null
+            foreach ($attribute in $signer.UnsignedAttributes) {
+                if ($null -ne $stamp -or -not [string]::Equals($attribute.Oid.Value, '1.3.6.1.4.1.311.3.3.1', [StringComparison]::Ordinal)) { continue }
+                foreach ($value in $attribute.Values) {
+                    $token = [Security.Cryptography.Pkcs.SignedCms]::new()
+                    $token.Decode([byte[]]$value.RawData)
+                    $token.CheckSignature($true)
+                    if (-not [string]::Equals($token.ContentInfo.ContentType.Value, '1.2.840.113549.1.9.16.1.4', [StringComparison]::Ordinal)) { return $false }
+                    $info = [System.Formats.Asn1.AsnReader]::new([byte[]]$token.ContentInfo.Content, [System.Formats.Asn1.AsnEncodingRules]::DER).ReadSequence()
+                    [void]$info.ReadInteger()
+                    [void]$info.ReadObjectIdentifier()
+                    $imprint = $info.ReadSequence()
+                    $imprintAlgorithm = $imprint.ReadSequence().ReadObjectIdentifier()
+                    $imprintHash = [byte[]]$imprint.ReadOctetString()
+                    [void]$info.ReadInteger()
+                    $genTime = $info.ReadGeneralizedTime()
+                    if ([string]::Equals($imprintAlgorithm, '2.16.840.1.101.3.4.2.1', [StringComparison]::Ordinal) -and [Security.Cryptography.CryptographicOperations]::FixedTimeEquals($imprintHash, [byte[]][Security.Cryptography.SHA256]::HashData($signatureValue))) { $stamp = $genTime.UtcDateTime; break }
+                }
+            }
+            if ($null -eq $stamp) {
+                foreach ($counter in $signer.CounterSignerInfos) {
+                    $counter.CheckSignature($true)
+                    $counterHash = $null
+                    if ([string]::Equals($counter.DigestAlgorithm.Value, '2.16.840.1.101.3.4.2.1', [StringComparison]::Ordinal)) { $counterHash = [byte[]][Security.Cryptography.SHA256]::HashData($signatureValue) }
+                    elseif ([string]::Equals($counter.DigestAlgorithm.Value, '1.3.14.3.2.26', [StringComparison]::Ordinal)) { $counterHash = [byte[]][Security.Cryptography.SHA1]::HashData($signatureValue) }
+                    if ($null -eq $counterHash) { continue }
+                    $counterDigest = $null
+                    $counterTime = $null
+                    foreach ($attribute in $counter.SignedAttributes) {
+                        if ([string]::Equals($attribute.Oid.Value, '1.2.840.113549.1.9.4', [StringComparison]::Ordinal)) { $counterDigest = [byte[]][System.Formats.Asn1.AsnReader]::new([byte[]]$attribute.Values[0].RawData, [System.Formats.Asn1.AsnEncodingRules]::DER).ReadOctetString() }
+                        elseif ([string]::Equals($attribute.Oid.Value, '1.2.840.113549.1.9.5', [StringComparison]::Ordinal)) { $counterTime = [Security.Cryptography.Pkcs.Pkcs9SigningTime]::new([byte[]]$attribute.Values[0].RawData).SigningTime.ToUniversalTime() }
+                    }
+                    if ($null -ne $counterDigest -and $null -ne $counterTime -and [Security.Cryptography.CryptographicOperations]::FixedTimeEquals($counterDigest, $counterHash)) { $stamp = $counterTime; break }
+                }
+            }
+            if ($null -eq $stamp) { return $false }
+            $stamp = [DateTime]::SpecifyKind([DateTime]$stamp, [DateTimeKind]::Utc)
+            if ($stamp -lt $signer.Certificate.NotBefore.ToUniversalTime() -or $stamp -gt $signer.Certificate.NotAfter.ToUniversalTime()) { return $false }
+            if ([DateTime]::UtcNow -lt $signer.Certificate.NotBefore.ToUniversalTime() -or [DateTime]::UtcNow -gt $signer.Certificate.NotAfter.ToUniversalTime()) { return $false }
+            $chain = [Security.Cryptography.X509Certificates.X509Chain]::new()
+            $chain.ChainPolicy.RevocationMode = [Security.Cryptography.X509Certificates.X509RevocationMode]::Offline
+            $chain.ChainPolicy.VerificationTime = $stamp
+            $chain.ChainPolicy.ExtraStore.AddRange($cms.Certificates)
+            [void]$chain.Build($signer.Certificate)
+            $allowed = [Security.Cryptography.X509Certificates.X509ChainStatusFlags]::UntrustedRoot -bor [Security.Cryptography.X509Certificates.X509ChainStatusFlags]::PartialChain -bor [Security.Cryptography.X509Certificates.X509ChainStatusFlags]::OfflineRevocation -bor [Security.Cryptography.X509Certificates.X509ChainStatusFlags]::RevocationStatusUnknown
+            foreach ($element in $chain.ChainStatus) { if (([int]$element.Status -band (-bnot [int]$allowed)) -ne 0) { return $false } }
+            return $true
+        }
+        catch { return $false }
+        finally { if ($null -ne $chain) { $chain.Dispose() } }
+    }
     $verifier = [IO.Path]::GetFullPath([IO.Path]::Combine($PackageRoot, 'module', 'Test-PackageIntegrity.ps1'))
     $cursor = $verifier
     while ($cursor) {
@@ -75,7 +167,11 @@ $ErrorActionPreference = 'Stop'
     if (-not [string]::Equals([string]$signature.Status, 'Valid', [StringComparison]::Ordinal) -or $null -eq $signature.SignerCertificate -or
         -not [string]::Equals([string]$signature.SignerCertificate.Thumbprint, '0F28E442889F17B5F4D251E8F96E7CC6E2C9C6D6', [StringComparison]::Ordinal) -or
         $null -eq $signature.TimeStamperCertificate) {
-        throw 'Package integrity: verifier must have the trusted, timestamped owner signature.'
+        if (-not (Test-ChainOnlySignature -Signature $signature -Path $verifier -Thumbprint '0F28E442889F17B5F4D251E8F96E7CC6E2C9C6D6')) { throw 'Package integrity: verifier must have the trusted, timestamped owner signature.' }
+        if ($null -eq [AppDomain]::CurrentDomain.GetData('PRA.ChainOnlyWarned')) {
+            [AppDomain]::CurrentDomain.SetData('PRA.ChainOnlyWarned', $true)
+            Microsoft.PowerShell.Utility\Write-Warning 'Package integrity: the certificate chain of the publisher cannot be built on this computer (no trusted root certificate or no revocation list, as on an isolated server). The signature is valid, the publisher is the expected one, the file is intact and the signature is timestamped, so the package starts. Install the publisher root certificate on this computer to remove this warning.'
+        }
     }
     & $verifier -Root $PackageRoot
 } ([IO.Path]::GetDirectoryName($PSScriptRoot))
@@ -104,7 +200,7 @@ function ConvertFrom-PraJson {
     .DESCRIPTION
         ConvertFrom-Json of PowerShell 7 turns ISO 8601 strings (CapturedUtc, CreatedUtc, Utc) into [DateTime] unless told
         otherwise, which would break the byte-exact, string-based comparisons of the proofs and of the memory fingerprint.
-        -DateKind String (PowerShell 7.5+) keeps every date as the string that was written,
+        -DateKind String (PowerShell 7.6) keeps every date as the string that was written,
         so a file written by any version of the tool is read the same way.
         A test refuses any other ConvertFrom-Json call in the package.
     #>
@@ -692,6 +788,17 @@ function Write-PraProgress {
         maxAttempts = $MaxAttempts; nextInSeconds = $NextInSeconds; text = $Text }
 }
 
+function Get-PraLogTime {
+    <# The time of one log line: local time with milliseconds; with Logging.TimestampOffset the UTC offset of that time follows (+01:00). Invariant, whatever the language of Windows. #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([hashtable]$Context)
+    $now = Get-Date
+    $text = $now.ToString('yyyy-MM-dd HH:mm:ss.fff', [Globalization.CultureInfo]::InvariantCulture)
+    if ($null -ne $Context -and [bool](Get-PraValue (Get-PraValue (Get-PraValue $Context 'Config' @{}) 'Logging' @{}) 'TimestampOffset' $false)) { $text += $now.ToString('zzz', [Globalization.CultureInfo]::InvariantCulture) }
+    return $text
+}
+
 function Write-PraLogFile {
     <# Appends one line (or, with -Lines, a block of lines in one write) to the log file. A log that cannot be written stops the run (audit). #>
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost','',Justification='Last-resort console message when the log is broken.')]
@@ -699,10 +806,10 @@ function Write-PraLogFile {
     if (-not $Context.LogFile) { return }
     if ($PSBoundParameters.ContainsKey('Lines')) {
         $block = New-Object Text.StringBuilder
-        foreach ($entry in $Lines) { [void]$block.Append(('{0} [{1,-6}] {2}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff'), $Level, (ConvertTo-PraSafeText ($entry -replace '[\r\n]+', ' | ')))).Append("`r`n") }
+        foreach ($entry in $Lines) { [void]$block.Append(('{0} [{1,-6}] {2}' -f (Get-PraLogTime $Context), $Level, (ConvertTo-PraSafeText ($entry -replace '[\r\n]+', ' | ')))).Append("`r`n") }
         $text = $block.ToString()
     }
-    else { $text = ('{0} [{1,-6}] {2}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff'), $Level, (ConvertTo-PraSafeText ($Message -replace '[\r\n]+', ' | '))) + "`r`n" }
+    else { $text = ('{0} [{1,-6}] {2}' -f (Get-PraLogTime $Context), $Level, (ConvertTo-PraSafeText ($Message -replace '[\r\n]+', ' | '))) + "`r`n" }
     try { [IO.File]::AppendAllText($Context.LogFile, $text, (New-Object Text.UTF8Encoding($false))) }
     catch {
         $failure = 'The log file cannot be written: {0}' -f $_.Exception.Message
@@ -1329,12 +1436,12 @@ function Get-PraDefaultConfiguration {
             CheckMailbox=$true; CheckLicense=$true; MailboxCheckVia='Exo'; RequiredSkuPartNumber=''
             IdentityCheck='Anchor'; RetryBudgetObjectSeconds=180; RetryBudgetRunMinutes=30
         }
-        Exo = @{ MinModuleVersion='3.10.1'; UseSubprocess=$false; DisableWAM=$false; GrantVerifyAttempts=13; GrantVerifyDelaySeconds=10 }
+        Exo = @{ MinModuleVersion='3.10.1'; UseSubprocess=$false; ChildStart='Auto'; DisableWAM=$false; GrantVerifyAttempts=13; GrantVerifyDelaySeconds=10 }
         Polling = @{ IntervalMinutes=1; TimeoutMinutes=60 }
         Retention = @{ Enabled=$true; PolicyName='PRA-Converted-Retention'; PolicyGuid=''; UseComplianceSession=$false; CheckBeforeRecover=$true; ProofMaxAgeHours=24; RequireLiveCheck=$false; Tag=@{ Enabled=$true; Attribute='extensionAttribute1'; Value='Converted' } }
         Execution = @{ Phase='Both' }
         Storage = @{ BackupFolder='.\Backups'; ForbiddenBackupRoots=@() }
-        Logging = @{ Folder='.\logs' }
+        Logging = @{ Folder='.\logs'; WindowsEvents='Auto'; JournalChain=$false; RequireJournalChain=$false; TimestampOffset=$false }
         Report = @{ Enabled=$true; Folder='.\reports' }
         Security = @{ RequireProtectedFolders=$false; AcceptedWriterSids=@() }
         Transfer = @{ RequireLocalOriginal=$false; RequireConfigMatch=$false; RequireSameDomain=$false; Authenticate=$false; RequireAuthentication=$false; KeyFile='' }
@@ -1483,6 +1590,12 @@ function Import-PraConfiguration {
     $badValue = $config.Execution.Phase
     $config.Execution.Phase = Resolve-PraOfficialValue $config.Execution.Phase @('Both','AD','Cloud')
     if ($null -eq $config.Execution.Phase) { throw (Get-PraConfigurationValueError $file 'Execution.Phase' 'Both, AD or Cloud' $badValue) }
+    $badValue = $config.Logging.WindowsEvents
+    $config.Logging.WindowsEvents = Resolve-PraOfficialValue $config.Logging.WindowsEvents @('Auto','Off')
+    if ($null -eq $config.Logging.WindowsEvents) { throw (Get-PraConfigurationValueError $file 'Logging.WindowsEvents' 'Auto or Off' $badValue) }
+    $badValue = $exo.ChildStart
+    $exo.ChildStart = Resolve-PraOfficialValue $exo.ChildStart @('Auto','Stdin','File')
+    if ($null -eq $exo.ChildStart) { throw (Get-PraConfigurationValueError $file 'Exo.ChildStart' 'Auto, Stdin or File' $badValue) }
     $badValue = $config.Console.NetworkProbes
     $config.Console.NetworkProbes = Resolve-PraOfficialValue $config.Console.NetworkProbes @('Auto','Off')
     if ($null -eq $config.Console.NetworkProbes) { throw (Get-PraConfigurationValueError $file 'Console.NetworkProbes' 'Auto or Off' $badValue) }
@@ -1971,6 +2084,8 @@ function Complete-PraRun {
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Context)
+    # An error that leaves this function after the Apply started still ends that Apply in the Windows event log (event 4102), then goes on.
+    trap { try { Write-PraApplyEnded -Context $Context } catch { $null = $_ }; break }
     $reports = @{ Csv = ''; Html = ''; CsvFailed = $false; HtmlFailed = $false }
     $paths = @{ LogFile = ''; TranscriptPath = ''; BackupFiles = @(); StateFiles = @() }
     $safeLog = {
@@ -2155,6 +2270,8 @@ function Complete-PraRun {
         warnings = $result.WarningCount; backupFiles = @($result.BackupFiles); stateFiles = @($result.StateFiles)
         issues = @($result.Issues | ForEach-Object { [string](Get-PraValue $_ 'Message' ([string]$_)) })
         transferPackage = $result.TransferPackage; transferPackageKind = $result.TransferPackageKind; configOverrides = @($result.ConfigOverrides) }
+    try { Write-PraApplyEnded -Context $Context -Result $result }
+    catch { try { Write-PraLog -Context $Context -Level Detail -Message ('Windows event of the end of the Apply not written ({0}).' -f $_.Exception.GetType().Name) } catch { $null = $_ } }
     return $result
 }
 #endregion
@@ -3635,6 +3752,18 @@ function Get-PraPhaseSetting {
     $settings['Same domain and tenant required'] = [string]([bool](Get-PraValue $transferConfig 'RequireSameDomain' $false))
     $settings['Shared secret'] = $(if ([bool](Get-PraValue $transferConfig 'RequireAuthentication' $false)) { 'required' } elseif ([bool](Get-PraValue $transferConfig 'Authenticate' $false)) { 'on' } else { 'off' })
     $settings['Live retention check required'] = [string]([bool](Get-PraValue (Get-PraValue $config 'Retention' @{}) 'RequireLiveCheck' $false))
+    $cloudConfig = Get-PraValue $config 'Cloud' @{}; $retentionConfig = Get-PraValue $config 'Retention' @{}
+    $settings['Identity check'] = [string](Get-PraValue $cloudConfig 'IdentityCheck' 'Anchor')
+    $settings['Permission source'] = [string](Get-PraValue (Get-PraValue $config 'SharedMailbox' @{}) 'PermissionSource' '')
+    $settings['Retention proof age limit (hours)'] = [string](Get-PraValue $retentionConfig 'ProofMaxAgeHours' 24)
+    $settings['Retention policy named'] = $(if ([string](Get-PraValue $retentionConfig 'PolicyGuid' '')) { 'set' } else { 'empty' })
+    $settings['Exchange Online child process'] = [string]([bool](Get-PraValue (Get-PraValue $config 'Exo' @{}) 'UseSubprocess' $false))
+    $loggingConfig = Get-PraValue $config 'Logging' @{}
+    $settings['Windows events'] = [string](Get-PraValue $loggingConfig 'WindowsEvents' 'Auto')
+    $settings['Journal chain'] = [string]([bool](Get-PraValue $loggingConfig 'JournalChain' $false))
+    $settings['Confirmation skipped by -Force'] = [string]([bool](Get-PraValue $Context 'ForceUsed' $false))
+    $overrideIds = @(@(Get-PraList $Context 'OverrideList') | ForEach-Object { [string]$_.Id })
+    if ($overrideIds.Count) { $settings['Safety overrides'] = ($overrideIds -join ', ') }
     return $settings
 }
 
@@ -4635,14 +4764,9 @@ function ConvertTo-PraSafeText {
 }
 
 # The thresholds of the runtime warning, in one place. Update the numbers here when Microsoft publishes a new release.
-#   Recommended        the PowerShell version the tool recommends (the floor of the tool stays 7.5)
-#   ExoNeedsPowerShell Exchange Online module versions from ExoFrom on are documented by Microsoft for the PowerShell version PowerShell and later
-#   Lines              per PowerShell line: FixedFrom = the first release that carries a published security fix, EndOfSupport = the date support ended ('' = supported)
+#   Lines   per PowerShell line: FixedFrom = the first release that carries a published security fix, EndOfSupport = the date support ended ('' = supported)
 $script:PraRuntimePolicy = @{
-    Recommended = '7.6.0'
-    ExoNeedsPowerShell = @{ ExoFrom = '3.10.0'; PowerShell = '7.6.0' }
     Lines = @(
-        @{ Line = '7.5'; FixedFrom = '7.5.12'; EndOfSupport = '2026-11-10' }
         @{ Line = '7.6'; FixedFrom = '7.6.8'; EndOfSupport = '' }
     )
 }
@@ -4694,15 +4818,13 @@ function Get-PraHighestModule {
 function Get-PraRuntimeReport {
     <#
     .SYNOPSIS
-        The versions and paths of PowerShell, ExchangeOnlineManagement and the two Microsoft Graph modules this run uses, and the warning for a PowerShell that is
-        below 7.6, for Exchange Online 3.10 or later on a PowerShell below 7.6, and for a patch level older than the first release with a published fix.
-    .PARAMETER CloudStep
-        The run imports the cloud modules (the Exchange Online warning applies only then).
+        The versions and paths of PowerShell, ExchangeOnlineManagement and the two Microsoft Graph modules this run uses, and the warning for a patch level older than
+        the first release with a published fix.
     .OUTPUTS
         PowerShell, Exo, GraphAuthentication, GraphUsers (Name, Version, Path), Lines (one text per item), Warnings (texts; never a refusal).
     #>
     [CmdletBinding()]
-    param([version]$PowerShellVersion, [string]$PowerShellHome = $PSHOME, [object[]]$Available, [string]$MinExo = $script:PraMinExoVersion, [string]$MinGraph = $script:PraMinGraphVersion, [switch]$CloudStep)
+    param([version]$PowerShellVersion, [string]$PowerShellHome = $PSHOME, [object[]]$Available, [string]$MinExo = $script:PraMinExoVersion, [string]$MinGraph = $script:PraMinGraphVersion)
     if (-not $PSBoundParameters.ContainsKey('PowerShellVersion')) { $current = $PSVersionTable.PSVersion; $PowerShellVersion = [version]::new([int]$current.Major, [int]$current.Minor, [int]$current.Patch) }
     if (-not $PSBoundParameters.ContainsKey('Available')) { $Available = @(Get-PraInstalledModule) }
     $policy = $script:PraRuntimePolicy
@@ -4723,16 +4845,6 @@ function Get-PraRuntimeReport {
     $powerShell = [pscustomobject]@{ Name = 'PowerShell'; Version = $PowerShellVersion.ToString(); Path = $PowerShellHome }
     $lines = @(foreach ($item in @($powerShell, $exo, $authentication, $users)) { if ($item.Version) { '{0} {1} ({2})' -f $item.Name, $item.Version, $item.Path } else { '{0}: not installed' -f $item.Name } })
     $warnings = New-Object 'Collections.Generic.List[string]'
-    $recommended = [version]$policy.Recommended
-    $below = $PowerShellVersion -lt $recommended
-    if ($below) {
-        $line = @($policy.Lines | Where-Object { [int]([version]($_.Line + '.0')).Major -eq [int]$PowerShellVersion.Major -and [int]([version]($_.Line + '.0')).Minor -eq [int]$PowerShellVersion.Minor }) | Select-Object -First 1
-        $ended = if ($null -ne $line -and $line.EndOfSupport) { ' PowerShell {0} is out of support since {1}.' -f $line.Line, $line.EndOfSupport } else { '' }
-        $warnings.Add(('PowerShell {0} is older than {1} LTS, the version this tool recommends.{2} Install PowerShell {1} LTS (the MSI from https://aka.ms/powershell, with Microsoft Update) and start the tool with it; this run goes on.' -f $PowerShellVersion, $recommended.ToString(2), $ended))
-    }
-    if ($CloudStep -and $below -and $exo.Version -and [version]$exo.Version -ge [version]$policy.ExoNeedsPowerShell.ExoFrom -and $PowerShellVersion -lt [version]$policy.ExoNeedsPowerShell.PowerShell) {
-        $warnings.Add(('ExchangeOnlineManagement {0} is not supported by Microsoft on PowerShell {1}; upgrade to PowerShell {2} LTS.' -f $exo.Version, $PowerShellVersion, ([version]$policy.ExoNeedsPowerShell.PowerShell).ToString(2)))
-    }
     foreach ($entry in @($policy.Lines)) {
         $lineVersion = [version]($entry.Line + '.0')
         if ([int]$PowerShellVersion.Major -eq [int]$lineVersion.Major -and [int]$PowerShellVersion.Minor -eq [int]$lineVersion.Minor -and $PowerShellVersion -lt [version]$entry.FixedFrom) {
@@ -4745,8 +4857,8 @@ function Get-PraRuntimeReport {
 function Write-PraRuntimeReport {
     <# Writes the versions and paths in the log header, keeps them for the report footer, and raises the one runtime warning (console, log, report). Never stops the run. #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][hashtable]$Context, [switch]$CloudStep, [object[]]$Available)
-    $parameters = @{ CloudStep = $CloudStep }
+    param([Parameter(Mandatory)][hashtable]$Context, [object[]]$Available)
+    $parameters = @{}
     $minExo = [string](Get-PraValue (Get-PraValue (Get-PraValue $Context 'Config' @{}) 'Exo' @{}) 'MinModuleVersion' '')
     if ($minExo) { $parameters.MinExo = $minExo }
     if ($PSBoundParameters.ContainsKey('Available')) { $parameters.Available = $Available }
@@ -4769,6 +4881,195 @@ function Write-PraRunWarning {
         Write-PraItem -Context $Context -Status Warn -Text 'This run is started as SYSTEM (an unattended run): the certificate sign-in reads the CurrentUser\My store of SYSTEM, not the store of an administrator, and the token cache is not the one of your own sessions. Prefer a dedicated account with the least rights for a scheduled run, and check it first with a Preview started as that account.'
     }
 }
+
+#region Windows events and recorded overrides
+# One event per Apply and per safety override, in the Windows Application log, source PraRemoteMailbox. The numbers never change; the texts are English with fixed
+# field names (Key=Value), hold identifiers and counts only (no name of a person, mailbox or object) and do not depend on the language of Windows.
+#   4100 Apply started   4101 Apply ended (the result is in the text)   4102 Apply failed   4200 safety override used
+$script:PraEventSource = 'PraRemoteMailbox'
+$script:PraEventId = @{ ApplyStarted = 4100; ApplyCompleted = 4101; ApplyFailed = 4102; OverrideUsed = 4200 }
+
+function Get-PraAccountSid {
+    <# The SID of the account that runs the tool (never its name: the name depends on the language of Windows). #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+    return [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+}
+
+function Test-PraAdministrator {
+    <# True when the account runs elevated as a member of the local Administrators group (SID S-1-5-32-544). #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param()
+    $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    return $principal.IsInRole((New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')))
+}
+
+function Test-PraEventSource {
+    <# True when the event source of the tool is registered in the Application log (a registry read: no log is searched, no right is needed). #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param()
+    try {
+        $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Services\EventLog\Application\' + $script:PraEventSource)
+        if ($null -eq $key) { return $false }
+        $key.Dispose()
+        return $true
+    }
+    catch { return $false }
+}
+
+function Get-PraWindowsEventPlan {
+    <# What a run does about Windows events: Off (Logging.WindowsEvents = Off), Write (the source exists), Register (it does not, and the account is an administrator), Warn (it does not and the account is not). #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([string]$Mode = 'Auto', [Parameter(Mandatory)][bool]$SourceExists, [Parameter(Mandatory)][bool]$Elevated)
+    if (Test-PraOrdinalIgnoreCaseEqual $Mode 'Off') { return 'Off' }
+    if ($SourceExists) { return 'Write' }
+    if ($Elevated) { return 'Register' }
+    return 'Warn'
+}
+
+function Initialize-PraWindowsEvent {
+    <#
+    .SYNOPSIS
+        Decides once per Apply whether Windows events are written (WindowsEventState: Ready, Off, Unavailable or None for a run that changes nothing).
+    .DESCRIPTION
+        The source is registered only by an administrator. Without the source and without those rights there is one warning and the run goes on. Nothing here stops a run.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context, [Nullable[bool]]$SourceExists, [Nullable[bool]]$Elevated)
+    $Context['WindowsEventState'] = 'None'
+    if (-not [bool](Get-PraValue $Context 'AllowMutation' $false)) { return }
+    $mode = [string](Get-PraValue (Get-PraValue (Get-PraValue $Context 'Config' @{}) 'Logging' @{}) 'WindowsEvents' 'Auto')
+    $exists = if ($null -ne $SourceExists) { [bool]$SourceExists } else { Test-PraEventSource }
+    $admin = if ($null -ne $Elevated) { [bool]$Elevated } else { Test-PraAdministrator }
+    $plan = Get-PraWindowsEventPlan -Mode $mode -SourceExists $exists -Elevated $admin
+    if (Test-PraOrdinalEqual $plan 'Off') { $Context['WindowsEventState'] = 'Off' }
+    elseif (Test-PraOrdinalEqual $plan 'Write') { $Context['WindowsEventState'] = 'Ready' }
+    elseif (Test-PraOrdinalEqual $plan 'Register') {
+        try {
+            [Diagnostics.EventLog]::CreateEventSource($script:PraEventSource, 'Application')
+            $Context['WindowsEventState'] = 'Ready'
+            Write-PraLog -Context $Context -Level Detail -Message ('Windows event source {0} registered in the Application log.' -f $script:PraEventSource)
+        }
+        catch {
+            $Context['WindowsEventState'] = 'Unavailable'
+            Write-PraItem -Context $Context -Status Warn -Text ('The Windows event source {0} cannot be registered ({1}): no Windows event is written in this run, which goes on. Register it once from a window opened as administrator: [System.Diagnostics.EventLog]::CreateEventSource(''{0}'', ''Application''). Logging.WindowsEvents = Off turns the events and this warning off.' -f $script:PraEventSource, $_.Exception.GetType().Name)
+        }
+    }
+    else {
+        $Context['WindowsEventState'] = 'Unavailable'
+        Write-PraItem -Context $Context -Status Warn -Text ('No Windows event is written in this run: the event source {0} is not registered and this window is not opened as administrator. The run goes on. Register the source once from a window opened as administrator: [System.Diagnostics.EventLog]::CreateEventSource(''{0}'', ''Application''). Logging.WindowsEvents = Off turns the events and this warning off.' -f $script:PraEventSource)
+    }
+    Send-PraOverrideEvent -Context $Context
+}
+
+function Write-PraWindowsEvent {
+    <# Writes one event when the run has them (WindowsEventState Ready). A failure is one Detail line of the log and nothing else: it never changes the result, the exit code or the issues. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context, [Parameter(Mandatory)][int]$Id, [ValidateSet('Information', 'Warning', 'Error')][string]$Type = 'Information', [Parameter(Mandatory)][string]$Message)
+    if (-not (Test-PraOrdinalEqual ([string](Get-PraValue $Context 'WindowsEventState' '')) 'Ready')) { return }
+    $text = (@($Message -split "`n" | ForEach-Object { ConvertTo-PraSafeText $_ }) -join "`n")
+    if ($text.Length -gt 8000) { $text = $text.Substring(0, 8000) }
+    try {
+        $sink = Get-PraValue $Context 'WindowsEventSink' $null
+        if ($sink -is [scriptblock]) { & $sink $Id $Type $text; return }
+        [Diagnostics.EventLog]::WriteEntry($script:PraEventSource, $text, [Diagnostics.EventLogEntryType]$Type, $Id)
+    }
+    catch {
+        try { Write-PraLog -Context $Context -Level Detail -Message ('Windows event {0} not written ({1}).' -f $Id, $_.Exception.GetType().Name) } catch { $null = $_ }
+    }
+}
+
+function Format-PraEventText {
+    <# The text of an event: the headline and fixed Key=Value fields, one per line. #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][hashtable]$Context, [Parameter(Mandatory)][string]$Headline, [System.Collections.Specialized.OrderedDictionary]$Field)
+    $invariant = [Globalization.CultureInfo]::InvariantCulture
+    $lines = New-Object 'Collections.Generic.List[string]'
+    $lines.Add($Headline)
+    $lines.Add('Run=' + [string](Get-PraValue $Context 'RunId' ''))
+    $lines.Add('Action=' + [string](Get-PraValue $Context 'Action' ''))
+    $lines.Add('Phase=' + [string](Get-PraValue $Context 'Phase' ''))
+    $lines.Add('Batch=' + [string](Get-PraValue $Context 'BatchId' ''))
+    $lines.Add('Account=' + (Get-PraAccountSid))
+    $lines.Add('Version=' + [string](Get-PraValue $Context 'Version' ''))
+    if ($null -ne $Field) { foreach ($key in $Field.Keys) { $lines.Add(('{0}={1}' -f $key, ([string]([Convert]::ToString($Field[$key], $invariant))))) } }
+    return ($lines -join "`n")
+}
+
+function Write-PraApplyStarted {
+    <# The start of an Apply (after its confirmation, or when none is asked): event 4100, once per run. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context)
+    if (-not [bool](Get-PraValue $Context 'AllowMutation' $false) -or [bool](Get-PraValue $Context 'ApplyEventStarted' $false)) { return }
+    $Context['ApplyEventStarted'] = $true
+    Write-PraLog -Context $Context -Level Detail -Message 'Apply started.'
+    Write-PraWindowsEvent -Context $Context -Id $script:PraEventId.ApplyStarted -Message (Format-PraEventText -Context $Context -Headline 'PraRemoteMailbox Apply started.' -Field ([ordered]@{ Overrides = @(Get-PraList $Context 'OverrideList').Count }))
+    Send-PraOverrideEvent -Context $Context
+}
+
+function Write-PraApplyEnded {
+    <# The end of an Apply that started: event 4101 (ended, with the result and the counts) or 4102 (failed, with the source of the first error), after the log and the journal lines. Without a result, the Apply is reported as failed (event 4102), unless its end was already written. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context, $Result = $null)
+    if (-not [bool](Get-PraValue $Context 'ApplyEventStarted' $false)) { return }
+    if ($null -eq $Result) {
+        if ([bool](Get-PraValue $Context 'ApplyEventEnded' $false)) { return }
+        $found = @(Get-PraList $Context 'Issues')
+        $Result = [pscustomobject]@{ Status = 'Failed'; ExitCode = 1; SuccessCount = 0; ErrorCount = $found.Count; PendingCount = 0; SkippedCount = 0; WarningCount = [int](Get-PraValue $Context 'Warnings' 0); Issues = $found }
+    }
+    $Context['ApplyEventEnded'] = $true
+    $fields = [ordered]@{ Status = [string]$Result.Status; ExitCode = [int]$Result.ExitCode; Success = [int]$Result.SuccessCount; Error = [int]$Result.ErrorCount; Pending = [int]$Result.PendingCount; Skipped = [int]$Result.SkippedCount; Warnings = [int]$Result.WarningCount; Overrides = @(Get-PraList $Context 'OverrideList').Count }
+    if ([int]$Result.ExitCode -eq 1) {
+        $first = @($Result.Issues) | Select-Object -First 1
+        $fields['FirstErrorSource'] = if ($null -ne $first) { [string](Get-PraValue $first 'Source' '') } else { '' }
+        $fields['Issues'] = @($Result.Issues).Count
+        Write-PraWindowsEvent -Context $Context -Id $script:PraEventId.ApplyFailed -Type Error -Message (Format-PraEventText -Context $Context -Headline 'PraRemoteMailbox Apply failed.' -Field $fields)
+    }
+    else { Write-PraWindowsEvent -Context $Context -Id $script:PraEventId.ApplyCompleted -Message (Format-PraEventText -Context $Context -Headline 'PraRemoteMailbox Apply ended.' -Field $fields) }
+}
+
+function Send-PraOverrideEvent {
+    <# Writes the event 4200 of each recorded override that has none yet (once per override and per run), once the Apply has started: an Apply that is not confirmed writes none. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context)
+    if (-not (Test-PraOrdinalEqual ([string](Get-PraValue $Context 'WindowsEventState' '')) 'Ready')) { return }
+    if (-not [bool](Get-PraValue $Context 'ApplyEventStarted' $false)) { return }
+    foreach ($entry in @(Get-PraList $Context 'OverrideList')) {
+        if ($entry.Sent) { continue }
+        $entry.Sent = $true
+        Write-PraWindowsEvent -Context $Context -Id $script:PraEventId.OverrideUsed -Type Warning -Message (Format-PraEventText -Context $Context -Headline 'PraRemoteMailbox safety override used.' -Field ([ordered]@{ Override = $entry.Id; Count = $entry.Count; Origin = $entry.Origin }))
+    }
+}
+
+function Add-PraOverride {
+    <#
+    .SYNOPSIS
+        Records one safety override of this run: its text in the run settings changed (log, summary, report, phase data), its identifier, origin and object count for the
+        events, one Detail line in the log. The Windows event follows as soon as the run has events. Nothing here stops a run.
+    .PARAMETER Id
+        A fixed identifier (AcceptRetentionRisk, IgnoreProof, Force, IdentityCheckOff, RetentionCheckOff, ...): the same identifier is recorded once per run.
+    .PARAMETER Origin
+        Where the override came from: command line, console or file (the configuration file).
+    #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions','',Justification='Records an override in memory and in the log; nothing of the system is changed.')]
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context, [Parameter(Mandatory)][string]$Id, [Parameter(Mandatory)][string]$Text, [int]$Count = 0, [ValidateSet('command line', 'console', 'file')][string]$Origin = 'command line')
+    $texts = @(Get-PraList $Context 'ConfigOverrides')
+    if (-not (Test-PraOrdinalIn $Text ([string[]]$texts))) { $Context['ConfigOverrides'] = @($texts) + $Text }
+    $list = New-Object 'Collections.Generic.List[object]'
+    foreach ($entry in @(Get-PraList $Context 'OverrideList')) { $list.Add($entry) }
+    foreach ($entry in $list) { if (Test-PraOrdinalIgnoreCaseEqual ([string]$entry.Id) $Id) { return } }
+    $list.Add([pscustomobject]@{ Id = $Id; Origin = $Origin; Count = $Count; Sent = $false })
+    $Context['OverrideList'] = $list.ToArray()
+    try { Write-PraLog -Context $Context -Level Detail -Message ('OVERRIDE | {0} | {1} | {2}' -f $Id, $Origin, $Text) } catch { $null = $_ }
+    Send-PraOverrideEvent -Context $Context
+}
+#endregion
 
 function Get-PraConfigurationShapeWarning {
     <# What looks wrong in a configuration value that older versions accepted (thumbprint, tenant id, organization). Warnings only: the value is never rejected. #>
@@ -5101,6 +5402,11 @@ function Get-PraRunSetting {
     $secretKey = if ([string](Get-PraValue $transfer 'KeyFile' '')) { 'key file ' + (& $text (Get-PraValue $transfer 'KeyFile' '')) } else { 'typed passphrase' }
     & $add 'Shared secret for packages and proofs' $(if (Test-PraOrdinalEqual $secretMode 'off') { 'off' } else { $secretMode + ', ' + $secretKey }) (& $from 'Transfer.Authenticate', 'Transfer.RequireAuthentication', 'Transfer.KeyFile')
     & $add 'Live retention check required' (& $onOff (Get-PraValue $retention 'RequireLiveCheck' $false)) (& $from 'Retention.RequireLiveCheck')
+    & $add 'Retention policy named' $(if ([string](Get-PraValue $retention 'PolicyGuid' '')) { 'set' } else { 'empty (a retention proof of any policy is accepted)' }) (& $from 'Retention.PolicyGuid')
+    & $add 'Exchange Online child process' $(if ([bool](Get-PraValue (Get-PraValue $Config 'Exo' @{}) 'UseSubprocess' $false)) { 'on' } else { 'off' }) (& $from 'Exo.UseSubprocess')
+    $logging = Get-PraValue $Config 'Logging' @{}
+    & $add 'Windows events' (& $text (Get-PraValue $logging 'WindowsEvents' 'Auto')) (& $from 'Logging.WindowsEvents')
+    & $add 'Journal chain' (& $onOff (Get-PraValue $logging 'JournalChain' $false)) (& $from 'Logging.JournalChain')
     return [object[]]$rows.ToArray()
 }
 
@@ -5181,7 +5487,7 @@ function Write-PraCertificateWarning {
 #endregion
 
 Export-ModuleMember -Function Register-PraObjectName, Get-PraList, ConvertTo-PraImmutableId, Get-PraSourceAnchor, Register-PraObjectBackup, Save-PraPhaseData, Copy-PraPhaseData, Copy-PraPhaseFile, Read-PraPhaseData, New-PraPhaseRecord, Get-PraGlobalModel, Write-PraGlobalReport, Write-PraGlobalReportHtml, Write-PraGlobalReportCsv, Write-PraGlobalEventsCsv, Write-PraGlobalIssuesCsv, Get-PraGlobalJourney, Test-PraBatchSideFile, Write-PraRetentionProof, Get-PraRetentionProof, Test-PraRetentionCheckRecord, Test-PraCloudMailboxKept, Get-PraBatchApplyState, Get-PraConvertCloudDone, Test-PraGlobalReportWanted, Limit-PraText, Get-PraEventObjectName, Test-PraOrdinalEqual, Test-PraOrdinalIgnoreCaseEqual, Test-PraOrdinalIn, Test-PraOrdinalIgnoreCaseIn, Get-PraOrdinalSorted, Get-PraOrdinalUnique, New-PraRecordIndex, Get-PraRecordIndex, Find-PraRecord, Compare-PraX500Address, ConvertFrom-PraJson, Get-PraNativeProcessApi, Read-PraCsvText, Get-PraToolVersion, Get-PraCloudModuleReport, New-PraPrivateDirectorySecurity, Initialize-PraPrivateFolder, ConvertTo-PraCsvCell, Get-PraValue, Format-PraDuration, Add-PraIssue, Write-PraLog, Write-PraItem, Write-PraBanner, Write-PraStep,
-    Write-PraSummary, Write-PraHost, Resolve-PraPath, Import-PraConfiguration, Test-PraScopeConfiguration, Initialize-PraAudit, Get-PraOutcome, Complete-PraRun, Write-PraEvent, Get-PraWin32ErrorText, Test-PraOwnEntryProcess, Get-PraTargetOverride, Read-PraTargetCsv, Write-PraProgress, Get-PraTransferPackageName, Get-PraTransferPackage, Import-PraTransferPackage, New-PraTransferPackage, New-PraEffectiveConfiguration, Get-PraConfigurationDifference, Get-PraPhysicalPath, Write-PraRuntimeReport, Write-PraRunWarning, Get-PraFolderExposure, Write-PraFolderExposure, Format-PraExposureRefusal, Initialize-PraInboxFolder, Write-PraRunSetting, Write-PraCertificateWarning, Format-PraFingerprint, Test-PraFingerprintMatch, Test-PraPackageOrigin, Get-PraRunIdentity, Get-PraIdentityDifference, New-PraAuthKeyFile, Write-PraAuthSidecar, Test-PraAuthSidecar, Test-PraAuthPassphraseEqual, Get-PraAuthVerdict, Get-PraKeyFileExposure, Get-PraVerifiedMarkerPath, Write-PraVerifiedMarker, Test-PraVerifiedMarker, Get-PraFinalizeOriginalComparison, Get-PraOriginalFinding, ConvertTo-PraSafeText
+    Write-PraSummary, Write-PraHost, Resolve-PraPath, Import-PraConfiguration, Test-PraScopeConfiguration, Initialize-PraAudit, Get-PraOutcome, Complete-PraRun, Write-PraEvent, Get-PraWin32ErrorText, Test-PraOwnEntryProcess, Get-PraTargetOverride, Read-PraTargetCsv, Write-PraProgress, Get-PraTransferPackageName, Get-PraTransferPackage, Import-PraTransferPackage, New-PraTransferPackage, New-PraEffectiveConfiguration, Get-PraConfigurationDifference, Get-PraPhysicalPath, Write-PraRuntimeReport, Write-PraRunWarning, Add-PraOverride, Initialize-PraWindowsEvent, Write-PraApplyStarted, Get-PraFolderExposure, Write-PraFolderExposure, Format-PraExposureRefusal, Initialize-PraInboxFolder, Write-PraRunSetting, Write-PraCertificateWarning, Format-PraFingerprint, Test-PraFingerprintMatch, Test-PraPackageOrigin, Get-PraRunIdentity, Get-PraIdentityDifference, New-PraAuthKeyFile, Write-PraAuthSidecar, Test-PraAuthSidecar, Test-PraAuthPassphraseEqual, Get-PraAuthVerdict, Get-PraKeyFileExposure, Get-PraVerifiedMarkerPath, Write-PraVerifiedMarker, Test-PraVerifiedMarker, Get-PraFinalizeOriginalComparison, Get-PraOriginalFinding, ConvertTo-PraSafeText
 
 # SIG # Begin signature block
 # MIImKgYJKoZIhvcNAQcCoIImGzCCJhcCAQExDzANBglghkgBZQMEAgEFADB5Bgor

@@ -19,20 +19,13 @@ jobs:
     name: Validate (${{ matrix.engine }})
     runs-on: windows-2022
     timeout-minutes: 150
-    # The 7.5 leg keeps the offered floor tested; its result never fails the workflow.
-    continue-on-error: ${{ !matrix.blocking }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - engine: PowerShell 7
             line: '7.6'
-            blocking: true
             package: true
-          - engine: PowerShell 7.5 non-blocking
-            line: '7.5'
-            blocking: false
-            package: false
     steps:
       - name: Check out the tested revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

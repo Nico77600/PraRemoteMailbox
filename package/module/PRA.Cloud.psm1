@@ -41,13 +41,14 @@
     or Graph session that already exists in the console is refused;
     tenant, token, connection ID and module path are checked before each call. Exo.UseSubprocess (or
     an ExchangeOnlineManagement older than Exo.MinModuleVersion) runs every Exchange Online call in a
-    child PowerShell 7 process (certificate sign-in only).
+    child PowerShell 7 process (certificate sign-in only). Exo.ChildStart chooses how the child gets its script: through its standard input (no script file,
+    no execution policy parameter), or from a temporary script file in a private folder.
 
 .NOTES
     Author  : Nicolas Fabert
     Version : 3.2.0
 #>
-#Requires -Version 7.5
+#Requires -Version 7.6
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 # >>> PRA package integrity bootstrap: identical in every runtime PowerShell file (checked by the tests).
@@ -89,6 +90,98 @@ $ErrorActionPreference = 'Stop'
         if (-not ($tag -band 0x20000000L) -and ((($tag -band 0xFFFF0FFFL) -eq 0x9000001AL) -or $tag -eq 0x80000013L -or $tag -eq 0x80000017L)) { return $null }
         return $tag.ToString('X8')
     }
+    # The publisher is accepted on the pinned thumbprint when only the certificate chain of the signature cannot be built here (an isolated server: no root, no revocation list). The
+    # signature value, the signed digest of the text, the signer and the timestamp token are checked without the chain; the chain, evaluated at the time of the timestamp, may only report an
+    # untrusted root, a partial chain or an unknown revocation status. The timestamp token must verify, cover the signature value and lie within the validity of the signer certificate, which must also be valid now. A changed
+    # text, a changed signature value, another signer, text outside the signature block, a missing or invalid timestamp or any other chain error is refused.
+    function Test-ChainOnlySignature {
+        param([Parameter(Mandatory)]$Signature, [Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Thumbprint)
+        $status = [string]$Signature.Status
+        if (-not [string]::Equals($status, 'UnknownError', [StringComparison]::Ordinal)) { return $false }
+        if ($null -eq $Signature.SignerCertificate -or -not [string]::Equals([string]$Signature.SignerCertificate.Thumbprint, $Thumbprint, [StringComparison]::Ordinal) -or $null -eq $Signature.TimeStamperCertificate) { return $false }
+        $chain = $null
+        try {
+            $bytes = [IO.File]::ReadAllBytes($Path)
+            if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) { return $false }
+            $text = [Text.Encoding]::UTF8.GetString($bytes)
+            $marker = '# SIG # Begin signature block'
+            $endMarker = '# SIG # End signature block'
+            $begin = $text.LastIndexOf($marker, [StringComparison]::Ordinal)
+            $end = $text.LastIndexOf($endMarker, [StringComparison]::Ordinal)
+            if ($begin -lt 2 -or $end -lt $begin) { return $false }
+            $tail = $text.Substring($end)
+            if (-not ([string]::Equals($tail, $endMarker, [StringComparison]::Ordinal) -or [string]::Equals($tail, $endMarker + "`r`n", [StringComparison]::Ordinal))) { return $false }
+            $head = $text.Substring(0, $begin)
+            $lineEnd = if ($head.EndsWith("`r`n", [StringComparison]::Ordinal)) { 2 } elseif ($head.EndsWith("`n", [StringComparison]::Ordinal)) { 1 } else { return $false }
+            $digest = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::Unicode.GetBytes($head.Substring(0, $head.Length - $lineEnd)))
+            $lines = [string[]]($text.Substring($begin + $marker.Length, $end - $begin - $marker.Length) -split "`r?`n")
+            if ($lines.Count -lt 3 -or $lines[0].Length -ne 0 -or $lines[$lines.Count - 1].Length -ne 0) { return $false }
+            $base64 = [Text.StringBuilder]::new()
+            for ($i = 1; $i -lt $lines.Count - 1; $i++) {
+                if (-not $lines[$i].StartsWith('# ', [StringComparison]::Ordinal) -or -not [regex]::IsMatch($lines[$i].Substring(2), '^[A-Za-z0-9+/=]+$')) { return $false }
+                [void]$base64.Append($lines[$i].Substring(2))
+            }
+            $cms = [Security.Cryptography.Pkcs.SignedCms]::new()
+            $cms.Decode([Convert]::FromBase64String($base64.ToString()))
+            $cms.CheckSignature($true)
+            if ($cms.SignerInfos.Count -ne 1 -or -not [string]::Equals($cms.ContentInfo.ContentType.Value, '1.3.6.1.4.1.311.2.1.4', [StringComparison]::Ordinal)) { return $false }
+            $signer = $cms.SignerInfos[0]
+            if (-not [string]::Equals($signer.DigestAlgorithm.Value, '2.16.840.1.101.3.4.2.1', [StringComparison]::Ordinal) -or -not [string]::Equals([string]$signer.Certificate.Thumbprint, $Thumbprint, [StringComparison]::Ordinal)) { return $false }
+            $content = $cms.ContentInfo.Content
+            if ($content.Length -lt 34 -or $content[$content.Length - 34] -ne 0x04 -or $content[$content.Length - 33] -ne 0x20) { return $false }
+            if (-not [Security.Cryptography.CryptographicOperations]::FixedTimeEquals([byte[]]$digest, [byte[]]$content[($content.Length - 32)..($content.Length - 1)])) { return $false }
+            $signatureValue = [byte[]]$signer.GetSignature()
+            $stamp = $null
+            foreach ($attribute in $signer.UnsignedAttributes) {
+                if ($null -ne $stamp -or -not [string]::Equals($attribute.Oid.Value, '1.3.6.1.4.1.311.3.3.1', [StringComparison]::Ordinal)) { continue }
+                foreach ($value in $attribute.Values) {
+                    $token = [Security.Cryptography.Pkcs.SignedCms]::new()
+                    $token.Decode([byte[]]$value.RawData)
+                    $token.CheckSignature($true)
+                    if (-not [string]::Equals($token.ContentInfo.ContentType.Value, '1.2.840.113549.1.9.16.1.4', [StringComparison]::Ordinal)) { return $false }
+                    $info = [System.Formats.Asn1.AsnReader]::new([byte[]]$token.ContentInfo.Content, [System.Formats.Asn1.AsnEncodingRules]::DER).ReadSequence()
+                    [void]$info.ReadInteger()
+                    [void]$info.ReadObjectIdentifier()
+                    $imprint = $info.ReadSequence()
+                    $imprintAlgorithm = $imprint.ReadSequence().ReadObjectIdentifier()
+                    $imprintHash = [byte[]]$imprint.ReadOctetString()
+                    [void]$info.ReadInteger()
+                    $genTime = $info.ReadGeneralizedTime()
+                    if ([string]::Equals($imprintAlgorithm, '2.16.840.1.101.3.4.2.1', [StringComparison]::Ordinal) -and [Security.Cryptography.CryptographicOperations]::FixedTimeEquals($imprintHash, [byte[]][Security.Cryptography.SHA256]::HashData($signatureValue))) { $stamp = $genTime.UtcDateTime; break }
+                }
+            }
+            if ($null -eq $stamp) {
+                foreach ($counter in $signer.CounterSignerInfos) {
+                    $counter.CheckSignature($true)
+                    $counterHash = $null
+                    if ([string]::Equals($counter.DigestAlgorithm.Value, '2.16.840.1.101.3.4.2.1', [StringComparison]::Ordinal)) { $counterHash = [byte[]][Security.Cryptography.SHA256]::HashData($signatureValue) }
+                    elseif ([string]::Equals($counter.DigestAlgorithm.Value, '1.3.14.3.2.26', [StringComparison]::Ordinal)) { $counterHash = [byte[]][Security.Cryptography.SHA1]::HashData($signatureValue) }
+                    if ($null -eq $counterHash) { continue }
+                    $counterDigest = $null
+                    $counterTime = $null
+                    foreach ($attribute in $counter.SignedAttributes) {
+                        if ([string]::Equals($attribute.Oid.Value, '1.2.840.113549.1.9.4', [StringComparison]::Ordinal)) { $counterDigest = [byte[]][System.Formats.Asn1.AsnReader]::new([byte[]]$attribute.Values[0].RawData, [System.Formats.Asn1.AsnEncodingRules]::DER).ReadOctetString() }
+                        elseif ([string]::Equals($attribute.Oid.Value, '1.2.840.113549.1.9.5', [StringComparison]::Ordinal)) { $counterTime = [Security.Cryptography.Pkcs.Pkcs9SigningTime]::new([byte[]]$attribute.Values[0].RawData).SigningTime.ToUniversalTime() }
+                    }
+                    if ($null -ne $counterDigest -and $null -ne $counterTime -and [Security.Cryptography.CryptographicOperations]::FixedTimeEquals($counterDigest, $counterHash)) { $stamp = $counterTime; break }
+                }
+            }
+            if ($null -eq $stamp) { return $false }
+            $stamp = [DateTime]::SpecifyKind([DateTime]$stamp, [DateTimeKind]::Utc)
+            if ($stamp -lt $signer.Certificate.NotBefore.ToUniversalTime() -or $stamp -gt $signer.Certificate.NotAfter.ToUniversalTime()) { return $false }
+            if ([DateTime]::UtcNow -lt $signer.Certificate.NotBefore.ToUniversalTime() -or [DateTime]::UtcNow -gt $signer.Certificate.NotAfter.ToUniversalTime()) { return $false }
+            $chain = [Security.Cryptography.X509Certificates.X509Chain]::new()
+            $chain.ChainPolicy.RevocationMode = [Security.Cryptography.X509Certificates.X509RevocationMode]::Offline
+            $chain.ChainPolicy.VerificationTime = $stamp
+            $chain.ChainPolicy.ExtraStore.AddRange($cms.Certificates)
+            [void]$chain.Build($signer.Certificate)
+            $allowed = [Security.Cryptography.X509Certificates.X509ChainStatusFlags]::UntrustedRoot -bor [Security.Cryptography.X509Certificates.X509ChainStatusFlags]::PartialChain -bor [Security.Cryptography.X509Certificates.X509ChainStatusFlags]::OfflineRevocation -bor [Security.Cryptography.X509Certificates.X509ChainStatusFlags]::RevocationStatusUnknown
+            foreach ($element in $chain.ChainStatus) { if (([int]$element.Status -band (-bnot [int]$allowed)) -ne 0) { return $false } }
+            return $true
+        }
+        catch { return $false }
+        finally { if ($null -ne $chain) { $chain.Dispose() } }
+    }
     $verifier = [IO.Path]::GetFullPath([IO.Path]::Combine($PackageRoot, 'module', 'Test-PackageIntegrity.ps1'))
     $cursor = $verifier
     while ($cursor) {
@@ -101,7 +194,11 @@ $ErrorActionPreference = 'Stop'
     if (-not [string]::Equals([string]$signature.Status, 'Valid', [StringComparison]::Ordinal) -or $null -eq $signature.SignerCertificate -or
         -not [string]::Equals([string]$signature.SignerCertificate.Thumbprint, '0F28E442889F17B5F4D251E8F96E7CC6E2C9C6D6', [StringComparison]::Ordinal) -or
         $null -eq $signature.TimeStamperCertificate) {
-        throw 'Package integrity: verifier must have the trusted, timestamped owner signature.'
+        if (-not (Test-ChainOnlySignature -Signature $signature -Path $verifier -Thumbprint '0F28E442889F17B5F4D251E8F96E7CC6E2C9C6D6')) { throw 'Package integrity: verifier must have the trusted, timestamped owner signature.' }
+        if ($null -eq [AppDomain]::CurrentDomain.GetData('PRA.ChainOnlyWarned')) {
+            [AppDomain]::CurrentDomain.SetData('PRA.ChainOnlyWarned', $true)
+            Microsoft.PowerShell.Utility\Write-Warning 'Package integrity: the certificate chain of the publisher cannot be built on this computer (no trusted root certificate or no revocation list, as on an isolated server). The signature is valid, the publisher is the expected one, the file is intact and the signature is timestamped, so the package starts. Install the publisher root certificate on this computer to remove this warning.'
+        }
     }
     & $verifier -Root $PackageRoot
 } ([IO.Path]::GetDirectoryName($PSScriptRoot))
@@ -1004,7 +1101,7 @@ function Confirm-PraCloudIdentity {
     if (-not (Test-PraIdentityCheck $Context)) {
         if (-not [bool](Get-PraValue $Context 'IdentityCheckOffSaid' $false)) {
             $Context.IdentityCheckOffSaid = $true
-            Write-PraItem -Context $Context -Status Info -Text 'Cloud.IdentityCheck = Off: the Microsoft Entra ID accounts are found by UPN only, they are not confirmed against Active Directory.'
+            Write-PraItem -Context $Context -Status Warn -Text 'Cloud.IdentityCheck = Off: the Microsoft Entra ID accounts are found by UPN only, they are not confirmed against Active Directory.'
         }
         return 'Ok'
     }
@@ -1077,17 +1174,104 @@ function Read-PraExoProgress {
     } catch { return $Offset }
 }
 
+function Test-PraExoChildFallback {
+    <# True when the child started through its standard input may be started once more from a script file: only in Auto mode, only for the first start, only when the child never ran its script (no start marker), never after the child connected to Exchange Online (a write is never repeated) and never after a timeout. #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)][string]$Mode, [Parameter(Mandatory)][int]$Attempt, [Parameter(Mandatory)][int]$Attempts, [Parameter(Mandatory)][bool]$Started, [Parameter(Mandatory)][bool]$Connected, [Parameter(Mandatory)][bool]$TimedOut)
+    return ((Test-PraOrdinalIgnoreCaseEqual $Mode 'Stdin') -and ($Attempt + 1) -lt $Attempts -and -not $Started -and -not $Connected -and -not $TimedOut)
+}
+
+function Remove-PraExoChildFolder {
+    <# Deletes the private folder of the script file of the child. A folder that cannot be deleted is one Detail line of the log, never an error of the run. #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions','',Justification='Deletes the private temporary folder that this run created for its child process; -WhatIf must not leave it behind.')]
+    [CmdletBinding()]
+    param([string]$Path, [hashtable]$Context)
+    if (-not $Path -or -not [IO.Directory]::Exists($Path)) { return }
+    try { [IO.Directory]::Delete($Path, $true) }
+    catch {
+        if ($null -ne $Context) {
+            try { Write-PraLog -Context $Context -Level Detail -Message ('The temporary folder of the Exchange Online child process was not deleted ({0}). Delete it when no program uses it: Remove-Item -LiteralPath ''{1}'' -Recurse -Force' -f $_.Exception.GetType().Name, $Path) } catch { $null = $_ }
+        }
+    }
+}
+
+function Invoke-PraExoChild {
+    <#
+    .SYNOPSIS
+        Runs the script of the Exchange Online child in its own pwsh.exe and waits for it (the progress lines it appends are relayed every second).
+    .DESCRIPTION
+        Stdin: the script goes in through standard input as one line that decodes and runs it; there is no script file and no execution policy parameter.
+        File: the script is written to a private folder of this run (current account, SYSTEM and Administrators) and started with -File and -ExecutionPolicy Bypass; the folder is deleted at the end.
+        A folder of that name that already exists was not made by this run: it is refused, never used and never deleted.
+        Returns Out, Err, ExitCode and TimedOut. A child that cannot be started throws.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][ValidateSet('Stdin', 'File')][string]$Mode, [Parameter(Mandatory)][string]$Child, [Parameter(Mandatory)][string]$Id, [Parameter(Mandatory)][int]$TimeoutMilliseconds, [string]$ProgressPath, $OnProgress, [hashtable]$Context)
+    $exe = Join-Path $PSHOME 'pwsh.exe'
+    if (-not [IO.File]::Exists($exe)) { throw 'PowerShell 7 (pwsh.exe) is not available for the Exchange Online child process.' }
+    $folder = ''; $process = $null; $started = $false
+    try {
+        $si = New-Object Diagnostics.ProcessStartInfo
+        $si.FileName = $exe
+        if (Test-PraOrdinalIgnoreCaseEqual $Mode 'Stdin') { $si.Arguments = '-NoLogo -NoProfile -NonInteractive -Command -'; $si.RedirectStandardInput = $true }
+        else {
+            $candidate = Join-Path ([IO.Path]::GetTempPath()) ('praexo_' + $Id)
+            if ([IO.Directory]::Exists($candidate) -or [IO.File]::Exists($candidate)) {
+                throw ('The temporary folder {0} of the Exchange Online child process already exists. This run did not create it, so it is not used. Delete it, then run the same command again: Remove-Item -LiteralPath ''{0}'' -Recurse -Force' -f $candidate)
+            }
+            Initialize-PraPrivateFolder -Path $candidate
+            $folder = $candidate
+            $script = Join-Path $folder 'child.ps1'
+            [IO.File]::WriteAllText($script, $Child, (New-Object Text.UTF8Encoding($true)))
+            $si.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $script + '"'
+        }
+        $si.UseShellExecute = $false; $si.CreateNoWindow = $true; $si.RedirectStandardOutput = $true; $si.RedirectStandardError = $true
+        $si.StandardOutputEncoding = New-Object Text.UTF8Encoding($false); $si.StandardErrorEncoding = New-Object Text.UTF8Encoding($false)
+        $process = New-Object Diagnostics.Process; $process.StartInfo = $si
+        $started = $process.Start()
+        if (-not $started) { throw 'The Exchange Online child process cannot start.' }
+        $stdout = $process.StandardOutput.ReadToEndAsync(); $stderr = $process.StandardError.ReadToEndAsync()
+        if (Test-PraOrdinalIgnoreCaseEqual $Mode 'Stdin') {
+            $line = (New-Object Text.UTF8Encoding($false)).GetBytes('& ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(''' + [Convert]::ToBase64String((New-Object Text.UTF8Encoding($false)).GetBytes($Child)) + '''))))' + "`n")
+            try { $process.StandardInput.BaseStream.Write($line, 0, $line.Length); $process.StandardInput.BaseStream.Flush() } catch { $null = $_ }
+            try { $process.StandardInput.Close() } catch { $null = $_ }
+        }
+        # The wait is a loop: every second the progress lines the child appended (one per verification read) are relayed to the window.
+        $waitClock = [Diagnostics.Stopwatch]::StartNew(); $progressOffset = [long]0; $timedOut = $false
+        while ($true) {
+            if ($process.WaitForExit(1000)) { break }
+            if ($waitClock.ElapsedMilliseconds -ge $TimeoutMilliseconds) { $timedOut = $true; $process.Kill(); $process.WaitForExit(); break }
+            if ($OnProgress -is [scriptblock]) { $progressOffset = Read-PraExoProgress -Path $ProgressPath -Offset $progressOffset -Relay $OnProgress }
+        }
+        if ($OnProgress -is [scriptblock]) { $progressOffset = Read-PraExoProgress -Path $ProgressPath -Offset $progressOffset -Relay $OnProgress }
+        return [pscustomobject]@{ Out = $stdout.GetAwaiter().GetResult().Trim(); Err = $stderr.GetAwaiter().GetResult().Trim(); ExitCode = [int]$process.ExitCode; TimedOut = $timedOut }
+    }
+    finally {
+        try {
+            if ($null -ne $process) {
+                try { if ($started -and -not $process.HasExited) { $process.Kill(); $process.WaitForExit() } }
+                finally { $process.Dispose() }
+            }
+        }
+        finally { Remove-PraExoChildFolder -Path $folder -Context $Context }
+    }
+}
+
 function Invoke-PraExoSubprocess {
     param([hashtable]$Context,[string]$Operation,[hashtable]$Params,$Permit,$OnApplied,$OnProgress)
     $cloud = Get-PraValue $Context.Config 'Cloud' @{}
     $id = [guid]::NewGuid().ToString('N')
     $appliedPath=Join-Path ([IO.Path]::GetTempPath()) ('praexo_'+$id+'.applied.json')
     $progressPath=Join-Path ([IO.Path]::GetTempPath()) ('praexo_'+$id+'.progress.jsonl')
-    $request = @{ Protocol=1; Id=$id; Operation=$Operation; Params=$Params; Permit=$Permit; AppliedPath=$appliedPath; ProgressPath=$progressPath
+    $connectedPath=Join-Path ([IO.Path]::GetTempPath()) ('praexo_'+$id+'.connected')
+    $startedPath=Join-Path ([IO.Path]::GetTempPath()) ('praexo_'+$id+'.started')
+    $request = @{ Protocol=1; Id=$id; Operation=$Operation; Params=$Params; Permit=$Permit; AppliedPath=$appliedPath; ProgressPath=$progressPath; ConnectedPath=$connectedPath
         TenantId=(Get-PraValue $cloud 'TenantId' ''); DisableWAM=(Get-PraValue (Get-PraValue $Context.Config 'Exo' @{}) 'DisableWAM' $false)
         AppId=(Get-PraValue $cloud 'AppId' ''); Thumb=(Get-PraValue $cloud 'CertificateThumbprint' ''); Org=(Get-PraValue $cloud 'Organization' '') }
     $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($request | ConvertTo-Json -Depth 12 -Compress)))
     $child = @'
+[IO.File]::WriteAllText('__STARTED__','1')
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
@@ -1111,6 +1295,7 @@ try {
     $attempted=$true
     try { Connect-ExchangeOnline @connect -WarningAction SilentlyContinue -InformationAction SilentlyContinue 6>$null 3>$null | Out-Null }
     finally { $ownedIds=@(Get-ConnectionInformation -ErrorAction Stop | ForEach-Object { [string]$_.ConnectionId }) }
+    [IO.File]::WriteAllText($cfg.ConnectedPath,'1')
     $worker = {
 __WORKER__
     }
@@ -1144,33 +1329,34 @@ $correlation = if ($null -ne $cfg) { $cfg.Id } else { '' }
 [Console]::Out.WriteLine(([ordered]@{ Protocol=1; Id=$correlation; Ok=($failure.Length -eq 0); Data=$data; Error=$failure } | ConvertTo-Json -Depth 12 -Compress))
 if ($failure) { exit 1 }; exit 0
 '@
-    $child = $child.Replace('__REQUEST__',$b64).Replace('__WORKER__',$script:PraExoWorker.ToString())
-    $tmp = Join-Path ([IO.Path]::GetTempPath()) ('praexo_'+$id+'.ps1')
-    $process = $null; $started=$false
+    $child = $child.Replace('__STARTED__',$startedPath.Replace("'","''")).Replace('__REQUEST__',$b64).Replace('__WORKER__',$script:PraExoWorker.ToString())
+    $startMode = [string](Get-PraValue (Get-PraValue $Context.Config 'Exo' @{}) 'ChildStart' 'Auto')
+    $attempts = @(if (Test-PraOrdinalIgnoreCaseEqual $startMode 'Stdin') { 'Stdin' } elseif (Test-PraOrdinalIgnoreCaseEqual $startMode 'File') { 'File' } else { 'Stdin'; 'File' })
+    $timeout = [int][Math]::Min(2147483647,([Math]::Max(1,[int]$Context.TimeoutMinutes)*60000.0))
+    $run = $null
     try {
-        [IO.File]::WriteAllText($tmp,$child,(New-Object Text.UTF8Encoding($true)))
-        $exe = Join-Path $PSHOME 'pwsh.exe'
-        if (-not [IO.File]::Exists($exe)) { throw 'PowerShell 7 (pwsh.exe) is not available for the Exchange Online child process.' }
-        $si = New-Object Diagnostics.ProcessStartInfo
-        $si.FileName=$exe; $si.Arguments='-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'+$tmp+'"'
-        $si.UseShellExecute=$false; $si.CreateNoWindow=$true; $si.RedirectStandardOutput=$true; $si.RedirectStandardError=$true
-        $si.StandardOutputEncoding=New-Object Text.UTF8Encoding($false); $si.StandardErrorEncoding=New-Object Text.UTF8Encoding($false)
-        $process = New-Object Diagnostics.Process; $process.StartInfo=$si
-        $started=$process.Start()
-        if (-not $started) { throw 'The Exchange Online child process cannot start.' }
-        $stdout = $process.StandardOutput.ReadToEndAsync(); $stderr = $process.StandardError.ReadToEndAsync()
-        $wait = [int][Math]::Min(2147483647,([Math]::Max(1,[int]$Context.TimeoutMinutes)*60000.0))
-        # The wait is a loop: every second the progress lines the child appended (one per verification read) are relayed to the window.
-        $waitClock=[Diagnostics.Stopwatch]::StartNew(); $progressOffset=[long]0; $timedOut=$false
-        while ($true) {
-            if ($process.WaitForExit(1000)) { break }
-            if ($waitClock.ElapsedMilliseconds -ge $wait) { $timedOut=$true; $process.Kill(); $process.WaitForExit(); break }
-            if ($OnProgress -is [scriptblock]) { $progressOffset=Read-PraExoProgress -Path $progressPath -Offset $progressOffset -Relay $OnProgress }
+        $startFailure = $null
+        for ($attempt = 0; $attempt -lt $attempts.Count; $attempt++) {
+            $run = $null; $failure = ''
+            try { $run = Invoke-PraExoChild -Mode $attempts[$attempt] -Child $child -Id $id -TimeoutMilliseconds $timeout -ProgressPath $progressPath -OnProgress $OnProgress -Context $Context }
+            catch { $startFailure = $_; $failure = $_.Exception.GetType().Name }
+            if ($null -ne $run) {
+                if ($run.TimedOut -or ($run.ExitCode -eq 0 -and -not $run.Err)) { break }
+                $failure = 'exit code ' + $run.ExitCode
+            }
+            $started = [IO.File]::Exists($startedPath)
+            $connected = [IO.File]::Exists($connectedPath) -or [IO.File]::Exists($appliedPath)
+            $timedOut = ($null -ne $run -and $run.TimedOut)
+            if (-not (Test-PraExoChildFallback -Mode $attempts[$attempt] -Attempt $attempt -Attempts $attempts.Count -Started $started -Connected $connected -TimedOut $timedOut)) { break }
+            if (-not [bool](Get-PraValue $Context 'ExoChildFallbackSaid' $false)) {
+                $Context['ExoChildFallbackSaid'] = $true
+                Write-PraItem -Context $Context -Status Warn -Text ('The Exchange Online child process did not run from its standard input ({0}). This happens when the execution policy is AllSigned or PowerShell runs in Constrained Language mode. It is started once more from a temporary script file in a private folder; nothing was sent to Exchange Online by the first start. Exo.ChildStart = File skips the first start.' -f $failure)
+            }
         }
-        if ($OnProgress -is [scriptblock]) { $progressOffset=Read-PraExoProgress -Path $progressPath -Offset $progressOffset -Relay $OnProgress }
-        $out = $stdout.GetAwaiter().GetResult().Trim(); $err = $stderr.GetAwaiter().GetResult().Trim()
-        if ($timedOut) { throw "Exchange Online timeout; write state unknown. stderr=[$err], stdout=[$out]" }
-        if ($process.ExitCode -ne 0 -or $err) { throw "Exchange Online child process code=$($process.ExitCode), stderr=[$err], stdout=[$out]" }
+        if ($null -eq $run) { if ($null -ne $startFailure) { throw $startFailure }; throw 'The Exchange Online child process cannot start.' }
+        $out = $run.Out; $err = $run.Err
+        if ($run.TimedOut) { throw "Exchange Online timeout; write state unknown. stderr=[$err], stdout=[$out]" }
+        if ($run.ExitCode -ne 0 -or $err) { throw "Exchange Online child process code=$($run.ExitCode), stderr=[$err], stdout=[$out]" }
         if (-not $out.StartsWith('{',[StringComparison]::Ordinal) -or -not $out.EndsWith('}',[StringComparison]::Ordinal) -or $out -match '[\r\n]') { throw 'Exchange Online child output is not the expected one-line JSON.' }
         $res = $out | ConvertFrom-PraJson
         if (@($res.PSObject.Properties.Name).Count -ne 5 -or (Get-PraValue $res 'Protocol' 0) -ne 1 -or
@@ -1181,22 +1367,15 @@ if ($failure) { exit 1 }; exit 0
         return $data
     } finally {
         try {
-            if ($null -ne $process) {
-                try { if ($started -and -not $process.HasExited) { $process.Kill(); $process.WaitForExit() } }
-                finally { $process.Dispose() }
+            # Child's durable Applied receipt survives timeout/protocol/verification failures.
+            if ([IO.File]::Exists($appliedPath)) {
+                $receipt=[IO.File]::ReadAllText($appliedPath) | ConvertFrom-PraJson
+                if ((-not (Test-PraOrdinalIgnoreCaseEqual $Operation 'Grant')) -or $receipt.Protocol -ne 1 -or -not (Test-PraOrdinalEqual $receipt.Id $id) -or -not (Test-PraOrdinalEqual $receipt.Status 'Applied') -or
+                    -not (Test-PraOrdinalIgnoreCaseEqual $receipt.Target $Params.Upn) -or -not (Test-PraOrdinalIgnoreCaseEqual $receipt.Trustee $Params.Trustee) -or -not (Test-PraOrdinalEqual $receipt.Right $Params.Right) -or $OnApplied -isnot [scriptblock]) { throw 'Invalid Applied receipt from the Exchange Online child process.' }
+                $null=& $OnApplied
+                [IO.File]::Delete($appliedPath)
             }
-        } finally {
-            try {
-                # Child's durable Applied receipt survives timeout/protocol/verification failures.
-                if ([IO.File]::Exists($appliedPath)) {
-                    $receipt=[IO.File]::ReadAllText($appliedPath) | ConvertFrom-PraJson
-                    if ((-not (Test-PraOrdinalIgnoreCaseEqual $Operation 'Grant')) -or $receipt.Protocol -ne 1 -or -not (Test-PraOrdinalEqual $receipt.Id $id) -or -not (Test-PraOrdinalEqual $receipt.Status 'Applied') -or
-                        -not (Test-PraOrdinalIgnoreCaseEqual $receipt.Target $Params.Upn) -or -not (Test-PraOrdinalIgnoreCaseEqual $receipt.Trustee $Params.Trustee) -or -not (Test-PraOrdinalEqual $receipt.Right $Params.Right) -or $OnApplied -isnot [scriptblock]) { throw 'Invalid Applied receipt from the Exchange Online child process.' }
-                    $null=& $OnApplied
-                    [IO.File]::Delete($appliedPath)
-                }
-            } finally { foreach ($leftover in @($tmp,$progressPath)) { if ([IO.File]::Exists($leftover)) { [IO.File]::Delete($leftover) } } }
-        }
+        } finally { foreach ($leftover in @($progressPath,$connectedPath,$startedPath)) { if ([IO.File]::Exists($leftover)) { [IO.File]::Delete($leftover) } } }
     }
 }
 

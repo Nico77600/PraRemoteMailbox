@@ -133,7 +133,7 @@
     log and report paths), for a script or an orchestrator. Without it, nothing is written to the pipeline.
 
 .PARAMETER Gui
-    Opens the WPF window (native Fluent theme). Every operation runs in its own PowerShell 7.5+ process (pwsh.exe).
+    Opens the WPF window (native Fluent theme). Every operation runs in its own PowerShell 7.6 process (pwsh.exe).
 
 .EXAMPLE
     pwsh -STA -File .\Invoke-PraRemoteMailbox.ps1 -Gui
@@ -175,7 +175,7 @@
 .NOTES
     Author     : Nicolas Fabert
     Version    : 3.2.0
-    Requires   : PowerShell 7.5 or later (pwsh.exe; Windows PowerShell 5.1 is refused), RSAT ActiveDirectory,
+    Requires   : PowerShell 7.6 or later (pwsh.exe; Windows PowerShell 5.1 is refused), RSAT ActiveDirectory,
                  ExchangeOnlineManagement 3.10.1+, Microsoft.Graph.Authentication and Microsoft.Graph.Users 2.41.1+ in one same
                  version (cloud part), ADSync (sync; through the Windows PowerShell compatibility layer when local).
     Exit codes : 0 = done, 1 = failed, 2 = done but a next step is required (Pending objects: a phase AD that ends with a package for
@@ -191,7 +191,7 @@
 
     The tool changes production objects in Active Directory and creates mailboxes in Exchange Online: run the preview, review the plan, keep the backups and test in a lab before using it in a real disaster.
 #>
-#Requires -Version 7.5
+#Requires -Version 7.6
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'High', DefaultParameterSetName = 'Run')]
 param(
     [Parameter(ParameterSetName = 'Run')][ValidateSet('Convert','Recover','Finalize','Check')][string]$Action,
@@ -261,6 +261,98 @@ $ProgressPreference = 'SilentlyContinue'
         if (-not ($tag -band 0x20000000L) -and ((($tag -band 0xFFFF0FFFL) -eq 0x9000001AL) -or $tag -eq 0x80000013L -or $tag -eq 0x80000017L)) { return $null }
         return $tag.ToString('X8')
     }
+    # The publisher is accepted on the pinned thumbprint when only the certificate chain of the signature cannot be built here (an isolated server: no root, no revocation list). The
+    # signature value, the signed digest of the text, the signer and the timestamp token are checked without the chain; the chain, evaluated at the time of the timestamp, may only report an
+    # untrusted root, a partial chain or an unknown revocation status. The timestamp token must verify, cover the signature value and lie within the validity of the signer certificate, which must also be valid now. A changed
+    # text, a changed signature value, another signer, text outside the signature block, a missing or invalid timestamp or any other chain error is refused.
+    function Test-ChainOnlySignature {
+        param([Parameter(Mandatory)]$Signature, [Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Thumbprint)
+        $status = [string]$Signature.Status
+        if (-not [string]::Equals($status, 'UnknownError', [StringComparison]::Ordinal)) { return $false }
+        if ($null -eq $Signature.SignerCertificate -or -not [string]::Equals([string]$Signature.SignerCertificate.Thumbprint, $Thumbprint, [StringComparison]::Ordinal) -or $null -eq $Signature.TimeStamperCertificate) { return $false }
+        $chain = $null
+        try {
+            $bytes = [IO.File]::ReadAllBytes($Path)
+            if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) { return $false }
+            $text = [Text.Encoding]::UTF8.GetString($bytes)
+            $marker = '# SIG # Begin signature block'
+            $endMarker = '# SIG # End signature block'
+            $begin = $text.LastIndexOf($marker, [StringComparison]::Ordinal)
+            $end = $text.LastIndexOf($endMarker, [StringComparison]::Ordinal)
+            if ($begin -lt 2 -or $end -lt $begin) { return $false }
+            $tail = $text.Substring($end)
+            if (-not ([string]::Equals($tail, $endMarker, [StringComparison]::Ordinal) -or [string]::Equals($tail, $endMarker + "`r`n", [StringComparison]::Ordinal))) { return $false }
+            $head = $text.Substring(0, $begin)
+            $lineEnd = if ($head.EndsWith("`r`n", [StringComparison]::Ordinal)) { 2 } elseif ($head.EndsWith("`n", [StringComparison]::Ordinal)) { 1 } else { return $false }
+            $digest = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::Unicode.GetBytes($head.Substring(0, $head.Length - $lineEnd)))
+            $lines = [string[]]($text.Substring($begin + $marker.Length, $end - $begin - $marker.Length) -split "`r?`n")
+            if ($lines.Count -lt 3 -or $lines[0].Length -ne 0 -or $lines[$lines.Count - 1].Length -ne 0) { return $false }
+            $base64 = [Text.StringBuilder]::new()
+            for ($i = 1; $i -lt $lines.Count - 1; $i++) {
+                if (-not $lines[$i].StartsWith('# ', [StringComparison]::Ordinal) -or -not [regex]::IsMatch($lines[$i].Substring(2), '^[A-Za-z0-9+/=]+$')) { return $false }
+                [void]$base64.Append($lines[$i].Substring(2))
+            }
+            $cms = [Security.Cryptography.Pkcs.SignedCms]::new()
+            $cms.Decode([Convert]::FromBase64String($base64.ToString()))
+            $cms.CheckSignature($true)
+            if ($cms.SignerInfos.Count -ne 1 -or -not [string]::Equals($cms.ContentInfo.ContentType.Value, '1.3.6.1.4.1.311.2.1.4', [StringComparison]::Ordinal)) { return $false }
+            $signer = $cms.SignerInfos[0]
+            if (-not [string]::Equals($signer.DigestAlgorithm.Value, '2.16.840.1.101.3.4.2.1', [StringComparison]::Ordinal) -or -not [string]::Equals([string]$signer.Certificate.Thumbprint, $Thumbprint, [StringComparison]::Ordinal)) { return $false }
+            $content = $cms.ContentInfo.Content
+            if ($content.Length -lt 34 -or $content[$content.Length - 34] -ne 0x04 -or $content[$content.Length - 33] -ne 0x20) { return $false }
+            if (-not [Security.Cryptography.CryptographicOperations]::FixedTimeEquals([byte[]]$digest, [byte[]]$content[($content.Length - 32)..($content.Length - 1)])) { return $false }
+            $signatureValue = [byte[]]$signer.GetSignature()
+            $stamp = $null
+            foreach ($attribute in $signer.UnsignedAttributes) {
+                if ($null -ne $stamp -or -not [string]::Equals($attribute.Oid.Value, '1.3.6.1.4.1.311.3.3.1', [StringComparison]::Ordinal)) { continue }
+                foreach ($value in $attribute.Values) {
+                    $token = [Security.Cryptography.Pkcs.SignedCms]::new()
+                    $token.Decode([byte[]]$value.RawData)
+                    $token.CheckSignature($true)
+                    if (-not [string]::Equals($token.ContentInfo.ContentType.Value, '1.2.840.113549.1.9.16.1.4', [StringComparison]::Ordinal)) { return $false }
+                    $info = [System.Formats.Asn1.AsnReader]::new([byte[]]$token.ContentInfo.Content, [System.Formats.Asn1.AsnEncodingRules]::DER).ReadSequence()
+                    [void]$info.ReadInteger()
+                    [void]$info.ReadObjectIdentifier()
+                    $imprint = $info.ReadSequence()
+                    $imprintAlgorithm = $imprint.ReadSequence().ReadObjectIdentifier()
+                    $imprintHash = [byte[]]$imprint.ReadOctetString()
+                    [void]$info.ReadInteger()
+                    $genTime = $info.ReadGeneralizedTime()
+                    if ([string]::Equals($imprintAlgorithm, '2.16.840.1.101.3.4.2.1', [StringComparison]::Ordinal) -and [Security.Cryptography.CryptographicOperations]::FixedTimeEquals($imprintHash, [byte[]][Security.Cryptography.SHA256]::HashData($signatureValue))) { $stamp = $genTime.UtcDateTime; break }
+                }
+            }
+            if ($null -eq $stamp) {
+                foreach ($counter in $signer.CounterSignerInfos) {
+                    $counter.CheckSignature($true)
+                    $counterHash = $null
+                    if ([string]::Equals($counter.DigestAlgorithm.Value, '2.16.840.1.101.3.4.2.1', [StringComparison]::Ordinal)) { $counterHash = [byte[]][Security.Cryptography.SHA256]::HashData($signatureValue) }
+                    elseif ([string]::Equals($counter.DigestAlgorithm.Value, '1.3.14.3.2.26', [StringComparison]::Ordinal)) { $counterHash = [byte[]][Security.Cryptography.SHA1]::HashData($signatureValue) }
+                    if ($null -eq $counterHash) { continue }
+                    $counterDigest = $null
+                    $counterTime = $null
+                    foreach ($attribute in $counter.SignedAttributes) {
+                        if ([string]::Equals($attribute.Oid.Value, '1.2.840.113549.1.9.4', [StringComparison]::Ordinal)) { $counterDigest = [byte[]][System.Formats.Asn1.AsnReader]::new([byte[]]$attribute.Values[0].RawData, [System.Formats.Asn1.AsnEncodingRules]::DER).ReadOctetString() }
+                        elseif ([string]::Equals($attribute.Oid.Value, '1.2.840.113549.1.9.5', [StringComparison]::Ordinal)) { $counterTime = [Security.Cryptography.Pkcs.Pkcs9SigningTime]::new([byte[]]$attribute.Values[0].RawData).SigningTime.ToUniversalTime() }
+                    }
+                    if ($null -ne $counterDigest -and $null -ne $counterTime -and [Security.Cryptography.CryptographicOperations]::FixedTimeEquals($counterDigest, $counterHash)) { $stamp = $counterTime; break }
+                }
+            }
+            if ($null -eq $stamp) { return $false }
+            $stamp = [DateTime]::SpecifyKind([DateTime]$stamp, [DateTimeKind]::Utc)
+            if ($stamp -lt $signer.Certificate.NotBefore.ToUniversalTime() -or $stamp -gt $signer.Certificate.NotAfter.ToUniversalTime()) { return $false }
+            if ([DateTime]::UtcNow -lt $signer.Certificate.NotBefore.ToUniversalTime() -or [DateTime]::UtcNow -gt $signer.Certificate.NotAfter.ToUniversalTime()) { return $false }
+            $chain = [Security.Cryptography.X509Certificates.X509Chain]::new()
+            $chain.ChainPolicy.RevocationMode = [Security.Cryptography.X509Certificates.X509RevocationMode]::Offline
+            $chain.ChainPolicy.VerificationTime = $stamp
+            $chain.ChainPolicy.ExtraStore.AddRange($cms.Certificates)
+            [void]$chain.Build($signer.Certificate)
+            $allowed = [Security.Cryptography.X509Certificates.X509ChainStatusFlags]::UntrustedRoot -bor [Security.Cryptography.X509Certificates.X509ChainStatusFlags]::PartialChain -bor [Security.Cryptography.X509Certificates.X509ChainStatusFlags]::OfflineRevocation -bor [Security.Cryptography.X509Certificates.X509ChainStatusFlags]::RevocationStatusUnknown
+            foreach ($element in $chain.ChainStatus) { if (([int]$element.Status -band (-bnot [int]$allowed)) -ne 0) { return $false } }
+            return $true
+        }
+        catch { return $false }
+        finally { if ($null -ne $chain) { $chain.Dispose() } }
+    }
     $verifier = [IO.Path]::GetFullPath([IO.Path]::Combine($PackageRoot, 'module', 'Test-PackageIntegrity.ps1'))
     $cursor = $verifier
     while ($cursor) {
@@ -273,7 +365,11 @@ $ProgressPreference = 'SilentlyContinue'
     if (-not [string]::Equals([string]$signature.Status, 'Valid', [StringComparison]::Ordinal) -or $null -eq $signature.SignerCertificate -or
         -not [string]::Equals([string]$signature.SignerCertificate.Thumbprint, '0F28E442889F17B5F4D251E8F96E7CC6E2C9C6D6', [StringComparison]::Ordinal) -or
         $null -eq $signature.TimeStamperCertificate) {
-        throw 'Package integrity: verifier must have the trusted, timestamped owner signature.'
+        if (-not (Test-ChainOnlySignature -Signature $signature -Path $verifier -Thumbprint '0F28E442889F17B5F4D251E8F96E7CC6E2C9C6D6')) { throw 'Package integrity: verifier must have the trusted, timestamped owner signature.' }
+        if ($null -eq [AppDomain]::CurrentDomain.GetData('PRA.ChainOnlyWarned')) {
+            [AppDomain]::CurrentDomain.SetData('PRA.ChainOnlyWarned', $true)
+            Microsoft.PowerShell.Utility\Write-Warning 'Package integrity: the certificate chain of the publisher cannot be built on this computer (no trusted root certificate or no revocation list, as on an isolated server). The signature is valid, the publisher is the expected one, the file is intact and the signature is timestamped, so the package starts. Install the publisher root certificate on this computer to remove this warning.'
+        }
     }
     & $verifier -Root $PackageRoot
 } $PSScriptRoot
@@ -1198,7 +1294,7 @@ function Invoke-PraRetentionGate {
                 $context.IgnoredProof = (@($proof.Ignored) -join '; ')
                 foreach ($skipped in @($proof.Ignored)) {
                     Write-PraItem -Context $context -Status Warn -Icon Cloud -Text ('The retention proof {0} is skipped for this run (-IgnoreProof): it is treated as if the file was not there. The other proofs and the live check are not affected; this is recorded in the log, the summary and the report.' -f (ConvertTo-PraSafeText ([string]$skipped)))
-                    $context.ConfigOverrides = @(@(Get-PraList $context 'ConfigOverrides') + ('Retention proof skipped for this run (-IgnoreProof): {0}' -f (ConvertTo-PraSafeText ([IO.Path]::GetFileName([string]$skipped)))))
+                    Add-PraOverride -Context $context -Id 'IgnoreProof' -Count 1 -Text ('Retention proof skipped for this run (-IgnoreProof): {0}' -f (ConvertTo-PraSafeText ([IO.Path]::GetFileName([string]$skipped))))
                 }
             }
             elseif ([string]$proof.IgnoreNotApplied) { Write-PraItem -Context $context -Status Warn -Icon Cloud -Text ('-IgnoreProof names the retention proof {0}, which this run can use: it is not skipped. Only a proof that this run refuses (damaged, of another batch, too old, ...) can be skipped, so that an older proof never stands in for a usable newer one.' -f (ConvertTo-PraSafeText ([string]$proof.IgnoreNotApplied))) }
@@ -1322,7 +1418,7 @@ function Invoke-PraRetentionGate {
     if ($script:RetentionProofRoute) { Write-PraItem -Context $context -Status Warn -Icon Cloud -Text ('No retention proof stands in for the check: {0}.' -f $script:RetentionProofReason) }
     if ($AcceptRetentionRisk) {
         Write-PraItem -Context $context -Status Warn -Icon Cloud -Text ('Retention risk accepted for this run (-AcceptRetentionRisk). {0}. The {1} mailbox(es) that are not held or not checked are removed from Exchange Online without a retention hold of the policy.' -f $summary, $bad)
-        $context.ConfigOverrides = @(@(Get-PraList $context 'ConfigOverrides') + ('Retention check before Recover: {0} mailbox(es) not held or not checked, accepted for this run (-AcceptRetentionRisk)' -f $bad))
+        Add-PraOverride -Context $context -Id 'AcceptRetentionRisk' -Count ([int]$bad) -Text ('Retention check before Recover: {0} mailbox(es) not held or not checked, accepted for this run (-AcceptRetentionRisk)' -f $bad)
         return
     }
     $shortBatch = Get-PraShortId ([string]$context.Source.Data.BatchId)
@@ -1418,7 +1514,7 @@ function Confirm-PraApply {
     #>
     param([Parameter(Mandatory)][string]$Question)
     if ($context.AllowMutation -and $context.ContainsKey('Config') -and $context.Config.Count) { Write-PraRunSetting -Context $context -Source $script:RunSettingSource -ConfigPath $ConfigPath -BaseConfigPath $script:BaseConfigPathText }
-    if (-not $context.AllowMutation -or $Force -or $script:ConfirmBound) { return }
+    if (-not $context.AllowMutation -or $Force -or $script:ConfirmBound) { Write-PraApplyStarted -Context $context; return }
     $context.CurrentOperation = 'Confirm-Apply'; $context.CurrentIdentity = ''
     Write-Host ''
     $answer = $false
@@ -1433,6 +1529,7 @@ function Confirm-PraApply {
     $script:ConfirmPreference = 'None'
     $context.ConfirmPreference = 'None'
     Write-PraLog -Context $context -Message ('Operator confirmed: ' + $Question) -Level Detail
+    Write-PraApplyStarted -Context $context
 }
 
 function Show-PraPlanSummary {
@@ -1704,6 +1801,7 @@ $script:PreviewPackage = ''
 $script:PackageArgument = ''
 $script:ImportedFolders = @()
 $script:ConfirmBound = $PSBoundParameters.ContainsKey('Confirm')
+$script:ProtectiveKeys = @('Security.RequireProtectedFolders', 'Transfer.RequireLocalOriginal', 'Transfer.RequireConfigMatch', 'Transfer.RequireSameDomain', 'Transfer.Authenticate', 'Transfer.RequireAuthentication', 'Retention.RequireLiveCheck', 'Retention.CheckBeforeRecover', 'Logging.JournalChain', 'Logging.RequireJournalChain')
 $script:RunSettingSource = @{}
 $script:BaseConfigPathText = ''
 # The objects of a partial Convert batch that this run leaves out (not converted by that batch), and what the Next steps need to name them.
@@ -1797,20 +1895,34 @@ try {
     }
     if ($IgnoreProof) {
         if ((Test-PraOrdinalIgnoreCaseEqual $Action 'Recover') -and (Test-PraOrdinalIn $effectivePhase @('Both','AD') -IgnoreCase)) {
-            $context.ConfigOverrides = @(@(Get-PraList $context 'ConfigOverrides') + ('Retention proof named to be skipped for this run (-IgnoreProof {0})' -f (ConvertTo-PraSafeText $IgnoreProof)))
+            Add-PraOverride -Context $context -Id 'IgnoreProof' -Text ('Retention proof named to be skipped for this run (-IgnoreProof {0})' -f (ConvertTo-PraSafeText $IgnoreProof))
         }
         else { Write-PraItem -Context $context -Status Warn -Text '-IgnoreProof only applies to the Active Directory part of a Recover (-Phase Both or AD): it is ignored in this run.' }
     }
-    if ($Force -and $context.AllowMutation) { $context.ConfigOverrides = @(@(Get-PraList $context 'ConfigOverrides') + $(if ($script:FromWindow) { 'Apply confirmed in the console window' } else { 'Confirmation skipped for this run (-Force)' })) }
+    if ($Force -and $context.AllowMutation) {
+        if ($script:FromWindow) { $context.ConfigOverrides = @(@(Get-PraList $context 'ConfigOverrides') + 'Apply confirmed in the console window') }
+        else { $context.ForceUsed = $true; Add-PraOverride -Context $context -Id 'Force' -Text 'Confirmation skipped for this run (-Force)' }
+    }
+    if ($context.AllowMutation) {
+        if ((Test-PraOrdinalIn $effectivePhase @('Both','Cloud') -IgnoreCase) -and (Test-PraOrdinalIgnoreCaseEqual ([string]$config.Cloud.IdentityCheck) 'Off')) { Add-PraOverride -Context $context -Id 'IdentityCheckOff' -Origin $(if (@($configDifferences | Where-Object { Test-PraOrdinalIgnoreCaseEqual $_.Key 'Cloud.IdentityCheck' }).Count) { 'console' } else { 'file' }) -Text 'Cloud.IdentityCheck is Off: the Microsoft Entra ID accounts are found by UPN only' }
+        if ((Test-PraOrdinalIgnoreCaseEqual $Action 'Recover') -and -not [bool]$config.Retention.CheckBeforeRecover) { Add-PraOverride -Context $context -Id 'RetentionCheckOff' -Origin $(if (@($configDifferences | Where-Object { Test-PraOrdinalIgnoreCaseEqual $_.Key 'Retention.CheckBeforeRecover' }).Count) { 'console' } else { 'file' }) -Text 'Retention.CheckBeforeRecover is off: no retention check before this Recover' }
+        foreach ($difference in $configDifferences) {
+            $recordedAlready = (Test-PraOrdinalIgnoreCaseEqual $Action 'Recover') -and (Test-PraOrdinalIgnoreCaseEqual ([string]$difference.Key) 'Retention.CheckBeforeRecover')
+            if (-not $recordedAlready -and (Test-PraOrdinalIn ([string]$difference.Key) $script:ProtectiveKeys -IgnoreCase) -and (Test-PraOrdinalIgnoreCaseEqual ([string]$difference.Base) 'True') -and (Test-PraOrdinalIgnoreCaseEqual ([string]$difference.Effective) 'False')) {
+                Add-PraOverride -Context $context -Id ('Off:' + [string]$difference.Key) -Origin console -Text ('{0} turned off for this run from the console' -f $difference.Key)
+            }
+        }
+    }
 
     # Start-up checks: they record and warn, and never stop the run.
     $cloudStep = ((Test-PraOrdinalIn $effectivePhase @('Both','Cloud') -IgnoreCase) -and -not (Test-PraOrdinalIgnoreCaseEqual $Action 'Finalize'))
-    $null = Write-PraRuntimeReport -Context $context -CloudStep:$cloudStep
+    $null = Write-PraRuntimeReport -Context $context
     # The value that was given counts: -Verbose:$false is not an output to warn about.
     $verboseOn = if ($PSBoundParameters.ContainsKey('Verbose')) { [bool]$PSBoundParameters['Verbose'] } else { Test-PraOrdinalIgnoreCaseEqual $VerbosePreference 'Continue' }
     $debugOn = if ($PSBoundParameters.ContainsKey('Debug')) { [bool]$PSBoundParameters['Debug'] } else { Test-PraOrdinalIn $DebugPreference @('Continue','Inquire','Stop') -IgnoreCase }
     $diagnosticOutput = ($verboseOn -or $debugOn)
     Write-PraRunWarning -Context $context -DiagnosticOutput $diagnosticOutput
+    Initialize-PraWindowsEvent -Context $context
     foreach ($shapeWarning in @(Get-PraList $config '_ShapeWarnings')) { Write-PraItem -Context $context -Status Warn -Text ([string]$shapeWarning) }
     if ($cloudStep -and $config.Cloud.AppId -and $config.Cloud.CertificateThumbprint) { Write-PraCertificateWarning -Context $context -Thumbprint ([string]$config.Cloud.CertificateThumbprint) }
     # Where each value of "what this run will use" comes from: the command line, the window (the settings that differ from the configuration file), or the configuration file.
@@ -2116,6 +2228,8 @@ try {
             throw ('Recover stopped before any change: batch {0} did not change Active Directory (it stopped before its first AD write), so there is nothing to roll back.' -f $short)
         }
         $context.SourceBackupHash = $context.Source.Hash
+        try { $null = Assert-PraJournalChain -Context $context -Path (Join-Path (Split-Path $context.Source.Path -Parent) ('Journal-' + [string]$context.Source.Data.BatchId + '.jsonl')) -Require:([bool]$config.Logging.RequireJournalChain) }
+        catch { $context.NoChangeMade = $true; $context.NextOnFailure = $true; throw }
         $records = @(Select-PraSourceRecord $context.Source)
         $context.PhaseFolders = @(Split-Path $context.Source.Path -Parent)
         # A Convert batch that stopped at its first error converted only some objects: the rollback takes those, and the object that the batch stopped on (it may be partly changed).

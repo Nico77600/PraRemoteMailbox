@@ -23,7 +23,7 @@
     GUID                  = '1d97585b-d077-4d74-bf10-4e36d16308b6'
     Author                = 'Nicolas Fabert'
     Description           = 'PRA Remote Mailbox: disaster-recovery tool for an Exchange hybrid environment. Converts on-premises mailboxes to remote mailboxes and back (Active Directory and Exchange Online), with a backup before every write, a proof after it, a guided console and a transfer package between the Active Directory server and the cloud server.'
-    PowerShellVersion     = '7.5'
+    PowerShellVersion     = '7.6'
     CompatiblePSEditions  = @('Core')
 
     # Functions called by Invoke-PraRemoteMailbox.ps1, the window and the other modules. The other functions stay internal.
@@ -37,9 +37,9 @@
         # Private folders, phase data and transfer package (PRA.Common)
         'New-PraPrivateDirectorySecurity', 'Initialize-PraPrivateFolder', 'Register-PraObjectName', 'Register-PraObjectBackup', 'Save-PraPhaseData', 'Copy-PraPhaseData', 'Copy-PraPhaseFile', 'Test-PraBatchSideFile', 'Write-PraRetentionProof', 'Get-PraRetentionProof', 'Test-PraRetentionCheckRecord', 'Test-PraCloudMailboxKept', 'Get-PraBatchApplyState', 'Get-PraConvertCloudDone', 'Get-PraTransferPackageName', 'Get-PraTransferPackage', 'New-PraTransferPackage', 'Import-PraTransferPackage',
         # Run environment checks (PRA.Common)
-        'Get-PraPhysicalPath', 'Write-PraRuntimeReport', 'Write-PraRunWarning', 'Get-PraFolderExposure', 'Write-PraFolderExposure', 'Format-PraExposureRefusal', 'Initialize-PraInboxFolder', 'Write-PraRunSetting', 'Write-PraCertificateWarning', 'Format-PraFingerprint', 'Test-PraPackageOrigin', 'Get-PraRunIdentity', 'Get-PraIdentityDifference', 'New-PraAuthKeyFile', 'Write-PraAuthSidecar', 'Test-PraAuthPassphraseEqual', 'Get-PraAuthVerdict', 'Get-PraKeyFileExposure', 'Write-PraVerifiedMarker', 'Test-PraVerifiedMarker', 'Get-PraFinalizeOriginalComparison', 'Get-PraOriginalFinding', 'ConvertTo-PraSafeText',
+        'Get-PraPhysicalPath', 'Write-PraRuntimeReport', 'Write-PraRunWarning', 'Add-PraOverride', 'Initialize-PraWindowsEvent', 'Write-PraApplyStarted', 'Get-PraFolderExposure', 'Write-PraFolderExposure', 'Format-PraExposureRefusal', 'Initialize-PraInboxFolder', 'Write-PraRunSetting', 'Write-PraCertificateWarning', 'Format-PraFingerprint', 'Test-PraPackageOrigin', 'Get-PraRunIdentity', 'Get-PraIdentityDifference', 'New-PraAuthKeyFile', 'Write-PraAuthSidecar', 'Test-PraAuthPassphraseEqual', 'Get-PraAuthVerdict', 'Get-PraKeyFileExposure', 'Write-PraVerifiedMarker', 'Test-PraVerifiedMarker', 'Get-PraFinalizeOriginalComparison', 'Get-PraOriginalFinding', 'ConvertTo-PraSafeText',
         # Active Directory, backup and proof (PRA.Directory)
-        'Initialize-PraDirectory', 'Test-PraBatchOrigin', 'Get-PraBatchServerFinding', 'Test-PraServerInDomain', 'Initialize-PraPermissionCache', 'Get-PraUser', 'Resolve-PraGroup', 'Get-PraGroupMember', 'Get-PraExpectedX500', 'Get-PraTarget', 'Find-PraRecoverOfBatch', 'Get-PraJournalTouchedObject', 'New-PraRow', 'New-PraPlan', 'Invoke-PraAdPreview', 'Invoke-PraAdBatch', 'Invoke-PraAdReplication', 'Invoke-PraSync', 'Test-PraSyncServer', 'Start-PraSyncProbe', 'Import-PraBackup', 'Import-PraProof', 'Assert-PraReceipt', 'Assert-PraCloudProofObject', 'Assert-PraFollowupState', 'Get-PraHash', 'Write-PraImmutableFile', 'New-PraPrivateDirectory', 'Write-PraJournal'
+        'Initialize-PraDirectory', 'Test-PraBatchOrigin', 'Get-PraBatchServerFinding', 'Test-PraServerInDomain', 'Initialize-PraPermissionCache', 'Get-PraUser', 'Resolve-PraGroup', 'Get-PraGroupMember', 'Get-PraExpectedX500', 'Get-PraTarget', 'Find-PraRecoverOfBatch', 'Get-PraJournalTouchedObject', 'Assert-PraJournalChain', 'New-PraRow', 'New-PraPlan', 'Invoke-PraAdPreview', 'Invoke-PraAdBatch', 'Invoke-PraAdReplication', 'Invoke-PraSync', 'Test-PraSyncServer', 'Start-PraSyncProbe', 'Import-PraBackup', 'Import-PraProof', 'Assert-PraReceipt', 'Assert-PraCloudProofObject', 'Assert-PraFollowupState', 'Get-PraHash', 'Write-PraImmutableFile', 'New-PraPrivateDirectory', 'Write-PraJournal'
     )
     CmdletsToExport       = @()
     VariablesToExport     = @()

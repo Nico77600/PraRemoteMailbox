@@ -1,4 +1,4 @@
-﻿#Requires -Version 7.5
+﻿#Requires -Version 7.6
 <#
 .SYNOPSIS
     Writes the SPDX 2.3 (JSON) software bill of materials and the dependency declaration of a release ZIP, next to the ZIP.

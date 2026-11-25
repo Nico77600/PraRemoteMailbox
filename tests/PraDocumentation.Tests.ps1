@@ -13,7 +13,7 @@
     Author  : Nicolas Fabert
     Version : 3.2.0
 #>
-#Requires -Version 7.5
+#Requires -Version 7.6
 
 BeforeAll {
     . (Join-Path $PSScriptRoot 'IntegrityFixture.ps1')

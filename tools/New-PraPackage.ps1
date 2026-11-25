@@ -1,4 +1,4 @@
-﻿#Requires -Version 7.5
+﻿#Requires -Version 7.6
 <#
 .SYNOPSIS
     Copies the files needed to run PRA Remote Mailbox into a separate folder, ready to be zipped.

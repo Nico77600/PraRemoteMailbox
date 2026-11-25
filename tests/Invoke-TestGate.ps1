@@ -2,7 +2,7 @@
 .SYNOPSIS
     Runs the PRA Remote Mailbox test gate offline and keeps reproducible evidence.
 .DESCRIPTION
-    PowerShell 7.5+ (pwsh.exe), Pester >= 5 (imported explicitly in this process),
+    PowerShell 7.6 (pwsh.exe), Pester >= 5 (imported explicitly in this process),
     PSScriptAnalyzer 1.25.0 with the PowerShell 7 (Core, Windows) compatibility profiles.
     Data, AD/ADSync modules and cloud checks of the entry script are synthetic.
     A missing test, a failed container/block or an analyzer error fails the gate.
@@ -14,7 +14,7 @@
     Author : Nicolas Fabert
     Version: 3.2.0
 #>
-#Requires -Version 7.5
+#Requires -Version 7.6
 [CmdletBinding()]
 param([string]$EvidenceDirectory)
 

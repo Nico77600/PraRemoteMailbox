@@ -1,4 +1,4 @@
-﻿#Requires -Version 7.5
+﻿#Requires -Version 7.6
 <#
 .SYNOPSIS
     PRA Remote Mailbox - Active Directory engine: targets, plans, backups, AD writes, proofs, sync.
@@ -69,6 +69,98 @@ $ErrorActionPreference = 'Stop'
         if (-not ($tag -band 0x20000000L) -and ((($tag -band 0xFFFF0FFFL) -eq 0x9000001AL) -or $tag -eq 0x80000013L -or $tag -eq 0x80000017L)) { return $null }
         return $tag.ToString('X8')
     }
+    # The publisher is accepted on the pinned thumbprint when only the certificate chain of the signature cannot be built here (an isolated server: no root, no revocation list). The
+    # signature value, the signed digest of the text, the signer and the timestamp token are checked without the chain; the chain, evaluated at the time of the timestamp, may only report an
+    # untrusted root, a partial chain or an unknown revocation status. The timestamp token must verify, cover the signature value and lie within the validity of the signer certificate, which must also be valid now. A changed
+    # text, a changed signature value, another signer, text outside the signature block, a missing or invalid timestamp or any other chain error is refused.
+    function Test-ChainOnlySignature {
+        param([Parameter(Mandatory)]$Signature, [Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Thumbprint)
+        $status = [string]$Signature.Status
+        if (-not [string]::Equals($status, 'UnknownError', [StringComparison]::Ordinal)) { return $false }
+        if ($null -eq $Signature.SignerCertificate -or -not [string]::Equals([string]$Signature.SignerCertificate.Thumbprint, $Thumbprint, [StringComparison]::Ordinal) -or $null -eq $Signature.TimeStamperCertificate) { return $false }
+        $chain = $null
+        try {
+            $bytes = [IO.File]::ReadAllBytes($Path)
+            if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) { return $false }
+            $text = [Text.Encoding]::UTF8.GetString($bytes)
+            $marker = '# SIG # Begin signature block'
+            $endMarker = '# SIG # End signature block'
+            $begin = $text.LastIndexOf($marker, [StringComparison]::Ordinal)
+            $end = $text.LastIndexOf($endMarker, [StringComparison]::Ordinal)
+            if ($begin -lt 2 -or $end -lt $begin) { return $false }
+            $tail = $text.Substring($end)
+            if (-not ([string]::Equals($tail, $endMarker, [StringComparison]::Ordinal) -or [string]::Equals($tail, $endMarker + "`r`n", [StringComparison]::Ordinal))) { return $false }
+            $head = $text.Substring(0, $begin)
+            $lineEnd = if ($head.EndsWith("`r`n", [StringComparison]::Ordinal)) { 2 } elseif ($head.EndsWith("`n", [StringComparison]::Ordinal)) { 1 } else { return $false }
+            $digest = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::Unicode.GetBytes($head.Substring(0, $head.Length - $lineEnd)))
+            $lines = [string[]]($text.Substring($begin + $marker.Length, $end - $begin - $marker.Length) -split "`r?`n")
+            if ($lines.Count -lt 3 -or $lines[0].Length -ne 0 -or $lines[$lines.Count - 1].Length -ne 0) { return $false }
+            $base64 = [Text.StringBuilder]::new()
+            for ($i = 1; $i -lt $lines.Count - 1; $i++) {
+                if (-not $lines[$i].StartsWith('# ', [StringComparison]::Ordinal) -or -not [regex]::IsMatch($lines[$i].Substring(2), '^[A-Za-z0-9+/=]+$')) { return $false }
+                [void]$base64.Append($lines[$i].Substring(2))
+            }
+            $cms = [Security.Cryptography.Pkcs.SignedCms]::new()
+            $cms.Decode([Convert]::FromBase64String($base64.ToString()))
+            $cms.CheckSignature($true)
+            if ($cms.SignerInfos.Count -ne 1 -or -not [string]::Equals($cms.ContentInfo.ContentType.Value, '1.3.6.1.4.1.311.2.1.4', [StringComparison]::Ordinal)) { return $false }
+            $signer = $cms.SignerInfos[0]
+            if (-not [string]::Equals($signer.DigestAlgorithm.Value, '2.16.840.1.101.3.4.2.1', [StringComparison]::Ordinal) -or -not [string]::Equals([string]$signer.Certificate.Thumbprint, $Thumbprint, [StringComparison]::Ordinal)) { return $false }
+            $content = $cms.ContentInfo.Content
+            if ($content.Length -lt 34 -or $content[$content.Length - 34] -ne 0x04 -or $content[$content.Length - 33] -ne 0x20) { return $false }
+            if (-not [Security.Cryptography.CryptographicOperations]::FixedTimeEquals([byte[]]$digest, [byte[]]$content[($content.Length - 32)..($content.Length - 1)])) { return $false }
+            $signatureValue = [byte[]]$signer.GetSignature()
+            $stamp = $null
+            foreach ($attribute in $signer.UnsignedAttributes) {
+                if ($null -ne $stamp -or -not [string]::Equals($attribute.Oid.Value, '1.3.6.1.4.1.311.3.3.1', [StringComparison]::Ordinal)) { continue }
+                foreach ($value in $attribute.Values) {
+                    $token = [Security.Cryptography.Pkcs.SignedCms]::new()
+                    $token.Decode([byte[]]$value.RawData)
+                    $token.CheckSignature($true)
+                    if (-not [string]::Equals($token.ContentInfo.ContentType.Value, '1.2.840.113549.1.9.16.1.4', [StringComparison]::Ordinal)) { return $false }
+                    $info = [System.Formats.Asn1.AsnReader]::new([byte[]]$token.ContentInfo.Content, [System.Formats.Asn1.AsnEncodingRules]::DER).ReadSequence()
+                    [void]$info.ReadInteger()
+                    [void]$info.ReadObjectIdentifier()
+                    $imprint = $info.ReadSequence()
+                    $imprintAlgorithm = $imprint.ReadSequence().ReadObjectIdentifier()
+                    $imprintHash = [byte[]]$imprint.ReadOctetString()
+                    [void]$info.ReadInteger()
+                    $genTime = $info.ReadGeneralizedTime()
+                    if ([string]::Equals($imprintAlgorithm, '2.16.840.1.101.3.4.2.1', [StringComparison]::Ordinal) -and [Security.Cryptography.CryptographicOperations]::FixedTimeEquals($imprintHash, [byte[]][Security.Cryptography.SHA256]::HashData($signatureValue))) { $stamp = $genTime.UtcDateTime; break }
+                }
+            }
+            if ($null -eq $stamp) {
+                foreach ($counter in $signer.CounterSignerInfos) {
+                    $counter.CheckSignature($true)
+                    $counterHash = $null
+                    if ([string]::Equals($counter.DigestAlgorithm.Value, '2.16.840.1.101.3.4.2.1', [StringComparison]::Ordinal)) { $counterHash = [byte[]][Security.Cryptography.SHA256]::HashData($signatureValue) }
+                    elseif ([string]::Equals($counter.DigestAlgorithm.Value, '1.3.14.3.2.26', [StringComparison]::Ordinal)) { $counterHash = [byte[]][Security.Cryptography.SHA1]::HashData($signatureValue) }
+                    if ($null -eq $counterHash) { continue }
+                    $counterDigest = $null
+                    $counterTime = $null
+                    foreach ($attribute in $counter.SignedAttributes) {
+                        if ([string]::Equals($attribute.Oid.Value, '1.2.840.113549.1.9.4', [StringComparison]::Ordinal)) { $counterDigest = [byte[]][System.Formats.Asn1.AsnReader]::new([byte[]]$attribute.Values[0].RawData, [System.Formats.Asn1.AsnEncodingRules]::DER).ReadOctetString() }
+                        elseif ([string]::Equals($attribute.Oid.Value, '1.2.840.113549.1.9.5', [StringComparison]::Ordinal)) { $counterTime = [Security.Cryptography.Pkcs.Pkcs9SigningTime]::new([byte[]]$attribute.Values[0].RawData).SigningTime.ToUniversalTime() }
+                    }
+                    if ($null -ne $counterDigest -and $null -ne $counterTime -and [Security.Cryptography.CryptographicOperations]::FixedTimeEquals($counterDigest, $counterHash)) { $stamp = $counterTime; break }
+                }
+            }
+            if ($null -eq $stamp) { return $false }
+            $stamp = [DateTime]::SpecifyKind([DateTime]$stamp, [DateTimeKind]::Utc)
+            if ($stamp -lt $signer.Certificate.NotBefore.ToUniversalTime() -or $stamp -gt $signer.Certificate.NotAfter.ToUniversalTime()) { return $false }
+            if ([DateTime]::UtcNow -lt $signer.Certificate.NotBefore.ToUniversalTime() -or [DateTime]::UtcNow -gt $signer.Certificate.NotAfter.ToUniversalTime()) { return $false }
+            $chain = [Security.Cryptography.X509Certificates.X509Chain]::new()
+            $chain.ChainPolicy.RevocationMode = [Security.Cryptography.X509Certificates.X509RevocationMode]::Offline
+            $chain.ChainPolicy.VerificationTime = $stamp
+            $chain.ChainPolicy.ExtraStore.AddRange($cms.Certificates)
+            [void]$chain.Build($signer.Certificate)
+            $allowed = [Security.Cryptography.X509Certificates.X509ChainStatusFlags]::UntrustedRoot -bor [Security.Cryptography.X509Certificates.X509ChainStatusFlags]::PartialChain -bor [Security.Cryptography.X509Certificates.X509ChainStatusFlags]::OfflineRevocation -bor [Security.Cryptography.X509Certificates.X509ChainStatusFlags]::RevocationStatusUnknown
+            foreach ($element in $chain.ChainStatus) { if (([int]$element.Status -band (-bnot [int]$allowed)) -ne 0) { return $false } }
+            return $true
+        }
+        catch { return $false }
+        finally { if ($null -ne $chain) { $chain.Dispose() } }
+    }
     $verifier = [IO.Path]::GetFullPath([IO.Path]::Combine($PackageRoot, 'module', 'Test-PackageIntegrity.ps1'))
     $cursor = $verifier
     while ($cursor) {
@@ -81,7 +173,11 @@ $ErrorActionPreference = 'Stop'
     if (-not [string]::Equals([string]$signature.Status, 'Valid', [StringComparison]::Ordinal) -or $null -eq $signature.SignerCertificate -or
         -not [string]::Equals([string]$signature.SignerCertificate.Thumbprint, '0F28E442889F17B5F4D251E8F96E7CC6E2C9C6D6', [StringComparison]::Ordinal) -or
         $null -eq $signature.TimeStamperCertificate) {
-        throw 'Package integrity: verifier must have the trusted, timestamped owner signature.'
+        if (-not (Test-ChainOnlySignature -Signature $signature -Path $verifier -Thumbprint '0F28E442889F17B5F4D251E8F96E7CC6E2C9C6D6')) { throw 'Package integrity: verifier must have the trusted, timestamped owner signature.' }
+        if ($null -eq [AppDomain]::CurrentDomain.GetData('PRA.ChainOnlyWarned')) {
+            [AppDomain]::CurrentDomain.SetData('PRA.ChainOnlyWarned', $true)
+            Microsoft.PowerShell.Utility\Write-Warning 'Package integrity: the certificate chain of the publisher cannot be built on this computer (no trusted root certificate or no revocation list, as on an isolated server). The signature is valid, the publisher is the expected one, the file is intact and the signature is timestamped, so the package starts. Install the publisher root certificate on this computer to remove this warning.'
+        }
     }
     & $verifier -Root $PackageRoot
 } ([IO.Path]::GetDirectoryName($PSScriptRoot))
@@ -479,11 +575,137 @@ function Write-PraJournal {
     [CmdletBinding()]
     param([hashtable]$Context, [string]$Target, [string]$Operation, [string]$Status, [string]$Detail = '')
     if (-not $Context.JournalPath) { throw 'The batch journal is not open: no write is allowed.' }
-    $entry = [ordered]@{ RunId=$Context.RunId; Utc=[DateTime]::UtcNow.ToString('o'); Target=$Target; Operation=$Operation; Status=$Status; Detail=$Detail }
-    $bytes = (New-Object Text.UTF8Encoding($false)).GetBytes(($entry | ConvertTo-Json -Depth 8 -Compress) + "`r`n")
-    $stream = New-Object IO.FileStream($Context.JournalPath, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
-    try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) }
+    if ($null -eq $script:PraJournalActor) { $script:PraJournalActor = [pscustomobject]@{ Account = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; Computer = [Environment]::MachineName; ProcessId = [int]$PID } }
+    $entry = [ordered]@{ RunId=$Context.RunId; Utc=[DateTime]::UtcNow.ToString('o'); Target=$Target; Operation=$Operation; Status=$Status; Detail=$Detail
+        Account=$script:PraJournalActor.Account; Computer=$script:PraJournalActor.Computer; ProcessId=$script:PraJournalActor.ProcessId }
+    $encoding = New-Object Text.UTF8Encoding($false)
+    $chainOn = [bool](Get-PraValue (Get-PraValue (Get-PraValue $Context 'Config' @{}) 'Logging' @{}) 'JournalChain' $false)
+    # One handle that nobody else may write through: the tail is read, the line is computed and appended, and the handle is closed, so that no other line can come in between.
+    $stream = New-Object IO.FileStream($Context.JournalPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)
+    try {
+        $known = Get-PraValue $Context 'JournalTail' $null
+        $tail = $null
+        if ($null -ne $known -and (Test-PraOrdinalIgnoreCaseEqual ([string]$known.Path) ([string]$Context.JournalPath)) -and [long]$known.Length -eq $stream.Length -and ($null -ne $known.Hash -or -not $chainOn)) { $tail = $known }
+        else { $tail = Get-PraJournalTail -Stream $stream }
+        # A journal whose last line carries the chain keeps its chain whatever the setting says: a line without the field would be a broken link.
+        $chained = $chainOn -or [bool]$tail.Chained
+        $lead = if ($tail.Torn) { "`r`n" } else { '' }
+        if ($chained) { $entry['Prev'] = $tail.Hash }
+        $json = $entry | ConvertTo-Json -Depth 8 -Compress
+        $bytes = $encoding.GetBytes($lead + $json + "`r`n")
+        [void]$stream.Seek(0, [IO.SeekOrigin]::End)
+        $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true)
+        $Context['JournalTail'] = [pscustomobject]@{ Path = [string]$Context.JournalPath; Length = $stream.Length; Hash = $(if ($chained) { Get-PraLineHash $json } else { $null }); Torn = $false; Chained = $chained }
+    }
     finally { $stream.Dispose() }
+}
+
+$script:PraJournalActor = $null
+$script:PraJournalChainStart = 'START'
+
+function Get-PraLineHash {
+    <# SHA-256 (lower case hexadecimal) of the UTF-8 bytes of one journal line, without its line end. #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Line)
+    return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData((New-Object Text.UTF8Encoding($false)).GetBytes($Line))).ToLowerInvariant()
+}
+
+function Get-PraJournalTail {
+    <#
+    .SYNOPSIS
+        The value the next journal line carries in its chain field: START for an empty or missing journal, else the SHA-256 of the last line. Torn is true when that last line has no line end
+        (a write that was cut), so that the next line starts on its own line. Chained is true when the last line (or, when it is cut, the line before it) carries the chain field.
+    .DESCRIPTION
+        Only the end of the file is read: a window of WindowBytes, doubled only while the last line does not fit in it. With -Stream the window is read through the handle of the caller.
+    #>
+    [CmdletBinding(DefaultParameterSetName = 'Path')]
+    param([Parameter(Mandatory, ParameterSetName = 'Path')][string]$Path, [Parameter(Mandatory, ParameterSetName = 'Stream')][IO.Stream]$Stream, [int]$WindowBytes = 8192)
+    $result = [pscustomobject]@{ Hash = $script:PraJournalChainStart; Torn = $false; Chained = $false }
+    if (Test-PraOrdinalEqual $PSCmdlet.ParameterSetName 'Path') {
+        if (-not [IO.File]::Exists($Path)) { return $result }
+        $own = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        try { return (Get-PraJournalTail -Stream $own -WindowBytes $WindowBytes) }
+        finally { $own.Dispose() }
+    }
+    $marker = ',"Prev":"'
+    $decoder = New-Object Text.UTF8Encoding($false)
+    $length = $Stream.Length
+    if ($length -eq 0) { return $result }
+    $size = [int][Math]::Min($length, [long][Math]::Max(1, $WindowBytes))
+    while ($true) {
+        $buffer = New-Object byte[] $size
+        [void]$Stream.Seek($length - $size, [IO.SeekOrigin]::Begin)
+        $read = 0
+        while ($read -lt $size) { $count = $Stream.Read($buffer, $read, $size - $read); if ($count -le 0) { break }; $read += $count }
+        $end = $read
+        $result.Torn = ($end -gt 0 -and $buffer[$end - 1] -ne 10)
+        while ($end -gt 0 -and ($buffer[$end - 1] -eq 10 -or $buffer[$end - 1] -eq 13)) { $end-- }
+        if ($end -eq 0) { if ($size -ge $length) { return $result }; $size = [int][Math]::Min($length, [long]$size * 2); continue }
+        $begin = $end
+        while ($begin -gt 0 -and $buffer[$begin - 1] -ne 10) { $begin-- }
+        if ($begin -eq 0 -and $size -lt $length) { $size = [int][Math]::Min($length, [long]$size * 2); continue }
+        $line = $decoder.GetString($buffer, $begin, $end - $begin)
+        $result.Hash = Get-PraLineHash $line
+        $result.Chained = $line.Contains($marker, [StringComparison]::Ordinal)
+        if (-not $result.Chained -and $result.Torn -and $begin -gt 1) {
+            $earlierEnd = $begin - 1
+            while ($earlierEnd -gt 0 -and ($buffer[$earlierEnd - 1] -eq 10 -or $buffer[$earlierEnd - 1] -eq 13)) { $earlierEnd-- }
+            $earlierBegin = $earlierEnd
+            while ($earlierBegin -gt 0 -and $buffer[$earlierBegin - 1] -ne 10) { $earlierBegin-- }
+            if ($earlierEnd -gt $earlierBegin) { $result.Chained = $decoder.GetString($buffer, $earlierBegin, $earlierEnd - $earlierBegin).Contains($marker, [StringComparison]::Ordinal) }
+        }
+        return $result
+    }
+}
+
+function Test-PraJournalChain {
+    <#
+    .SYNOPSIS
+        Checks the chain of a batch journal. A journal in which no line has the chain field is "no chain" (an older journal, or the chain is off): nothing is broken.
+        Otherwise each line must carry the SHA-256 of the line before it (START for the first), and a line without the field after the chain began is a broken link.
+    .OUTPUTS
+        Chained (some line carries the field), Lines (non-empty lines read), Broken (the 1-based numbers of the lines whose link does not match the line before, or is missing), Torn (the numbers of
+        the lines that are not complete JSON, the end of a write that was cut, and that are either the last line or followed by a line that links to them exactly as the writer does: a crash, not an edit).
+        A line that someone removed or cut shows as a broken link on the line that follows it. The last line being removed is not seen: the chain has no end marker.
+    #>
+    [CmdletBinding()]
+    param([string]$Path)
+    $result = [pscustomobject]@{ Chained = $false; Lines = 0; Broken = [int[]]@(); Torn = [int[]]@() }
+    if (-not $Path -or -not [IO.File]::Exists($Path)) { return $result }
+    $broken = New-Object 'Collections.Generic.List[int]'
+    $torn = New-Object 'Collections.Generic.List[int]'
+    $previous = $null; $started = $false; $number = 0; $pending = 0
+    $reader = New-Object IO.StreamReader($Path, (New-Object Text.UTF8Encoding($false)), $true)
+    try {
+        while ($null -ne ($line = $reader.ReadLine())) {
+            if (-not $line.Trim().Length) { continue }
+            $number++
+            $match = [regex]::Match($line, ',"Prev":"(?<hash>[^"]*)"\}\s*\z', [Text.RegularExpressions.RegexOptions]::CultureInvariant)
+            if ($match.Success) {
+                $started = $true
+                $expected = if ($null -eq $previous) { $script:PraJournalChainStart } else { Get-PraLineHash $previous }
+                if (-not (Test-PraOrdinalEqual $match.Groups['hash'].Value $expected)) {
+                    if ($pending) { $broken.Add($pending) }
+                    $broken.Add($number)
+                }
+                elseif ($pending) { $torn.Add($pending) }
+                $pending = 0
+            }
+            elseif ($started) {
+                if ($pending) { $broken.Add($pending) }
+                $pending = 0
+                $complete = $true
+                try { [Text.Json.JsonDocument]::Parse($line).Dispose() } catch { $complete = $false }
+                if ($complete) { $broken.Add($number) } else { $pending = $number }
+            }
+            $previous = $line
+        }
+    }
+    finally { $reader.Dispose() }
+    if ($pending) { $torn.Add($pending) }
+    $result.Chained = $started; $result.Lines = $number; $result.Broken = [int[]]$broken.ToArray(); $result.Torn = [int[]]$torn.ToArray()
+    return $result
 }
 #endregion
 
@@ -906,6 +1128,28 @@ function Get-PraJournalTouchedObject {
         Write-PraItem -Context $Context -Status Warn -Text ('{0} line(s) of the journal {1} cannot be read and were skipped: an object that only they name is not listed as written. If an object may have been converted by this batch, roll it back on its own with its Preview first: {2} -Identity <sAMAccountName>, then the same command with -Mode Apply. Or restore it by hand from the backup file of the batch.' -f $skipped, (Split-Path $Path -Leaf), $command)
     }
     return , $set
+}
+
+function Assert-PraJournalChain {
+    <#
+    .SYNOPSIS
+        Reads the chain of a batch journal. A broken chain is one warning that names the lines; with -Require it is a refusal (an exception) instead, before anything is written.
+        A journal without a chain, or a missing journal, is fine.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context, [string]$Path, [switch]$Require)
+    $chain = Test-PraJournalChain -Path $Path
+    if (-not @($chain.Broken).Count) {
+        if (@($chain.Torn).Count) {
+            Write-PraItem -Context $Context -Status Warn -Text ('The journal {0} ends a write that was cut at line {1} (a crash or a power loss while the line was written); the lines after it carry on the chain, so nothing is blocked. If no run was interrupted, compare the journal with the audit logs of Active Directory and Exchange Online.' -f (Split-Path $Path -Leaf), (@($chain.Torn) -join ', '))
+        }
+        return $chain
+    }
+    $shown = (@($chain.Broken | Select-Object -First 10) -join ', ') + $(if (@($chain.Broken).Count -gt 10) { ' and {0} more' -f (@($chain.Broken).Count - 10) } else { '' })
+    $text = 'The chain of the journal {0} is broken at line {1}: a line was edited, cut or removed, or another program wrote into the file. Compare the journal with the audit logs of Active Directory and Exchange Online.' -f (Split-Path $Path -Leaf), $shown
+    if ($Require) { throw ($text + ' Logging.RequireJournalChain is on, so nothing was changed. Set it to $false to go on with a warning instead.') }
+    Write-PraItem -Context $Context -Status Warn -Text ($text + ' The journal is read as it is; Logging.RequireJournalChain = $true makes a Recover stop on a broken chain.')
+    return $chain
 }
 
 function Find-PraRecoverOfBatch {
@@ -3202,7 +3446,7 @@ function Invoke-PraSync {
 #endregion
 
 Export-ModuleMember -Function Test-PraBatchOrigin, Get-PraBatchServerFinding, Test-PraServerInDomain, ConvertTo-PraLdapValue, Get-PraHash, Write-PraImmutableFile, New-PraPrivateDirectory, Write-PraJournal,
-    Initialize-PraDirectory, Get-PraUser, Resolve-PraGroup, Get-PraGroupMember, Get-PraExpectedX500, Get-PraTarget, Find-PraRecoverOfBatch, Get-PraJournalTouchedObject, New-PraRow, New-PraPlan, Import-PraBackup, Invoke-PraAdPreview, Invoke-PraAdBatch,
+    Initialize-PraDirectory, Get-PraUser, Resolve-PraGroup, Get-PraGroupMember, Get-PraExpectedX500, Get-PraTarget, Find-PraRecoverOfBatch, Get-PraJournalTouchedObject, Assert-PraJournalChain, New-PraRow, New-PraPlan, Import-PraBackup, Invoke-PraAdPreview, Invoke-PraAdBatch,
     Import-PraProof, Invoke-PraSync, Test-PraSyncServer, Start-PraSyncProbe, Invoke-PraAdReplication, Assert-PraReceipt, Assert-PraCloudProofObject, Test-PraStateEqual, Assert-PraFollowupState, Initialize-PraPermissionCache
 
 # SIG # Begin signature block

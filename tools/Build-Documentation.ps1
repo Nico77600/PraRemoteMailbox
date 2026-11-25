@@ -1,4 +1,4 @@
-﻿#Requires -Version 7.5
+﻿#Requires -Version 7.6
 <#
 .SYNOPSIS
     Builds package\docs\PraRemoteMailbox-Guide.html from package\docs\PraRemoteMailbox-Guide.md.

@@ -1,4 +1,4 @@
-<!-- Native WPF Fluent resources (.NET 9+, PowerShell 7.5+). Guided operator console: Setup, Task, Verify, Run, Next steps. -->
+<!-- Native WPF Fluent resources (.NET 10, PowerShell 7.6). Guided operator console: Setup, Task, Verify, Run, Next steps. -->
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="PRA Remote Mailbox" Width="1480" Height="940" MinWidth="1180" MinHeight="680" WindowStartupLocation="CenterScreen"
         FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="14" UseLayoutRounding="True" SnapsToDevicePixels="True"

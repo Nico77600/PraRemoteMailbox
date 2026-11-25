@@ -4,7 +4,7 @@ subtitle: User guide
 version: 3.2.0
 author: Nicolas Fabert
 updated: 2026-11-22
-runtime: PowerShell 7.5+ (engine and window)
+runtime: PowerShell 7.6 (engine and window)
 safety: Backup before every change
 ---
 
@@ -407,7 +407,7 @@ Use this path when **no single server** reaches both Active Directory and Micros
 
 **What the cloud server needs.** Check this list before you start:
 
-- PowerShell 7.5 or newer.
+- PowerShell 7.6 (the long-term support version of PowerShell 7). Windows PowerShell 5.1 and PowerShell 7.5 or older are refused before anything starts.
 - The program **ExchangeOnlineManagement**, version 3.10.1 or newer.
 - The programs **Microsoft.Graph.Authentication** and **Microsoft.Graph.Users**, version 2.41.1 or newer. Both must be in the same version.
 - The same signed tool folder as on the directory server, with its files unblocked.
@@ -675,7 +675,10 @@ Find what you **see** in the left column. The middle column says what it **means
 | An orange line *The retention proof stood in for a live answer …* | The directory server could not ask Microsoft 365 itself, so it used the file of the cloud server. | Read it to your administrator. It is allowed, but a live answer is better. |
 | *Retention.RequireLiveCheck is on: …* | Your administrator asked that the directory server asks Microsoft 365 itself, and it could not. **Nothing was changed.** | Ask your administrator to set the sign-in of this server. |
 | An orange line *Folder permissions: …* | Other people can change or read a folder of the tool. The tool goes on. | Give the line to your administrator. It holds the command that closes the door. |
-| An orange line *PowerShell … is older than 7.6* | The tool works, but this PowerShell is old. | Ask your administrator to install PowerShell 7.6 LTS on this server. |
+| An orange line *No Windows event is written in this run …* | Your administrator did not yet register the place where the tool records each Apply in the Windows event log. The tool goes on. | Give the line to your administrator. It holds the command, to run once as administrator. |
+| An orange line *The chain of the journal … is broken* | The seal of the journal of a batch, if your administrator turned it on, does not match: a line was changed, cut or removed. The tool goes on, unless your administrator asked it to refuse. | Do not go on if you are unsure: give the line to your administrator. |
+| An orange line *Package integrity: the certificate chain of the publisher cannot be built* | This computer cannot check the certificate of the publisher (no Internet, as on an isolated server). The signature itself is valid, so the tool starts. | Nothing to do. Your administrator can install the publisher certificate to remove the line. |
+| An orange line *Cloud.IdentityCheck = Off* | Your administrator turned off the check of the Microsoft 365 account of each person. The run records it. | Read it to your administrator. |
 | The button **Choose a task** is **grey** | A needed light is red, or the settings file is wrong. | Fix the red light. If a message talks about the settings file, open the file and look at the line named. |
 | The **sign-in window does not open** | The tool opens its own window for Microsoft. It may hide behind another window. | Look at the Windows taskbar for a black window named *PRA Remote Mailbox - cloud sign-in*. Click it. Sign in. Do not close it. |
 | *Microsoft Graph: found … The tool needs both in one same version 2.41.1 or later* | The Microsoft 365 programs on this server are too old, or not in the same version. **Nothing was changed.** | Ask your administrator to run the command written in the message. Press **Check again**. |
@@ -762,7 +765,7 @@ The run does three things: it opens the batch, it runs the sync again, and it ma
 | **Report** | The web page that lists what was done. |
 | **Phase** | One part of the work: the directory part (**AD**), the cloud part (**Cloud**), or both together (**Both**). The **Task** page shows it in a pink pill, **Phase: …**, at the bottom, in the card **What will happen on this server**. |
 | **Console** | The window of this tool, with five pages. |
-| **PowerShell 7** | The program where you type commands, in a dark window with white letters. The tool needs version 7.5 or newer. |
+| **PowerShell 7** | The program where you type commands, in a dark window with white letters. The tool needs version 7.6. |
 | **Certificate** | A digital key that lets a program sign in with nobody present. It has an end date. |
 | **WAM** | The Windows window that signs you in to Microsoft. |
 | **Environment** | A short name for this company, such as `PROD`. It must be the same on every server. |

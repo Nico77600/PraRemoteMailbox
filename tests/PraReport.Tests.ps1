@@ -11,7 +11,7 @@
     Author  : Nicolas Fabert
     Version : 3.2.0
 #>
-#Requires -Version 7.5
+#Requires -Version 7.6
 
 BeforeAll {
     . (Join-Path $PSScriptRoot 'IntegrityFixture.ps1')
@@ -219,5 +219,74 @@ Describe 'Release 3.3.0 - the report header lists what the run used and the Deny
         $text | Should -Not -Match '<span>Deny entries</span>'
         $text | Should -Match 'hold every detail\.</footer>'
         $text | Should -Not -Match '\{\{[A-Z_]+\}\}'
+    }
+}
+
+BeforeDiscovery {
+    $script:CspBrowserAvailable = [bool](@("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Google\Chrome\Application\chrome.exe") |
+            Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1)
+}
+
+Describe 'Release 3.3.0 - both report templates carry a Content-Security-Policy that names their own inline scripts and style by hash, and the reports still render from a file (repository templates, reports written by the real writer)' -Tag 'Release330D' {
+    BeforeAll {
+        $script:CspHash = { param([string]$Text) 'sha256-' + [Convert]::ToBase64String([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Text.Replace("`r`n", "`n")))) }
+        $script:CspDom = {
+            param([string]$Path)
+            $browser = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Google\Chrome\Application\chrome.exe") | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+            $profileFolder = Join-Path ([IO.Path]::GetTempPath()) ('pra-csp-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+            try {
+                $start = [Diagnostics.ProcessStartInfo]::new($browser)
+                foreach ($argument in @('--headless=new', '--disable-gpu', '--no-first-run', "--user-data-dir=$profileFolder", '--virtual-time-budget=60000', '--dump-dom', ([Uri]$Path).AbsoluteUri)) { $start.ArgumentList.Add($argument) }
+                $start.RedirectStandardOutput = $true; $start.RedirectStandardError = $true; $start.UseShellExecute = $false
+                $process = [Diagnostics.Process]::Start($start)
+                $output = $process.StandardOutput.ReadToEndAsync(); $null = $process.StandardError.ReadToEndAsync()
+                if (-not $process.WaitForExit(240000)) { $process.Kill($true) }
+                return $output.Result
+            }
+            finally { Remove-Item -LiteralPath $profileFolder -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
+    It 'puts one policy meta before every script of <Name>: nothing is allowed but the inline scripts and the style named by their SHA-256, and no network, frame, form or base address' -ForEach @(@{ Name = 'Report' }, @{ Name = 'GlobalReport' }) {
+        $text = [IO.File]::ReadAllText((Join-Path $script:Repo ('package\templates\' + $Name + '.template.html')))
+        $metas = [regex]::Matches($text, '<meta http-equiv="Content-Security-Policy" content="([^"]*)">')
+        $metas.Count | Should -Be 1
+        $metas[0].Index | Should -BeLessThan $text.IndexOf('<script')
+        $policy = $metas[0].Groups[1].Value
+        $policy | Should -Match "^default-src 'none'; script-src "
+        $policy | Should -Match "; base-uri 'none'; form-action 'none'\z"
+        $policy | Should -Not -Match "unsafe-inline|unsafe-eval|\*|https?:|data:|blob:|'self'"
+        $directives = @{}
+        foreach ($part in $policy -split '; ') { $name, $values = $part -split ' ', 2; $directives[$name] = $values }
+        $scripts = @([regex]::Matches($text, '(?s)<script>(.*?)</script>'))
+        $styles = @([regex]::Matches($text, '(?s)<style>(.*?)</style>'))
+        @([regex]::Matches($directives['script-src'], "'sha256-[A-Za-z0-9+/=]+'")).Count | Should -Be $scripts.Count
+        @([regex]::Matches($directives['style-src'], "'sha256-[A-Za-z0-9+/=]+'")).Count | Should -Be $styles.Count
+        foreach ($script in $scripts) { $directives['script-src'] | Should -BeLike ("*'" + (& $script:CspHash $script.Groups[1].Value) + "'*") }
+        foreach ($style in $styles) { $directives['style-src'] | Should -BeLike ("*'" + (& $script:CspHash $style.Groups[1].Value) + "'*") }
+        $text | Should -Not -Match '(?i)<[a-z][^>]*\s(on[a-z]+|style)\s*='
+        $text | Should -Not -Match '(?i)<script\s[^>]*src\s*='
+        $text | Should -Not -Match '(?<!\.)\.style\.cssText|setAttribute\("style"'
+    }
+    It 'writes a report whose own markup has no inline handler and no style attribute, so that the policy never blocks the page' {
+        $result = Invoke-PraSyntheticReport -PackageRoot $script:Package -Directory (Join-Path $script:Work 'csp-markup') -Rows 12 -Issues 2 -Warnings 2 -Name 'markup'
+        $html = [IO.File]::ReadAllText($result.Reports.Html)
+        $html | Should -Match '<meta http-equiv="Content-Security-Policy" content="default-src ''none''; script-src '
+        $html | Should -Not -Match '(?i)<[a-z][^>]*\s(on[a-z]+|style)\s*='
+        $html | Should -Not -Match '\{\{[A-Z_]+\}\}'
+    }
+    It 'renders the report from a file in the browser under its policy and does not run a script that the policy does not name' -Skip:(-not $script:CspBrowserAvailable) {
+        $result = Invoke-PraSyntheticReport -PackageRoot $script:Package -Directory (Join-Path $script:Work 'csp-browser') -Rows 30 -Issues 3 -Warnings 2 -Name 'browser'
+        $dom = & $script:CspDom $result.Reports.Html
+        $dom | Should -Match 'data-state="ready"'
+        $dom | Should -Not -Match 'data-injected'
+        $text = [IO.File]::ReadAllText($result.Reports.Html)
+        $injected = Join-Path $script:Work 'csp-browser\injected.html'
+        [IO.File]::WriteAllText($injected, $text.Replace('</title>', '</title><script>document.documentElement.setAttribute("data-injected","yes");</script>'), (New-Object Text.UTF8Encoding($true)))
+        $blocked = & $script:CspDom $injected
+        $blocked | Should -Match 'data-state="ready"' -Because 'the page itself still runs'
+        $blocked | Should -Not -Match 'data-injected="yes"' -Because 'a script that the policy does not name is not run'
+        $noPolicy = Join-Path $script:Work 'csp-browser\no-policy.html'
+        [IO.File]::WriteAllText($noPolicy, ($text -replace '<meta http-equiv="Content-Security-Policy" content="[^"]*">', '').Replace('</title>', '</title><script>document.documentElement.setAttribute("data-injected","yes");</script>'), (New-Object Text.UTF8Encoding($true)))
+        (& $script:CspDom $noPolicy) | Should -Match 'data-injected="yes"' -Because 'without the policy the same script runs: the test proves the policy is what blocks it'
     }
 }

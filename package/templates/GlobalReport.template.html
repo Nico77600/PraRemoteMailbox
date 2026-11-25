@@ -17,8 +17,9 @@
     virtual grid (at most 200 rows exist in the page at any time); the journey of an object is built from its lines when its row is clicked and is shown in pages of 100 lines;
     the errors and warnings are shown in pages of 100, so no object, no line and no error or warning is ever left out. Adding #object=<name or object GUID> to the address opens
     that journey. Everything else is static: edit texts, colours or layout here.
+    The Content-Security-Policy meta names the SHA-256 of each inline script and of the style element (the data blocks are not scripts). Change the text of one of them and the matching hash in the meta together.
 -->
-<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<html lang="en"><head><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-OMY1RoMDeCcixAfDSLvsktimu+zyXaf1Pj0bHlcKJ8s='; style-src 'sha256-LObOm1vLCU533rtOwWcB7NEIfdmiGIguLA+rfFzeE/o='; base-uri 'none'; form-action 'none'"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{TITLE}}</title>
 <style>
 :root {

@@ -1,4 +1,4 @@
-﻿#Requires -Version 7.5
+﻿#Requires -Version 7.6
 <#
 .SYNOPSIS
     Renders the README banner in light and dark themes using the existing guide assets.
@@ -64,7 +64,7 @@ body { display: block; margin: 0; padding: 0; }
 '@
 $badges = @(
     "<span class=""badge badge-accent"">Version $version</span>"
-    "<span class=""badge"">$(Get-ReadmeIcon 'terminal' 'icon-sm')PowerShell 7.5+</span>"
+    "<span class=""badge"">$(Get-ReadmeIcon 'terminal' 'icon-sm')PowerShell 7.6</span>"
     "<span class=""badge"">$(Get-ReadmeIcon 'shield' 'icon-sm')Backup before every change</span>"
     "<span class=""badge"">$(Get-ReadmeIcon 'tag' 'icon-sm')MIT license</span>"
 ) -join ''

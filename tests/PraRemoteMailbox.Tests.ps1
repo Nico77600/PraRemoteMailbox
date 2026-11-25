@@ -12,7 +12,7 @@
     Version: 3.2.0
     Run it through tests\Invoke-TestGate.ps1 (evidence, PSScriptAnalyzer, mandatory tests).
 #>
-#Requires -Version 7.5
+#Requires -Version 7.6
 
 BeforeAll {
     $global:PraGate = @{
@@ -640,7 +640,7 @@ Export-ModuleMember -Function Get-ADSyncScheduler,Start-ADSyncSyncCycle
  Retention=@{Enabled=`$true;Tag=@{Enabled=`$true;Attribute='extensionAttribute1';Value='Converted'}}
  Execution=@{Phase='Both'}
  Storage=@{BackupFolder='$($state.BackupFolder)';ForbiddenBackupRoots=@()}
- Logging=@{Folder='$(Join-Path $root 'logs')'}
+ Logging=@{Folder='$(Join-Path $root 'logs')';WindowsEvents='Off'}
  Report=@{Enabled=`$true;Folder='$(Join-Path $root 'reports')'}
 }
 "@
@@ -783,7 +783,7 @@ if (`$summary.Count -ne 1 -or `$null -eq `$summary[0].PSObject.Properties['ExitC
 exit `$code
 "@
         $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
-        # PowerShell 7.5+ is the engine. -Desktop starts Windows PowerShell 5.1 only to prove that the engine refuses it.
+        # PowerShell 7.6 is the engine. -Desktop starts Windows PowerShell 5.1 only to prove that the engine refuses it.
         $exe=Join-Path $PSHOME 'pwsh.exe'
         if ($Desktop) { $exe=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe' }
         $clock=[Diagnostics.Stopwatch]::StartNew()
@@ -3778,7 +3778,7 @@ Describe 'Whole main in an isolated PowerShell 7 process' {
         $path=Join-Path $runtime.Root 'logs\foreign-existing.log-target'
         [IO.File]::WriteAllBytes($path,[byte[]](0,10,13,127,128,254,255))
         $before=[Convert]::ToBase64String([IO.File]::ReadAllBytes($path))
-        Set-GateConfigText $runtime { param($t) ([regex]::Replace($t, "(?m)^\s*Logging=@\{Folder='[^']+'\}", (" Logging=@{Folder='"+$path.Replace("'","''")+"'}"))).Replace('Report=@{Enabled=$true;', ('Report=@{Enabled=$'+$ReportEnabled.ToString().ToLowerInvariant()+';')) }
+        Set-GateConfigText $runtime { param($t) ([regex]::Replace($t, "(?m)^\s*Logging=@\{Folder='[^']+';WindowsEvents='Off'\}", (" Logging=@{Folder='"+$path.Replace("'","''")+"';WindowsEvents='Off'}"))).Replace('Report=@{Enabled=$true;', ('Report=@{Enabled=$'+$ReportEnabled.ToString().ToLowerInvariant()+';')) }
         $run=Invoke-GateProcess $runtime @{Action='Convert';Mode='Apply';Phase='Both';Force=$true;ConfigPath=$runtime.ConfigPath}
         $run.ExitCode | Should -Be 1
         $run.MainResult.ExitCode | Should -Be 1
@@ -3799,7 +3799,7 @@ Describe 'Whole main in an isolated PowerShell 7 process' {
         $runtime=New-GateRuntime -Name 'main-desktop-rejected'
         $run=Invoke-GateProcess $runtime @{Action='Convert';Mode='Preview';Phase='AD';Force=$true;ConfigPath=$runtime.ConfigPath} -Desktop
         $run.ExitCode | Should -Not -Be 0
-        ($run.Output+$run.Error) | Should -Match '7\.5'
+        ($run.Output+$run.Error) | Should -Match '7\.6'
         @($run.Events | Where-Object Operation -Match '^(Get-AD|Set-|Add-|Remove-|CloudPhase|Start-ADSync)').Count | Should -Be 0
     }
     It 'exposes debug details only with native Verbose, while always preserving them in the log' -ForEach @(@{EnableVerbose=$false},@{EnableVerbose=$true}) {
@@ -4044,7 +4044,7 @@ Describe 'Runtime output folders versus the authenticated package' -Tag 'Integri
             Set-GateConfigText $Runtime {
                 param($t)
                 $t=[regex]::Replace($t,"BackupFolder='[^']*'",[Text.RegularExpressions.MatchEvaluator]{ "BackupFolder='$Backup'" })
-                $t=[regex]::Replace($t,"Logging=@\{Folder='[^']*'\}",[Text.RegularExpressions.MatchEvaluator]{ "Logging=@{Folder='$Log'}" })
+                $t=[regex]::Replace($t,"Logging=@\{Folder='[^']*';WindowsEvents='Off'\}",[Text.RegularExpressions.MatchEvaluator]{ "Logging=@{Folder='$Log';WindowsEvents='Off'}" })
                 [regex]::Replace($t,'(Report=@\{Enabled=\$true;Folder=)''[^'']*''',[Text.RegularExpressions.MatchEvaluator]{ param($m) $m.Groups[1].Value+"'$Report'" })
             }.GetNewClosure()
         }
@@ -5006,28 +5006,28 @@ Describe 'Release 2.3.0 - MissingFullAccess and the Exchange Online child protoc
     }
 }
 
-Describe 'Release 3.0.0 - the PowerShell 7.5+ engine' -Tag 'Release300' {
+Describe 'Release 3.0.0 - the PowerShell 7.6 engine' -Tag 'Release300' {
     BeforeAll {
         $script:Ps7Files = @(Get-ChildItem -LiteralPath $global:PraGate.Source -Recurse -File | Where-Object { $_.Extension -in '.ps1','.psm1' })
         $script:Ps7Runtime = @('Invoke-PraRemoteMailbox.ps1','PraRemoteMailbox.psm1','module\PRA.Common.psm1','module\PRA.Directory.psm1','module\PRA.Backup.psm1','module\PRA.Cloud.psm1','module\PRA.Gui.psm1','module\PRA.Gui.Directory.ps1','module\Test-PackageIntegrity.ps1')
     }
-    It 'requires PowerShell 7.5 on the 9 runtime files, without an edition requirement and without a Windows PowerShell 5.1 branch' {
+    It 'requires PowerShell 7.6 on the 9 runtime files, without an edition requirement and without a Windows PowerShell 5.1 branch' {
         $script:Ps7Files.Count | Should -Be 9
         foreach ($relative in $script:Ps7Runtime) {
             $text = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source $relative))
-            $text | Should -Match '(?m)^#Requires -Version 7\.5\r?$' -Because $relative
+            $text | Should -Match '(?m)^#Requires -Version 7\.6\r?$' -Because $relative
             $text | Should -Not -Match '(?m)^#Requires -PSEdition' -Because $relative
             $text | Should -Not -Match '(?m)^#Requires -Version 5' -Because $relative
             $text | Should -Not -Match "PSEdition\s+-ne\s+'Desktop'" -Because $relative
             $text | Should -Not -Match '(?i)powershell\.exe' -Because $relative
         }
     }
-    It 'requires PowerShell 7.5 on the gate, the tests and the tools' {
+    It 'requires PowerShell 7.6 on the gate, the tests and the tools' {
         # The two files of the frozen Windows PowerShell 5.1 fixtures stay 5.1-compatible on purpose: the generator must run under powershell.exe to freeze real 5.1 files
         # (it also requires the Desktop edition), and the replay test runs on both engines.
         $fiveOne = @('PraLegacyFixtures.Tests.ps1','New-LegacyFixtures.ps1')
         foreach ($file in @(@(Get-ChildItem -LiteralPath (Join-Path $global:PraGate.Release 'tests') -File -Filter '*.ps1') + @(Get-ChildItem -LiteralPath (Join-Path $global:PraGate.Release 'tools') -File -Filter '*.ps1') | Where-Object { $_.Name -cnotin $fiveOne })) {
-            [IO.File]::ReadAllText($file.FullName) | Should -Match '(?m)^#Requires -Version 7\.5\r?$' -Because $file.Name
+            [IO.File]::ReadAllText($file.FullName) | Should -Match '(?m)^#Requires -Version 7\.6\r?$' -Because $file.Name
         }
     }
     It 'reads JSON only through ConvertFrom-PraJson: no other ConvertFrom-Json in the package without -DateKind String' {
@@ -9691,7 +9691,7 @@ Describe 'Release 3.1.4 - one error for one cause when the log folder cannot be 
         $blocker = Join-Path $runtime.Root 'blocker'
         [IO.File]::WriteAllText($blocker, 'a file where a folder is needed')
         $folder = Join-Path $blocker 'logs'
-        Set-GateConfigText $runtime { param($t) ([regex]::Replace($t, "(?m)^\s*Logging=@\{Folder='[^']+'\}", (" Logging=@{Folder='" + $folder.Replace("'", "''") + "'}"))) }
+        Set-GateConfigText $runtime { param($t) ([regex]::Replace($t, "(?m)^\s*Logging=@\{Folder='[^']+';WindowsEvents='Off'\}", (" Logging=@{Folder='" + $folder.Replace("'", "''") + "';WindowsEvents='Off'}"))) }
         $run = Invoke-GateProcess $runtime @{Action='Check';Identity='user1';Once=$true;ConfigPath=$runtime.ConfigPath} -TimeoutSeconds 120
         $run.ExitCode | Should -Be 1 -Because ($run.Output + $run.Error)
         $run.Output | Should -Match 'RESULT: FAIL'
@@ -11144,7 +11144,7 @@ Export-ModuleMember -Function Get-EXOMailbox,Get-EXORecipient,Get-MgUser,Get-MgU
         [string]$context.Issues[0].Message | Should -Match 'The Exchange Online mailbox is not the Microsoft Entra ID account confirmed for this object: user1@gate\.invalid'
         $global:PraGate.CloudRow.CloudStatus | Should -BeExactly 'Error'
     }
-    It 'Cloud.IdentityCheck = Off finds accounts by UPN only, reads nothing in Microsoft Entra ID for the identity, and says so ONCE for the run' {
+    It 'Cloud.IdentityCheck = Off finds accounts by UPN only, reads nothing in Microsoft Entra ID for the identity, and says so in ONE warning for the run' {
         $global:PraGate.CloudContext.Config.Cloud.IdentityCheck = 'oFf'
         $global:PraGate.R7Mailbox = [pscustomobject]@{ RecipientTypeDetails = 'UserMailbox'; EmailAddresses = [string[]]@('SMTP:x@gate.invalid'); ExternalDirectoryObjectId = 'aaaaaaaa-0000-0000-0000-000000000001' }
         $global:PraGate.CloudRows = @((New-R7Row -Upn 'user1@gate.invalid'), (New-R7Row -Upn 'user2@gate.invalid' -Guid 'cd34ef56-0000-4000-8000-0000000000aa'))
@@ -11161,8 +11161,9 @@ Export-ModuleMember -Function Get-EXOMailbox,Get-EXORecipient,Get-MgUser,Get-MgU
         $global:PraGate.R7NeedGraph | Should -BeFalse -Because 'nothing else needs Microsoft Graph in this configuration'
         $context.Issues.Count | Should -Be 0
         @($global:PraGate.CloudRows | Where-Object { $_.CloudStatus -ceq 'Success' }).Count | Should -Be 2
-        $context.Warnings | Should -Be 0 -Because 'an explicit setting is a notice, not a warning'
+        $context.Warnings | Should -Be 1 -Because 'an explicit setting that removes a check is a warning, said once'
         @(Get-PraList $context 'Journey' | Where-Object { $_.Text -match 'Cloud\.IdentityCheck = Off: the Microsoft Entra ID accounts are found by UPN only' }).Count | Should -Be 1
+        $context['WarningList'][0].Message | Should -BeLike '*Cloud.IdentityCheck = Off*'
     }
     It 'a record without any Active Directory identity (a Check given a UPN) is found by UPN with ONE warning that says how to have it confirmed; a write is refused for it' {
         $context = New-GateContext $global:PraGate.Runtime -Mode Preview -Action Check
@@ -12516,7 +12517,8 @@ Export-ModuleMember -Function Get-EXORecipient, Get-EXOMailbox, Get-Mailbox, Get
         }
         $context = $global:PraGate.R10Context
         $context.Issues.Count | Should -Be 0
-        $context.Warnings | Should -Be 1
+        $context.Warnings | Should -Be 2 -Because 'the sign-out and the identity check that this configuration turns off'
+        @($context['WarningList'] | Where-Object { $_.Message -like '*sign-out*' -or $_.Message -like '*SYNTHETIC sign-out refused*' }).Count | Should -Be 1
         @($global:PraGate.R10Rows | Where-Object { $_.CloudStatus -ceq 'Success' }).Count | Should -Be 2
     }
     It 'Close-PraCloudSession does not throw when a sign-out fails: one warning for the run with the command to close the session, no error' {
@@ -16730,7 +16732,7 @@ Describe 'Release 3.3.0 - an existing folder keeps the rights it has and the exp
 
 Describe 'Release 3.3.0 - the journal and the phase events when a file is cut or written by someone else, documented as they are today (production Directory and Common modules, synthetic folders)' -Tag 'Release330a' {
     BeforeAll { Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global }
-    It 'documents a known limit: a journal line that was cut by a crash and a line of garbage are the same one skipped line, and a complete line that someone inserted counts as a write of its object' {
+    It 'documents a known limit of a journal without the optional chain: a journal line that was cut by a crash and a line of garbage are the same one skipped line, and a complete line that someone inserted counts as a write of its object (the chain names them: see the journal chain tests)' {
         $first = '{"RunId":"r","Utc":"u","Target":"AAAAAAAA-0000-0000-0000-000000000001","Operation":"Set-ADUser","Status":"Started","Detail":""}'
         $torn = '{"RunId":"r","Utc":"u","Target":"AAAAAAAA-0000-0000-0000-000000000002","Operation":"Set-ADUser","Sta'
         $inserted = '{"RunId":"forged","Utc":"u","Target":"AAAAAAAA-0000-0000-0000-000000000003","Operation":"Set-ADUser","Status":"Started","Detail":""}'
@@ -16817,7 +16819,7 @@ Describe 'Release 3.3.0 - the command line applies the configuration of the mome
     }
 }
 
-Describe 'Release 3.3.0 - the runtime report: versions and paths in the log and the report, one warning below PowerShell 7.6 or for an old patch level, never a refusal (production Common module)' -Tag 'Release330B' {
+Describe 'Release 3.3.0 - the runtime report: versions and paths in the log and the report, one warning for an old patch level, never a refusal (production Common module)' -Tag 'Release330B' {
     BeforeAll {
         Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
         Register-PraTestProxy PRA.Common 'Get-PraRuntimeReport'
@@ -16832,7 +16834,7 @@ Describe 'Release 3.3.0 - the runtime report: versions and paths in the log and 
         }
     }
     It 'records the version and the path of PowerShell and of the three modules, and warns about nothing on a current PowerShell 7.6' {
-        $report = Get-PraRuntimeReport -PowerShellVersion ([version]'7.6.9') -PowerShellHome 'C:\Synthetic\PowerShell\7' -Available $script:Installed -CloudStep
+        $report = Get-PraRuntimeReport -PowerShellVersion ([version]'7.6.9') -PowerShellHome 'C:\Synthetic\PowerShell\7' -Available $script:Installed
         @($report.Lines).Count | Should -Be 4
         $report.Lines[0] | Should -BeExactly 'PowerShell 7.6.9 (C:\Synthetic\PowerShell\7)'
         $report.Lines[1] | Should -BeExactly 'ExchangeOnlineManagement 3.10.1 (C:\Synthetic\Modules\ExchangeOnlineManagement\3.10.1)'
@@ -16840,47 +16842,43 @@ Describe 'Release 3.3.0 - the runtime report: versions and paths in the log and 
         $report.Lines[3] | Should -BeExactly 'Microsoft.Graph.Users 2.41.1 (C:\Synthetic\Modules\Microsoft.Graph.Users\2.41.1)'
         @($report.Warnings).Count | Should -Be 0
     }
-    It 'says <Expect> warning(s) for PowerShell <Version> with Exchange Online <Exo> (cloud step: <Cloud>), by version comparison' -ForEach @(
-        @{ Version = '7.5.13'; Exo = '3.10.1'; Cloud = $true; Expect = 2; Match = @('older than 7.6 LTS', 'out of support since 2026-11-10', 'not supported by Microsoft on PowerShell 7.5.13; upgrade to PowerShell 7.6 LTS') }
-        @{ Version = '7.5.13'; Exo = '3.10.1'; Cloud = $false; Expect = 1; Match = @('older than 7.6 LTS') }
-        @{ Version = '7.5.13'; Exo = '3.9.0'; Cloud = $true; Expect = 1; Match = @('older than 7.6 LTS') }
-        @{ Version = '7.5.12'; Exo = '3.10.1'; Cloud = $true; Expect = 2; Match = @('older than 7.6 LTS') }
-        @{ Version = '7.5.11'; Exo = '3.10.1'; Cloud = $true; Expect = 3; Match = @('older than 7.5.12, the first 7.5 release with a published security fix') }
-        @{ Version = '7.6.7'; Exo = '3.10.1'; Cloud = $true; Expect = 1; Match = @('older than 7.6.8, the first 7.6 release with a published security fix') }
-        @{ Version = '7.6.0'; Exo = '3.10.1'; Cloud = $true; Expect = 1; Match = @('older than 7.6.8') }
-        @{ Version = '7.6.8'; Exo = '3.10.1'; Cloud = $true; Expect = 0; Match = @() }
-        @{ Version = '7.7.0'; Exo = '3.10.1'; Cloud = $true; Expect = 0; Match = @() }
+    It 'says <Expect> warning(s) for PowerShell <Version>, by version comparison against the table of the first fixed release of each line' -ForEach @(
+        @{ Version = '7.6.7'; Expect = 1; Match = @('older than 7.6.8, the first 7.6 release with a published security fix') }
+        @{ Version = '7.6.0'; Expect = 1; Match = @('older than 7.6.8') }
+        @{ Version = '7.6.8'; Expect = 0; Match = @() }
+        @{ Version = '7.6.10'; Expect = 0; Match = @() }
+        @{ Version = '7.7.0'; Expect = 0; Match = @() }
     ) {
-        $modules = @($script:Installed | ForEach-Object { if ($_.Name -ceq 'ExchangeOnlineManagement') { [pscustomobject]@{ Name = $_.Name; Version = [version]$Exo; ModuleBase = $_.ModuleBase } } else { $_ } })
-        $report = Get-PraRuntimeReport -PowerShellVersion ([version]$Version) -PowerShellHome 'C:\Synthetic\PowerShell\7' -Available $modules -CloudStep:$Cloud
+        $report = Get-PraRuntimeReport -PowerShellVersion ([version]$Version) -PowerShellHome 'C:\Synthetic\PowerShell\7' -Available $script:Installed
         @($report.Warnings).Count | Should -Be $Expect -Because (@($report.Warnings) -join ' | ')
         foreach ($fragment in $Match) { (@($report.Warnings) -join ' | ') | Should -BeLike ('*' + $fragment + '*') }
+        (@($report.Warnings) -join ' | ') | Should -Not -BeLike '*older than 7.6 LTS*'
     }
     It 'names a module that is not installed and still raises no warning for it' {
-        $report = Get-PraRuntimeReport -PowerShellVersion ([version]'7.5.13') -PowerShellHome 'C:\Synthetic\PowerShell\7' -Available @() -CloudStep
+        $report = Get-PraRuntimeReport -PowerShellVersion ([version]'7.6.9') -PowerShellHome 'C:\Synthetic\PowerShell\7' -Available @()
         $report.Lines[1] | Should -BeExactly 'ExchangeOnlineManagement: not installed'
-        @($report.Warnings).Count | Should -Be 1
+        @($report.Warnings).Count | Should -Be 0
     }
-    It 'keeps the thresholds in one table: the recommended line, the Exchange Online rule and the first fixed release of each line' {
+    It 'keeps the thresholds in one table: the first fixed release of the supported line' {
         $policy = InModuleScope PRA.Common { $script:PraRuntimePolicy }
-        $policy.Recommended | Should -BeExactly '7.6.0'
-        $policy.ExoNeedsPowerShell.ExoFrom | Should -BeExactly '3.10.0'
-        (@($policy.Lines | ForEach-Object { $_.Line + '=' + $_.FixedFrom }) -join ',') | Should -BeExactly '7.5=7.5.12,7.6=7.6.8'
+        $policy.ContainsKey('Recommended') | Should -BeFalse
+        $policy.ContainsKey('ExoNeedsPowerShell') | Should -BeFalse
+        (@($policy.Lines | ForEach-Object { $_.Line + '=' + $_.FixedFrom }) -join ',') | Should -BeExactly '7.6=7.6.8'
     }
     It 'gives the same texts under a French culture' {
         $before = [Threading.Thread]::CurrentThread.CurrentCulture
         try {
             [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('fr-FR')
-            $report = Get-PraRuntimeReport -PowerShellVersion ([version]'7.5.11') -PowerShellHome 'C:\Synthetic\PowerShell\7' -Available $script:Installed -CloudStep
-            @($report.Warnings).Count | Should -Be 3
-            $report.Lines[0] | Should -BeExactly 'PowerShell 7.5.11 (C:\Synthetic\PowerShell\7)'
+            $report = Get-PraRuntimeReport -PowerShellVersion ([version]'7.6.5') -PowerShellHome 'C:\Synthetic\PowerShell\7' -Available $script:Installed
+            @($report.Warnings).Count | Should -Be 1
+            $report.Lines[0] | Should -BeExactly 'PowerShell 7.6.5 (C:\Synthetic\PowerShell\7)'
         }
         finally { [Threading.Thread]::CurrentThread.CurrentCulture = $before }
     }
     It 'writes the lines in the log header, keeps them for the report footer and raises ONE warning that does not change the exit code' {
         $log = Join-Path $global:PraGate.Root ('runtime-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.log')
         $context = & $script:NewRunContext $log
-        $null = Write-PraRuntimeReport -Context $context -CloudStep -Available $script:Installed 6>$null
+        $null = Write-PraRuntimeReport -Context $context -Available $script:Installed 6>$null
         $text = [IO.File]::ReadAllText($log)
         $text | Should -Match 'Runtime: PowerShell \d+\.\d+\.\d+ \('
         $text | Should -Match 'Runtime: ExchangeOnlineManagement 3\.10\.1 \(C:\\Synthetic\\Modules\\ExchangeOnlineManagement\\3\.10\.1\)'
@@ -18344,5 +18342,856 @@ Describe 'Release 3.3.0 - what counts as an original, the licence group by GUID,
         $local = New-N330Folder $backups 'Finalize-fedcba9876543210fedcba9876543210'
         Write-PraVerifiedMarker -BackupFolder $backups -FolderPath $local -Origin Local
         Test-PraVerifiedMarker -BackupFolder $backups -FolderPath $local -ManifestSha256 (& { (Get-FileHash -LiteralPath (Join-Path $local 'Finalize-x.json') -Algorithm SHA256).Hash }) -StateSha256 (& { (Get-FileHash -LiteralPath (Join-Path $local 'State-x.json') -Algorithm SHA256).Hash }) | Should -BeTrue
+    }
+}
+
+Describe 'Release 3.3.0 - one Windows event per Apply and per safety override, every override recorded, a failed event never changes a run (production Common module)' -Tag 'Release330D' {
+    BeforeAll {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        Register-PraTestProxy PRA.Common 'Get-PraPhaseSetting', 'Get-PraRunSetting', 'Get-PraDefaultConfiguration', 'Get-PraWindowsEventPlan', 'Write-PraApplyEnded'
+        $global:PraGate.L330DSink = New-Object 'Collections.Generic.List[object]'
+        $script:NewRunContext = {
+            param([bool]$Mutate = $true, [string]$Mode = 'Auto', [string]$LogFile = '')
+            @{ StepIndex = 0; StepTotal = 4; Issues = (New-Object 'Collections.Generic.List[object]'); Warnings = 0; LogFile = $LogFile; Action = 'Recover'; Phase = 'AD'; CurrentPhase = ''; RunId = '20261124_101500-0123456789abcdef'
+                Version = '9.9.9'; BatchId = '0a1b2c3d'; AllowMutation = $Mutate; ExitCode = 0; Config = @{ Logging = @{ WindowsEvents = $Mode } }
+                WindowsEventSink = { param($Id, $Type, $Text) $global:PraGate.L330DSink.Add([pscustomobject]@{ Id = [int]$Id; Type = [string]$Type; Text = [string]$Text }) } }
+        }
+        $script:Ok = [pscustomobject]@{ Status = 'Success'; ExitCode = 0; SuccessCount = 3; ErrorCount = 0; PendingCount = 0; SkippedCount = 1; WarningCount = 1234; Issues = @() }
+    }
+    BeforeEach { $global:PraGate.L330DSink.Clear() }
+    AfterAll { $global:PraGate.Remove('L330DSink') }
+    It 'decides by the setting, the source and the rights (<Mode>, source <Exists>, administrator <Elevated>): <Expect>' -ForEach @(
+        @{ Mode = 'Auto'; Exists = $true; Elevated = $false; Expect = 'Write' }
+        @{ Mode = 'auto'; Exists = $true; Elevated = $true; Expect = 'Write' }
+        @{ Mode = 'AUTO'; Exists = $false; Elevated = $true; Expect = 'Register' }
+        @{ Mode = 'Auto'; Exists = $false; Elevated = $false; Expect = 'Warn' }
+        @{ Mode = 'oFF'; Exists = $true; Elevated = $true; Expect = 'Off' }
+        @{ Mode = 'OFF'; Exists = $false; Elevated = $false; Expect = 'Off' }
+    ) {
+        Get-PraWindowsEventPlan -Mode $Mode -SourceExists $Exists -Elevated $Elevated | Should -BeExactly $Expect
+    }
+    It 'says in ONE warning that no event is written when the source is missing and the account is not an administrator, and never fails the run' {
+        $context = & $script:NewRunContext
+        Initialize-PraWindowsEvent -Context $context -SourceExists $false -Elevated $false 6>$null
+        $context.WindowsEventState | Should -BeExactly 'Unavailable'
+        $context.Warnings | Should -Be 1
+        $context.Issues.Count | Should -Be 0
+        $context.ExitCode | Should -Be 0
+        $context['WarningList'][0].Message | Should -BeLike '*CreateEventSource*PraRemoteMailbox*'
+        Add-PraOverride -Context $context -Id 'Force' -Text 'Confirmation skipped for this run (-Force)' 6>$null
+        Write-PraApplyStarted -Context $context 6>$null
+        Write-PraApplyEnded -Context $context -Result $script:Ok
+        $global:PraGate.L330DSink.Count | Should -Be 0
+        $context.Warnings | Should -Be 1 -Because 'the warning is said once'
+        $context.Issues.Count | Should -Be 0
+    }
+    It 'writes nothing and says nothing when Logging.WindowsEvents is Off, in any letter case, even without the source' {
+        $context = & $script:NewRunContext $true 'oFf'
+        Initialize-PraWindowsEvent -Context $context -SourceExists $false -Elevated $false 6>$null
+        $context.WindowsEventState | Should -BeExactly 'Off'
+        $context.Warnings | Should -Be 0
+        Write-PraApplyStarted -Context $context 6>$null
+        Add-PraOverride -Context $context -Id 'Force' -Text 'x' 6>$null
+        $global:PraGate.L330DSink.Count | Should -Be 0
+    }
+    It 'writes the event 4100 once per Apply, then the event 4200 once per override (an identifier is recorded once whatever its letter case): an override recorded before the Apply started waits for it' {
+        $context = & $script:NewRunContext
+        Add-PraOverride -Context $context -Id 'AcceptRetentionRisk' -Count 3 -Text 'Retention check before Recover: 3 mailbox(es) not held, accepted for this run (-AcceptRetentionRisk)' 6>$null
+        Add-PraOverride -Context $context -Id 'acceptRETENTIONrisk' -Count 3 -Text 'a second line for the same override' 6>$null
+        $global:PraGate.L330DSink.Count | Should -Be 0 -Because 'the events are not ready yet'
+        Initialize-PraWindowsEvent -Context $context -SourceExists $true -Elevated $false 6>$null
+        $context.WindowsEventState | Should -BeExactly 'Ready'
+        $global:PraGate.L330DSink.Count | Should -Be 0 -Because 'the Apply is not confirmed yet: no event is written for a run that may still be refused'
+        Add-PraOverride -Context $context -Id 'Off:Transfer.RequireSameDomain' -Origin console -Text 'Transfer.RequireSameDomain turned off for this run from the console' 6>$null
+        $global:PraGate.L330DSink.Count | Should -Be 0
+        Write-PraApplyStarted -Context $context 6>$null
+        Write-PraApplyStarted -Context $context 6>$null
+        ($global:PraGate.L330DSink | ForEach-Object Id) -join ',' | Should -BeExactly '4100,4200,4200' -Because 'the start comes first, then each override once'
+        $first = $global:PraGate.L330DSink[1]
+        $first.Type | Should -BeExactly 'Warning'
+        $first.Text | Should -BeLike '*Override=AcceptRetentionRisk*'
+        $first.Text | Should -BeLike '*Count=3*'
+        $first.Text | Should -BeLike '*Origin=command line*'
+        $global:PraGate.L330DSink[2].Text | Should -BeLike '*Origin=console*'
+        Add-PraOverride -Context $context -Id 'Force' -Text 'Confirmation skipped for this run (-Force)' 6>$null
+        ($global:PraGate.L330DSink | ForEach-Object Id) -join ',' | Should -BeExactly '4100,4200,4200,4200' -Because 'an override that comes after the start is written at once'
+        @($context.ConfigOverrides).Count | Should -Be 4 -Because 'every text of an override is kept in the run settings changed'
+        @($context.OverrideList).Count | Should -Be 3
+    }
+    It 'records the retention check turned off from the console as ONE override (RetentionCheckOff), whatever the letter case of the key, and keeps the other protections as they were (<Action>: <Expected>)' -ForEach @(
+        @{ Action = 'Recover'; Key = 'Retention.CheckBeforeRecover'; Expected = 'RetentionCheckOff' }
+        @{ Action = 'recover'; Key = 'retention.checkbeforerecover'; Expected = 'RetentionCheckOff' }
+        @{ Action = 'Recover'; Key = 'Logging.JournalChain'; Expected = 'RetentionCheckOff,Off:Logging.JournalChain' }
+        @{ Action = 'Convert'; Key = 'Retention.CheckBeforeRecover'; Expected = 'Off:Retention.CheckBeforeRecover' }
+    ) {
+        $entry = [Management.Automation.Language.Parser]::ParseFile((Join-Path $global:PraGate.Package 'Invoke-PraRemoteMailbox.ps1'), [ref]$null, [ref]$null)
+        $keys = $entry.Find({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -ceq '$script:ProtectiveKeys' }, $true)
+        $keys | Should -Not -BeNullOrEmpty
+        $script:ProtectiveKeys = @(& ([scriptblock]::Create($keys.Right.Extent.Text)))
+        $block = $entry.Find({ param($n) $n -is [Management.Automation.Language.IfStatementAst] -and $n.Extent.Text.StartsWith('if ($context.AllowMutation) {', [StringComparison]::Ordinal) -and $n.Extent.Text.Contains('RetentionCheckOff') }, $true)
+        $block | Should -Not -BeNullOrEmpty
+        $record = {
+            param([string]$Action, [string]$Key)
+            $context = @{ StepIndex = 0; StepTotal = 4; Issues = (New-Object 'Collections.Generic.List[object]'); Warnings = 0; LogFile = ''; AllowMutation = $true; Phase = 'Both' }
+            $config = @{ Cloud = @{ IdentityCheck = 'On' }; Retention = @{ CheckBeforeRecover = $false } }
+            $effectivePhase = 'Both'
+            $configDifferences = @([pscustomobject]@{ Key = $Key; Base = 'True'; Effective = 'False'; Text = ($Key + ' differs') })
+            . ([scriptblock]::Create($block.Extent.Text))
+            @($context.OverrideList | ForEach-Object { $_.Id }) -join ','
+        }
+        (& $record $Action $Key) | Should -BeExactly $Expected
+    }
+    It 'writes no event 4200 for an Apply that was not confirmed (the operator answered no): the overrides stay in the log and in the run settings' {
+        $context = & $script:NewRunContext
+        Initialize-PraWindowsEvent -Context $context -SourceExists $true -Elevated $false 6>$null
+        Add-PraOverride -Context $context -Id 'IgnoreProof' -Text 'Retention proof skipped for this run (-IgnoreProof)' 6>$null
+        Write-PraApplyEnded -Context $context -Result $script:Ok
+        $global:PraGate.L330DSink.Count | Should -Be 0
+        @($context.OverrideList).Count | Should -Be 1
+        @($context.ConfigOverrides) | Should -Contain 'Retention proof skipped for this run (-IgnoreProof)'
+    }
+    It 'ends an Apply that started and has no result in the event log as failed (4102), once, and never after its real end was written' {
+        $context = & $script:NewRunContext
+        Initialize-PraWindowsEvent -Context $context -SourceExists $true -Elevated $false 6>$null
+        Write-PraApplyEnded -Context $context
+        $global:PraGate.L330DSink.Count | Should -Be 0 -Because 'this Apply did not start'
+        Write-PraApplyStarted -Context $context 6>$null
+        $null = $context.Issues.Add([pscustomobject]@{ Source = 'Directory'; Message = 'a message that is not in the event' })
+        Write-PraApplyEnded -Context $context
+        Write-PraApplyEnded -Context $context
+        $failed = @($global:PraGate.L330DSink | Where-Object Id -eq 4102)
+        $failed.Count | Should -Be 1
+        $failed[0].Type | Should -BeExactly 'Error'
+        $failed[0].Text | Should -BeLike '*Status=Failed*ExitCode=1*FirstErrorSource=Directory*Issues=1*'
+        $done = & $script:NewRunContext
+        Initialize-PraWindowsEvent -Context $done -SourceExists $true -Elevated $false 6>$null
+        Write-PraApplyStarted -Context $done 6>$null
+        Write-PraApplyEnded -Context $done -Result $script:Ok
+        Write-PraApplyEnded -Context $done
+        @($global:PraGate.L330DSink | Where-Object Id -eq 4101).Count | Should -Be 1
+        @($global:PraGate.L330DSink | Where-Object Id -eq 4102).Count | Should -Be 1 -Because 'the Apply that ended is not reported as failed afterwards'
+    }
+    It 'never lets the end event throw out of Complete-PraRun, and reports the Apply as failed when Complete-PraRun itself stops after the start' {
+        $text = [IO.File]::ReadAllText((Join-Path $global:PraGate.Package 'module\PRA.Common.psm1'))
+
+        $ast = [Management.Automation.Language.Parser]::ParseInput($text, [ref]$null, [ref]$null)
+        $complete = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Complete-PraRun' }, $true).Extent.Text
+        $complete | Should -Match 'try \{ Write-PraApplyEnded -Context \$Context -Result \$result \}\s*\r?\n\s*catch \{ try \{ Write-PraLog'
+        $complete | Should -Match 'trap \{ try \{ Write-PraApplyEnded -Context \$Context \} catch \{ \$null = \$_ \}; break \}'
+        $context = & $script:NewRunContext
+        Initialize-PraWindowsEvent -Context $context -SourceExists $true -Elevated $false 6>$null
+        Write-PraApplyStarted -Context $context 6>$null
+        $context.ExitCode = 'not a number'
+        { Complete-PraRun -Context $context 6>$null } | Should -Throw
+        @($global:PraGate.L330DSink | Where-Object Id -eq 4102).Count | Should -Be 1 -Because 'the run stopped after the start: the event log says it failed'
+    }
+    It 'holds identifiers and counts only: the run, the batch, the SID of the account, the counts; no name, no address, no text of an override' {
+        $context = & $script:NewRunContext
+        Initialize-PraWindowsEvent -Context $context -SourceExists $true -Elevated $false 6>$null
+        Add-PraOverride -Context $context -Id 'IgnoreProof' -Text 'Retention proof skipped for this run (-IgnoreProof): alice@contoso.invalid.json' 6>$null
+        Write-PraApplyStarted -Context $context 6>$null
+        Write-PraApplyEnded -Context $context -Result $script:Ok
+        foreach ($sent in $global:PraGate.L330DSink) {
+            $sent.Text | Should -Match '(?m)^Run=20261124_101500-0123456789abcdef$'
+            $sent.Text | Should -Match '(?m)^Batch=0a1b2c3d$'
+            $sent.Text | Should -Match '(?m)^Account=S-1-\d+(-\d+)+$'
+            $sent.Text | Should -Not -Match '@|contoso|alice'
+            $sent.Text | Should -Not -Match '[\x00-\x08\x0B-\x1F]'
+        }
+        $global:PraGate.L330DSink.Count | Should -Be 3
+    }
+    It 'writes 4101 when the Apply ends (exit code 0 or 2) and 4102 with the source of the first error when it fails, only for an Apply that started' {
+        $context = & $script:NewRunContext
+        Initialize-PraWindowsEvent -Context $context -SourceExists $true -Elevated $false 6>$null
+        Write-PraApplyEnded -Context $context -Result $script:Ok
+        $global:PraGate.L330DSink.Count | Should -Be 0 -Because 'this Apply did not start'
+        Write-PraApplyStarted -Context $context 6>$null
+        Write-PraApplyEnded -Context $context -Result $script:Ok
+        $ended = $global:PraGate.L330DSink | Where-Object Id -eq 4101
+        @($ended).Count | Should -Be 1
+        $ended.Type | Should -BeExactly 'Information'
+        $ended.Text | Should -BeLike '*Status=Success*'
+        $ended.Text | Should -BeLike '*Success=3*'
+        $failed = [pscustomobject]@{ Status = 'Failed'; ExitCode = 1; SuccessCount = 0; ErrorCount = 2; PendingCount = 0; SkippedCount = 0; WarningCount = 0; Issues = @([pscustomobject]@{ Source = 'Directory'; Message = 'a message that is not in the event' }, [pscustomobject]@{ Source = 'Log'; Message = 'x' }) }
+        Write-PraApplyEnded -Context $context -Result $failed
+        $sent = $global:PraGate.L330DSink | Where-Object Id -eq 4102
+        $sent.Type | Should -BeExactly 'Error'
+        $sent.Text | Should -BeLike '*FirstErrorSource=Directory*'
+        $sent.Text | Should -BeLike '*Issues=2*'
+        $sent.Text | Should -Not -BeLike '*a message that is not in the event*'
+    }
+    It 'writes no event for a Preview or a Check, and still records its overrides in the run settings changed' {
+        $context = & $script:NewRunContext $false
+        Initialize-PraWindowsEvent -Context $context -SourceExists $true -Elevated $true 6>$null
+        $context.WindowsEventState | Should -BeExactly 'None'
+        Add-PraOverride -Context $context -Id 'AcceptRetentionRisk' -Text 'accepted' 6>$null
+        Write-PraApplyStarted -Context $context 6>$null
+        $global:PraGate.L330DSink.Count | Should -Be 0
+        @($context.ConfigOverrides) | Should -Contain 'accepted'
+    }
+    It 'never changes the result when an event cannot be written: one Detail line in the log, no issue, no warning, the exit code as it was' {
+        $log = Join-Path $global:PraGate.Root ('events-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.log')
+        $context = & $script:NewRunContext $true 'Auto' $log
+        $context.WindowsEventSink = { throw 'The event log service does not answer.' }
+        Initialize-PraWindowsEvent -Context $context -SourceExists $true -Elevated $false 6>$null
+        Write-PraApplyStarted -Context $context 6>$null
+        Add-PraOverride -Context $context -Id 'Force' -Text 'Confirmation skipped for this run (-Force)' 6>$null
+        Write-PraApplyEnded -Context $context -Result $script:Ok
+        $context.Issues.Count | Should -Be 0
+        $context.Warnings | Should -Be 0
+        $context.ExitCode | Should -Be 0
+        $text = [IO.File]::ReadAllText($log)
+        $text | Should -Match '\[DETAIL\] Windows event 4100 not written'
+        $text | Should -Match '\[DETAIL\] Windows event 4200 not written'
+        $text | Should -Match '\[DETAIL\] Windows event 4101 not written'
+        $text | Should -Match '\[DETAIL\] OVERRIDE \| Force \| command line \|'
+    }
+    It 'gives the same event text under a French culture, with large numbers written without a separator' {
+        $texts = @{}
+        $before = [Threading.Thread]::CurrentThread.CurrentCulture
+        try {
+            foreach ($culture in 'en-US', 'fr-FR') {
+                [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($culture)
+                $global:PraGate.L330DSink.Clear()
+                $context = & $script:NewRunContext
+                Initialize-PraWindowsEvent -Context $context -SourceExists $true -Elevated $false 6>$null
+                Write-PraApplyStarted -Context $context 6>$null
+                Write-PraApplyEnded -Context $context -Result $script:Ok
+                $texts[$culture] = (@($global:PraGate.L330DSink | ForEach-Object { [string]$_.Id + ':' + $_.Text }) -join '|')
+            }
+        }
+        finally { [Threading.Thread]::CurrentThread.CurrentCulture = $before }
+        $texts['fr-FR'] | Should -BeExactly $texts['en-US']
+        $texts['fr-FR'] | Should -BeLike '*Warnings=1234*'
+    }
+    It 'documents the event numbers of the code in the guide, with their level and their fields' {
+        $guide = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'docs\PraRemoteMailbox-Guide.md'))
+        $ids = InModuleScope PRA.Common { $script:PraEventId }
+        $ids.ApplyStarted | Should -Be 4100; $ids.ApplyCompleted | Should -Be 4101; $ids.ApplyFailed | Should -Be 4102; $ids.OverrideUsed | Should -Be 4200
+        foreach ($id in $ids.Values) { $guide | Should -Match ('(?m)^\| ' + $id + ' \| (Information|Warning|Error) \|') }
+        $guide | Should -Match 'source `PraRemoteMailbox`'
+    }
+    It 'records in the settings of the report: the identity check, the permission source, the age limit of the proof, whether the policy is named, the Exchange Online child, the confirmation skipped and the overrides' {
+        $settings = Get-PraPhaseSetting -Context @{ Config = @{ Cloud = @{ IdentityCheck = 'Off' }; Retention = @{ ProofMaxAgeHours = 48; PolicyGuid = '' }; Exo = @{ UseSubprocess = $true }; SharedMailbox = @{ PermissionSource = 'Csv' }; Logging = @{ WindowsEvents = 'auto'; JournalChain = $true } }
+            ForceUsed = $true; OverrideList = @([pscustomobject]@{ Id = 'Force' }, [pscustomobject]@{ Id = 'IdentityCheckOff' }) }
+        $settings['Identity check'] | Should -BeExactly 'Off'
+        $settings['Permission source'] | Should -BeExactly 'Csv'
+        $settings['Retention proof age limit (hours)'] | Should -BeExactly '48'
+        $settings['Retention policy named'] | Should -BeExactly 'empty'
+        $settings['Exchange Online child process'] | Should -BeExactly 'True'
+        $settings['Confirmation skipped by -Force'] | Should -BeExactly 'True'
+        $settings['Journal chain'] | Should -BeExactly 'True'
+        $settings['Safety overrides'] | Should -BeExactly 'Force, IdentityCheckOff'
+        $old = Get-PraPhaseSetting -Context @{ Config = @{} }
+        $old['Confirmation skipped by -Force'] | Should -BeExactly 'False'
+        $old.Contains('Safety overrides') | Should -BeFalse
+        $old['Windows events'] | Should -BeExactly 'Auto'
+        $rows = @(Get-PraRunSetting -Config (Get-PraDefaultConfiguration))
+        ($rows | Where-Object Name -ceq 'Retention policy named').Value | Should -BeLike 'empty*'
+        ($rows | Where-Object Name -ceq 'Exchange Online child process').Value | Should -BeExactly 'off'
+        ($rows | Where-Object Name -ceq 'Journal chain').Value | Should -BeExactly 'off'
+    }
+    It 'accepts the new settings in any letter case, refuses a value that is not one of them, and defaults to the behaviour of before' {
+        $write = {
+            param([string]$Body)
+            $path = Join-Path $global:PraGate.Root ('lotd-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.psd1')
+            [IO.File]::WriteAllText($path, "@{ Scope = @{ Mode = 'Auto' }; Licensing = @{ Enabled = `$false }; $Body }", (New-Object Text.UTF8Encoding($true)))
+            $path
+        }
+        $config = Import-PraConfiguration -Path (& $write "Logging = @{ WindowsEvents = 'oFF'; JournalChain = `$true; RequireJournalChain = `$true; TimestampOffset = `$true }; Exo = @{ ChildStart = 'stdIN' }") -Root $global:PraGate.Package
+        $config.Logging.WindowsEvents | Should -BeExactly 'Off'
+        $config.Exo.ChildStart | Should -BeExactly 'Stdin'
+        ($config.Logging.JournalChain, $config.Logging.RequireJournalChain, $config.Logging.TimestampOffset) -join ',' | Should -BeExactly 'True,True,True'
+        $plain = Import-PraConfiguration -Path (& $write '') -Root $global:PraGate.Package
+        $plain.Logging.WindowsEvents | Should -BeExactly 'Auto'
+        $plain.Exo.ChildStart | Should -BeExactly 'Auto'
+        ($plain.Logging.JournalChain, $plain.Logging.RequireJournalChain, $plain.Logging.TimestampOffset, $plain.Exo.UseSubprocess) -join ',' | Should -BeExactly 'False,False,False,False'
+        { Import-PraConfiguration -Path (& $write "Logging = @{ WindowsEvents = 'Sometimes' }") -Root $global:PraGate.Package } | Should -Throw '*Logging.WindowsEvents*Auto or Off*'
+        { Import-PraConfiguration -Path (& $write "Exo = @{ ChildStart = 'Pipe' }") -Root $global:PraGate.Package } | Should -Throw '*Exo.ChildStart*Auto, Stdin or File*'
+        { Import-PraConfiguration -Path (& $write "Logging = @{ JournalChain = 'yes' }") -Root $global:PraGate.Package } | Should -Throw '*Logging.JournalChain*true or*false*'
+        { Import-PraConfiguration -Path (& $write "Logging = @{ Chain = `$true }") -Root $global:PraGate.Package } | Should -Throw '*unknown setting Logging.Chain*'
+    }
+    It 'adds the offset of the local time to the text log only when Logging.TimestampOffset is on, and keeps the line as it was otherwise, in any culture' {
+        $before = [Threading.Thread]::CurrentThread.CurrentCulture
+        try {
+            foreach ($culture in 'en-US', 'fr-FR') {
+                [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($culture)
+                foreach ($case in @(@{ Offset = $true; Pattern = '^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}[+-]\d\d:\d\d \[DETAIL\] hello$' }, @{ Offset = $false; Pattern = '^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} \[DETAIL\] hello$' })) {
+                    $log = Join-Path $global:PraGate.Root ('offset-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.log')
+                    $context = & $script:NewRunContext $false 'Off' $log
+                    $context.Config.Logging.TimestampOffset = $case.Offset
+                    Write-PraLog -Context $context -Message 'hello' -Level Detail
+                    $line = [IO.File]::ReadAllLines($log)[0]
+                    $line | Should -Match $case.Pattern -Because ($culture + ' offset ' + $case.Offset)
+                    if ($case.Offset) {
+                        $written = [regex]::Match($line, '(?<sign>[+-])(?<h>\d\d):(?<m>\d\d) \[').Groups
+                        $minutes = ([int]$written['h'].Value * 60 + [int]$written['m'].Value) * $(if ($written['sign'].Value -ceq '-') { -1 } else { 1 })
+                        $minutes | Should -Be ([int][TimeZoneInfo]::Local.GetUtcOffset([datetime]::Now).TotalMinutes)
+                    }
+                }
+            }
+        }
+        finally { [Threading.Thread]::CurrentThread.CurrentCulture = $before }
+        $oldContext = @{ LogFile = (Join-Path $global:PraGate.Root ('offset-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.log')); Warnings = 0; Issues = (New-Object 'Collections.Generic.List[object]') }
+        Write-PraLog -Context $oldContext -Message 'hello' -Level Detail
+        [IO.File]::ReadAllLines($oldContext.LogFile)[0] | Should -Match '^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} \[DETAIL\] hello$' -Because 'a context without a configuration writes the same line as before'
+    }
+    It 'calls the new records from the entry script: the overrides through Add-PraOverride, the events after the start-up checks, the start of the Apply at its confirmation, and the journal chain before a Recover reads the batch' {
+        $text = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'Invoke-PraRemoteMailbox.ps1'))
+        foreach ($id in 'AcceptRetentionRisk', 'IgnoreProof', 'Force', 'IdentityCheckOff', 'RetentionCheckOff') { $text | Should -Match ("Add-PraOverride -Context \`$context -Id '" + $id + "'") -Because $id }
+        $text | Should -Not -Match "ConfigOverrides = @\(@\(Get-PraList \`$context 'ConfigOverrides'\) \+ \('Retention"
+        $text | Should -Match 'Initialize-PraWindowsEvent -Context \$context'
+        $text | Should -Match 'Write-PraApplyStarted -Context \$context; return'
+        $text | Should -Match 'Assert-PraJournalChain -Context \$context -Path .* -Require:\(\[bool\]\$config\.Logging\.RequireJournalChain\)'
+    }
+}
+
+Describe 'Release 3.3.0 - the journal names the actor and can seal its lines with a hash chain, a broken chain is a warning and a refusal only when asked (production Directory module, synthetic files)' -Tag 'Release330D' {
+    BeforeAll {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Directory.psm1') -Force -Global
+        $script:Sha = { param([string]$Line) [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData((New-Object Text.UTF8Encoding($false)).GetBytes($Line))).ToLowerInvariant() }
+        $script:NewJournal = {
+            param([bool]$Chain, [int]$Count, [string]$Existing = '')
+            $path = Join-Path $global:PraGate.Root ('journal-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.jsonl')
+            if ($Existing) { [IO.File]::WriteAllText($path, $Existing, (New-Object Text.UTF8Encoding($false))) }
+            $global:PraGate.L330DJournal = @{ Path = $path; Chain = $Chain; Count = $Count }
+            InModuleScope PRA.Directory {
+                $request = $global:PraGate.L330DJournal
+                $context = @{ JournalPath = $request.Path; RunId = 'run-1'; Config = @{ Logging = @{ JournalChain = $request.Chain } } }
+                for ($i = 1; $i -le $request.Count; $i++) { Write-PraJournal -Context $context -Target ('AAAAAAAA-0000-0000-0000-00000000000' + $i) -Operation 'Set-ADUser' -Status 'Started' -Detail ('line ' + $i) }
+            }
+            $global:PraGate.Remove('L330DJournal')
+            $path
+        }
+        $script:Chain = { param([string]$Path) InModuleScope PRA.Directory -Parameters @{ Path = $Path } { Test-PraJournalChain -Path $Path } }
+        $script:Write = { param([string]$Path, [string[]]$Line, [string]$Terminator = "`r`n") [IO.File]::WriteAllText($Path, (($Line -join $Terminator) + $Terminator), (New-Object Text.UTF8Encoding($false))) }
+    }
+    It 'names the account by its SID, the computer, the process and the run on every new line, with or without the chain' {
+        $path = & $script:NewJournal $false 2
+        $lines = @([IO.File]::ReadAllLines($path))
+        $lines.Count | Should -Be 2
+        foreach ($line in $lines) {
+            $entry = $line | ConvertFrom-Json -DateKind String
+            $entry.Account | Should -BeExactly ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+            $entry.Computer | Should -BeExactly ([Environment]::MachineName)
+            $entry.ProcessId | Should -Be $PID
+            $entry.RunId | Should -BeExactly 'run-1'
+            $entry.PSObject.Properties['Prev'] | Should -BeNullOrEmpty -Because 'the chain is off by default'
+        }
+    }
+    It 'chains the lines when asked: START for the first, the SHA-256 of the previous line for the others, and a journal that is intact is read as intact' {
+        $path = & $script:NewJournal $true 4
+        $lines = @([IO.File]::ReadAllLines($path))
+        $lines.Count | Should -Be 4
+        ($lines[0] | ConvertFrom-Json -DateKind String).Prev | Should -BeExactly 'START'
+        for ($i = 1; $i -lt 4; $i++) { ($lines[$i] | ConvertFrom-Json -DateKind String).Prev | Should -BeExactly (& $script:Sha $lines[$i - 1]) }
+        $result = & $script:Chain $path
+        $result.Chained | Should -BeTrue
+        $result.Lines | Should -Be 4
+        @($result.Broken).Count | Should -Be 0
+    }
+    It 'continues the chain across runs and across an older journal: the first chained line holds the hash of the last line before it' {
+        $old = '{"RunId":"older","Utc":"2026-11-01T10:00:00.0000000Z","Target":"AAAAAAAA-0000-0000-0000-000000000009","Operation":"Set-ADUser","Status":"Started","Detail":""}'
+        $path = & $script:NewJournal $true 2 ($old + "`r`n")
+        $lines = @([IO.File]::ReadAllLines($path))
+        ($lines[1] | ConvertFrom-Json -DateKind String).Prev | Should -BeExactly (& $script:Sha $old)
+        $second = & $script:NewJournal $true 1 ([IO.File]::ReadAllText($path))
+        $result = & $script:Chain $second
+        @($result.Broken).Count | Should -Be 0
+        $result.Lines | Should -Be 4
+    }
+    It 'reads an older journal, with no chain at all, as before: nothing is broken, nothing is said' {
+        $path = Join-Path $global:PraGate.Root ('journal-old-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.jsonl')
+        & $script:Write $path @('{"RunId":"r","Utc":"u","Target":"AAAAAAAA-0000-0000-0000-000000000001","Operation":"Set-ADUser","Status":"Started","Detail":""}', '{"RunId":"r","Utc":"u","Target":"AAAAAAAA-0000-0000-0000-000000000001","Operation":"Set-ADUser","Status":"Applied","Detail":""}')
+        $result = & $script:Chain $path
+        $result.Chained | Should -BeFalse
+        @($result.Broken).Count | Should -Be 0
+        $context = @{ StepIndex = 0; StepTotal = 4; Issues = (New-Object 'Collections.Generic.List[object]'); Warnings = 0; LogFile = ''; Action = 'Recover'; CurrentPhase = '' }
+        $global:PraGate.L330DJournal = @{ Path = $path; Context = $context }
+        $null = InModuleScope PRA.Directory { Assert-PraJournalChain -Context $global:PraGate.L330DJournal.Context -Path $global:PraGate.L330DJournal.Path -Require 6>$null }
+        $global:PraGate.Remove('L330DJournal')
+        $context.Warnings | Should -Be 0
+    }
+    It 'sees a line that was edited, removed, inserted, replaced or cut, at the line that follows or at the line itself, and documents that the removal of the last line is not seen' {
+        $path = & $script:NewJournal $true 5
+        $original = @([IO.File]::ReadAllLines($path))
+        $cases = [ordered]@{
+            Edited = @($original[0], $original[1].Replace('line 2', 'line X'), $original[2], $original[3], $original[4])
+            Removed = @($original[0], $original[1], $original[3], $original[4])
+            Inserted = @($original[0], $original[1], '{"RunId":"forged","Utc":"u","Target":"AAAAAAAA-0000-0000-0000-000000000077","Operation":"Set-ADUser","Status":"Started","Detail":""}', $original[2], $original[3], $original[4])
+            Cut = @($original[0], $original[1], $original[2].Substring(0, 40), $original[3], $original[4])
+            LastRemoved = @($original[0], $original[1], $original[2], $original[3])
+        }
+        $found = [ordered]@{}
+        foreach ($name in $cases.Keys) {
+            $copy = Join-Path $global:PraGate.Root ('journal-' + $name + '-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.jsonl')
+            & $script:Write $copy $cases[$name]
+            $found[$name] = @((& $script:Chain $copy).Broken) -join ','
+        }
+        $found.Edited | Should -BeExactly '3'
+        $found.Removed | Should -BeExactly '3'
+        $found.Inserted | Should -BeExactly '3,4'
+        $found.Cut | Should -BeExactly '3,4'
+        $found.LastRemoved | Should -BeExactly '' -Because 'a journal cut after a complete line is a shorter journal: the chain has no end marker'
+    }
+    It 'compares the hash exactly: the same hash in capital letters is a broken link' {
+        $path = & $script:NewJournal $true 3
+        $lines = @([IO.File]::ReadAllLines($path))
+        $hash = ($lines[2] | ConvertFrom-Json -DateKind String).Prev
+        & $script:Write $path @($lines[0], $lines[1], $lines[2].Replace($hash, $hash.ToUpperInvariant()))
+        @((& $script:Chain $path).Broken) -join ',' | Should -BeExactly '3'
+    }
+    It 'starts a new line after a line that was cut by a crash, and the chain goes on from the cut line' {
+        $path = & $script:NewJournal $true 2
+        $cut = [IO.File]::ReadAllText($path).TrimEnd("`r", "`n")
+        $cut = $cut.Substring(0, $cut.Length - 20)
+        [IO.File]::WriteAllText($path, $cut, (New-Object Text.UTF8Encoding($false)))
+        $after = & $script:NewJournal $true 2 $cut
+        $lines = @([IO.File]::ReadAllLines($after))
+        $lines.Count | Should -Be 4 -Because 'the new lines do not stick to the cut line'
+        $result = & $script:Chain $after
+        @($result.Broken).Count | Should -Be 0 -Because 'the line after the cut line holds its hash: a crash, not an edit'
+        @($result.Torn) -join ',' | Should -BeExactly '2'
+    }
+    It 'reports the last line as torn when a crash cut it and nothing was written after it, and a cut line that nothing links to as broken' {
+        $path = & $script:NewJournal $true 3
+        $text = [IO.File]::ReadAllText($path).TrimEnd("`r", "`n")
+        $last = Join-Path $global:PraGate.Root ('journal-last-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.jsonl')
+        [IO.File]::WriteAllText($last, $text.Substring(0, $text.Length - 30), (New-Object Text.UTF8Encoding($false)))
+        $result = & $script:Chain $last
+        @($result.Broken).Count | Should -Be 0
+        @($result.Torn) -join ',' | Should -BeExactly '3'
+        $lines = @([IO.File]::ReadAllLines($path))
+        $forged = Join-Path $global:PraGate.Root ('journal-forged-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.jsonl')
+        & $script:Write $forged @($lines[0], $lines[1].Substring(0, $lines[1].Length - 30), $lines[2])
+        $result = & $script:Chain $forged
+        @($result.Broken) -join ',' | Should -BeExactly '2,3' -Because 'the line after the cut one does not hold the hash of what is left of it'
+        @($result.Torn).Count | Should -Be 0
+        $notJson = Join-Path $global:PraGate.Root ('journal-text-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.jsonl')
+        & $script:Write $notJson @($lines[0], 'not a journal line', $lines[2])
+        $result = & $script:Chain $notJson
+        @($result.Broken) -join ',' | Should -BeExactly '2,3'
+    }
+    It 'does not stop a Recover for a torn line alone, with the refusal on: one warning that names the line, and still a refusal for a broken one' {
+        $path = & $script:NewJournal $true 2
+        $cut = [IO.File]::ReadAllText($path).TrimEnd("`r", "`n")
+        $after = & $script:NewJournal $true 2 $cut.Substring(0, $cut.Length - 20)
+        $context = @{ StepIndex = 0; StepTotal = 4; Issues = (New-Object 'Collections.Generic.List[object]'); Warnings = 0; LogFile = ''; Action = 'Recover'; CurrentPhase = '' }
+        $global:PraGate.L330DJournal = @{ Path = $after; Context = $context }
+        try {
+            $result = InModuleScope PRA.Directory { Assert-PraJournalChain -Context $global:PraGate.L330DJournal.Context -Path $global:PraGate.L330DJournal.Path -Require 6>$null }
+            @($result.Broken).Count | Should -Be 0
+            @($result.Torn) -join ',' | Should -BeExactly '2'
+            $context.Warnings | Should -Be 1
+            $context.Issues.Count | Should -Be 0
+            $context.WarningList[0].Message | Should -BeLike '*write that was cut at line 2*nothing is blocked*audit logs*'
+        }
+        finally { $global:PraGate.Remove('L330DJournal') }
+    }
+    It 'keeps the chain once the journal carries it, whatever the setting says later (<Name>)' -ForEach @(
+        @{ Name = 'on then off'; First = $true; Second = $false }
+        @{ Name = 'on then on'; First = $true; Second = $true }
+    ) {
+        $one = & $script:NewJournal $First 2
+        $two = & $script:NewJournal $Second 2 ([IO.File]::ReadAllText($one))
+        $lines = @([IO.File]::ReadAllLines($two))
+        $lines.Count | Should -Be 4
+        foreach ($line in $lines) { ($line | ConvertFrom-Json -DateKind String).PSObject.Properties['Prev'] | Should -Not -BeNullOrEmpty }
+        $result = & $script:Chain $two
+        @($result.Broken).Count | Should -Be 0
+        $result.Lines | Should -Be 4
+    }
+    It 'does not add the chain to a journal that does not carry it while the setting is off, and starts it when the setting is turned on (off then on)' {
+        $first = & $script:NewJournal $false 2
+        foreach ($line in @([IO.File]::ReadAllLines($first))) { ($line | ConvertFrom-Json -DateKind String).PSObject.Properties['Prev'] | Should -BeNullOrEmpty }
+        $second = & $script:NewJournal $true 2 ([IO.File]::ReadAllText($first))
+        $lines = @([IO.File]::ReadAllLines($second))
+        ($lines[2] | ConvertFrom-Json -DateKind String).Prev | Should -BeExactly (& $script:Sha $lines[1])
+        $result = & $script:Chain $second
+        @($result.Broken).Count | Should -Be 0
+        $result.Chained | Should -BeTrue
+    }
+    It 'keeps the chain when the setting changes inside one run and when the tail was cut before the run goes on with the chain off' {
+        $path = Join-Path $global:PraGate.Root ('journal-toggle-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.jsonl')
+        $global:PraGate.L330DJournal = @{ Path = $path }
+        try {
+            InModuleScope PRA.Directory {
+                $path = $global:PraGate.L330DJournal.Path
+                $context = @{ JournalPath = $path; RunId = 'run-1'; Config = @{ Logging = @{ JournalChain = $false } } }
+                Write-PraJournal -Context $context -Target 'a' -Operation 'Op' -Status 'Started'
+                $context.Config.Logging.JournalChain = $true
+                Write-PraJournal -Context $context -Target 'a' -Operation 'Op' -Status 'Applied'
+                $context.Config.Logging.JournalChain = $false
+                Write-PraJournal -Context $context -Target 'a' -Operation 'Op' -Status 'Verified'
+                $bytes = [IO.File]::ReadAllBytes($path)
+                [IO.File]::WriteAllBytes($path, $bytes[0..($bytes.Length - 25)])
+                $other = @{ JournalPath = $path; RunId = 'run-2'; Config = @{ Logging = @{ JournalChain = $false } } }
+                Write-PraJournal -Context $other -Target 'b' -Operation 'Op' -Status 'Started'
+                Write-PraJournal -Context $other -Target 'b' -Operation 'Op' -Status 'Applied'
+            }
+            $lines = @([IO.File]::ReadAllLines($path))
+            $lines.Count | Should -Be 5
+            ($lines[0] | ConvertFrom-Json -DateKind String).PSObject.Properties['Prev'] | Should -BeNullOrEmpty -Because 'the first line was written with the chain off, on a journal without it'
+            foreach ($line in $lines[1, 3, 4]) { ($line | ConvertFrom-Json -DateKind String).Prev | Should -Not -BeNullOrEmpty }
+            $result = & $script:Chain $path
+            @($result.Broken).Count | Should -Be 0
+            @($result.Torn) -join ',' | Should -BeExactly '3'
+        }
+        finally { $global:PraGate.Remove('L330DJournal') }
+    }
+    It 'chains after a last line that is longer than the window read at the end of the file, and after a line that someone else appended since the last write' {
+        $path = Join-Path $global:PraGate.Root ('journal-long-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.jsonl')
+        $global:PraGate.L330DJournal = @{ Path = $path }
+        try {
+            InModuleScope PRA.Directory {
+                $context = @{ JournalPath = $global:PraGate.L330DJournal.Path; RunId = 'run-1'; Config = @{ Logging = @{ JournalChain = $true } } }
+                Write-PraJournal -Context $context -Target 'a' -Operation 'Op' -Status 'Started' -Detail ('x' * 30000)
+                Write-PraJournal -Context $context -Target 'a' -Operation 'Op' -Status 'Applied'
+                [IO.File]::AppendAllText($context.JournalPath, ('{"RunId":"manual","Detail":"' + ('y' * 20000) + '"}' + "`r`n"), (New-Object Text.UTF8Encoding($false)))
+                Write-PraJournal -Context $context -Target 'a' -Operation 'Op' -Status 'Verified'
+            }
+            $lines = @([IO.File]::ReadAllLines($path))
+            $lines.Count | Should -Be 4
+            ($lines[1] | ConvertFrom-Json -DateKind String).Prev | Should -BeExactly (& $script:Sha $lines[0])
+            ($lines[3] | ConvertFrom-Json -DateKind String).Prev | Should -BeExactly (& $script:Sha $lines[2])
+        }
+        finally { $global:PraGate.Remove('L330DJournal') }
+    }
+    It 'writes 2,000 chained lines in a time of the same order as 2,000 lines without the chain, through one handle each, and every line links to the one before it' {
+        $global:PraGate.L330DJournal = @{ Plain = Join-Path $global:PraGate.Root ('journal-plain-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.jsonl'); Chained = Join-Path $global:PraGate.Root ('journal-timed-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.jsonl') }
+        try {
+            $times = InModuleScope PRA.Directory {
+                $request = $global:PraGate.L330DJournal
+                $measure = {
+                    param([string]$Path, [bool]$Chain)
+                    $context = @{ JournalPath = $Path; RunId = 'run-1'; Config = @{ Logging = @{ JournalChain = $Chain } } }
+                    $clock = [Diagnostics.Stopwatch]::StartNew()
+                    for ($i = 0; $i -lt 2000; $i++) { Write-PraJournal -Context $context -Target ('AAAAAAAA-0000-0000-0000-000000000001') -Operation 'Set-ADUser' -Status 'Done' -Detail ('line ' + $i) }
+                    $clock.Elapsed.TotalSeconds
+                }
+                [pscustomobject]@{ Plain = (& $measure $request.Plain $false); Chained = (& $measure $request.Chained $true) }
+            }
+            $times.Chained | Should -BeLessThan (4 * $times.Plain + 3) -Because ('chained {0:n2} s, plain {1:n2} s' -f $times.Chained, $times.Plain)
+            $lines = @([IO.File]::ReadAllLines($global:PraGate.L330DJournal.Chained))
+            $lines.Count | Should -Be 2000
+            @((& $script:Chain $global:PraGate.L330DJournal.Chained).Broken).Count | Should -Be 0
+            ($lines[1999] | ConvertFrom-Json -DateKind String).Prev | Should -BeExactly (& $script:Sha $lines[1998])
+        }
+        finally { $global:PraGate.Remove('L330DJournal') }
+    }
+    It 'reads only a small window at the end of the journal: a big journal costs the same as a small one, and the window grows only for a line that does not fit' {
+        $path = Join-Path $global:PraGate.Root ('journal-window-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.jsonl')
+        $line = '{"RunId":"r","Detail":"' + ('z' * 900) + '","Prev":"START"}'
+        $builder = New-Object Text.StringBuilder
+        for ($i = 0; $i -lt 6000; $i++) { [void]$builder.Append($line).Append("`r`n") }
+        [IO.File]::WriteAllText($path, $builder.ToString(), (New-Object Text.UTF8Encoding($false)))
+        (Get-Item -LiteralPath $path).Length | Should -BeGreaterThan 5000000
+        $global:PraGate.L330DJournal = @{ Path = $path }
+        try {
+            $probe = InModuleScope PRA.Directory {
+                $stream = New-Object IO.FileStream($global:PraGate.L330DJournal.Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+                try {
+                    $tail = Get-PraJournalTail -Stream $stream
+                    $moved = $stream.Position
+                    $small = Get-PraJournalTail -Stream $stream -WindowBytes 64
+                    [pscustomobject]@{ Hash = $tail.Hash; Position = $moved; Length = $stream.Length; Small = $small.Hash; Chained = $tail.Chained }
+                }
+                finally { $stream.Dispose() }
+            }
+            $probe.Hash | Should -BeExactly (& $script:Sha $line)
+            $probe.Small | Should -BeExactly $probe.Hash -Because 'a window smaller than the line grows until the line fits'
+            $probe.Position | Should -Be $probe.Length -Because 'the window ends at the end of the file'
+            $probe.Chained | Should -BeTrue
+            $window = InModuleScope PRA.Directory { [regex]::Match((Get-Command Get-PraJournalTail).ScriptBlock.ToString(), '\[int\]\$WindowBytes = (\d+)').Groups[1].Value }
+            [int]$window | Should -Be 8192
+        }
+        finally { $global:PraGate.Remove('L330DJournal') }
+    }
+    It 'warns once with the lines that are broken, and refuses with -Require, before anything is written' {
+        $path = & $script:NewJournal $true 4
+        $lines = @([IO.File]::ReadAllLines($path))
+        & $script:Write $path @($lines[0], $lines[2], $lines[3])
+        $context = @{ StepIndex = 0; StepTotal = 4; Issues = (New-Object 'Collections.Generic.List[object]'); Warnings = 0; LogFile = ''; Action = 'Recover'; CurrentPhase = '' }
+        $global:PraGate.L330DJournal = @{ Path = $path; Context = $context }
+        try {
+            $result = InModuleScope PRA.Directory { Assert-PraJournalChain -Context $global:PraGate.L330DJournal.Context -Path $global:PraGate.L330DJournal.Path 6>$null }
+            @($result.Broken) -join ',' | Should -BeExactly '2'
+            $context.Warnings | Should -Be 1
+            $context.Issues.Count | Should -Be 0
+            { InModuleScope PRA.Directory { Assert-PraJournalChain -Context $global:PraGate.L330DJournal.Context -Path $global:PraGate.L330DJournal.Path -Require 6>$null } } | Should -Throw '*is broken at line 2*Logging.RequireJournalChain is on, so nothing was changed*'
+            $context.Warnings | Should -Be 1 -Because 'a refusal is not a second warning'
+        }
+        finally { $global:PraGate.Remove('L330DJournal') }
+    }
+    It 'still finds the objects a chained journal names (the extra fields are tolerated), and gives the same chain under a French culture' {
+        $path = & $script:NewJournal $true 3
+        $global:PraGate.L330DJournal = @{ Path = $path }
+        $before = [Threading.Thread]::CurrentThread.CurrentCulture
+        try {
+            $set = InModuleScope PRA.Directory { Get-PraJournalTouchedObject -Path $global:PraGate.L330DJournal.Path }
+            @($set | Sort-Object) -join ',' | Should -BeExactly 'AAAAAAAA-0000-0000-0000-000000000001,AAAAAAAA-0000-0000-0000-000000000002,AAAAAAAA-0000-0000-0000-000000000003'
+            [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('fr-FR')
+            $french = & $script:NewJournal $true 3
+            $result = & $script:Chain $french
+            $result.Chained | Should -BeTrue
+            @($result.Broken).Count | Should -Be 0
+        }
+        finally { [Threading.Thread]::CurrentThread.CurrentCulture = $before; $global:PraGate.Remove('L330DJournal') }
+    }
+}
+
+Describe 'Release 3.3.0 - the Exchange Online child starts from its standard input, and the temporary script file is only the fallback, never used after the child has connected (production Cloud functions, synthetic child scripts)' -Tag 'Release330D' {
+    BeforeAll {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        $cloudAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $global:PraGate.Package 'module\PRA.Cloud.psm1'), [ref]$null, [ref]$null)
+        $script:ExoFunctions = (@('Test-PraExoChildFallback', 'Remove-PraExoChildFolder', 'Invoke-PraExoChild', 'Invoke-PraExoSubprocess') | ForEach-Object {
+                $name = $_
+                $function = $cloudAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true)
+                if ($null -eq $function) { throw ('function not found: ' + $name) }
+                $function.Extent.Text
+            }) -join "`n"
+        $script:StartText = $script:ExoFunctions
+        $script:Child = @'
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$info = [ordered]@{ Script = [string]$PSCommandPath; Ok = $false }
+$worker = {
+    param($a)
+
+    $text = @"
+first
+
+second
+"@
+    $a + $text.Length
+}
+try {
+    $null = & $worker 5
+
+    $info.Ok = $true
+} catch { $info.Ok = $false }
+if ($info.Script) {
+    $folder = Split-Path -Parent $info.Script
+    $acl = Get-Acl -LiteralPath $folder
+    $info.Protected = $acl.AreAccessRulesProtected
+    $info.Sids = @($acl.Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } | Sort-Object -Unique)
+    $info.Folder = Split-Path -Leaf $folder
+}
+[Console]::Out.WriteLine(($info | ConvertTo-Json -Compress))
+exit 3
+'@
+        $global:PraGate.L330DModes = New-Object 'Collections.Generic.List[string]'
+        $script:NewContext = {
+            param([string]$Start = 'Auto')
+            $exo = @{ DisableWAM = $false }
+            if ($Start) { $exo.ChildStart = $Start }
+            @{ Config = @{ Cloud = @{ TenantId = ''; AppId = ''; CertificateThumbprint = ''; Organization = '' }; Exo = $exo }; TimeoutMinutes = 1; StepIndex = 0; StepTotal = 1; Issues = (New-Object 'Collections.Generic.List[object]'); Warnings = 0; LogFile = ''; Action = 'Recover'; CurrentPhase = '' }
+        }
+    }
+    BeforeEach { $global:PraGate.L330DModes.Clear() }
+    AfterAll { $global:PraGate.Remove('L330DModes') }
+    It 'allows the second start only for the first start through the standard input, only when the child never ran its script, never after the child connected and never after a timeout' -ForEach @(
+        @{ Mode = 'Stdin'; Attempt = 0; Attempts = 2; Started = $false; Connected = $false; TimedOut = $false; Expect = $true }
+        @{ Mode = 'STDIN'; Attempt = 0; Attempts = 2; Started = $false; Connected = $false; TimedOut = $false; Expect = $true }
+        @{ Mode = 'Stdin'; Attempt = 0; Attempts = 2; Started = $false; Connected = $true; TimedOut = $false; Expect = $false }
+        @{ Mode = 'Stdin'; Attempt = 0; Attempts = 2; Started = $false; Connected = $false; TimedOut = $true; Expect = $false }
+        @{ Mode = 'Stdin'; Attempt = 0; Attempts = 1; Started = $false; Connected = $false; TimedOut = $false; Expect = $false }
+        @{ Mode = 'Stdin'; Attempt = 0; Attempts = 2; Started = $true; Connected = $false; TimedOut = $false; Expect = $false }
+        @{ Mode = 'Stdin'; Attempt = 0; Attempts = 2; Started = $true; Connected = $true; TimedOut = $true; Expect = $false }
+        @{ Mode = 'File'; Attempt = 1; Attempts = 2; Started = $false; Connected = $false; TimedOut = $false; Expect = $false }
+        @{ Mode = 'File'; Attempt = 0; Attempts = 1; Started = $false; Connected = $false; TimedOut = $false; Expect = $false }
+    ) {
+        . ([scriptblock]::Create($script:ExoFunctions))
+        Test-PraExoChildFallback -Mode $Mode -Attempt $Attempt -Attempts $Attempts -Started $Started -Connected $Connected -TimedOut $TimedOut | Should -Be $Expect
+    }
+    It 'runs a multi-line script with a here-string, blank lines and a try block from the standard input: no script file, the exit code and the one JSON line come back' {
+        . ([scriptblock]::Create($script:ExoFunctions))
+        $id = [guid]::NewGuid().ToString('N')
+        $run = Invoke-PraExoChild -Mode Stdin -Child $script:Child -Id $id -TimeoutMilliseconds 120000 -ProgressPath ''
+        $run.ExitCode | Should -Be 3
+        $run.TimedOut | Should -BeFalse
+        $run.Err | Should -BeExactly ''
+        $info = $run.Out | ConvertFrom-Json -DateKind String
+        $info.Ok | Should -BeTrue
+        $info.Script | Should -BeExactly '' -Because 'the script is not a file'
+        @(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Filter ('praexo_' + $id + '*') -Force -ErrorAction SilentlyContinue).Count | Should -Be 0
+    }
+    It 'runs the same script from a private folder of the run when it is asked for, and deletes the folder at the end' {
+        . ([scriptblock]::Create($script:ExoFunctions))
+        $id = [guid]::NewGuid().ToString('N')
+        $run = Invoke-PraExoChild -Mode File -Child $script:Child -Id $id -TimeoutMilliseconds 120000 -ProgressPath ''
+        $run.ExitCode | Should -Be 3
+        $info = $run.Out | ConvertFrom-Json -DateKind String
+        $info.Ok | Should -BeTrue
+        $info.Script | Should -BeLike '*\child.ps1'
+        $info.Folder | Should -BeExactly ('praexo_' + $id)
+        $info.Protected | Should -BeTrue
+        foreach ($sid in 'S-1-1-0', 'S-1-5-11', 'S-1-5-32-545') { @($info.Sids) | Should -Not -Contain $sid }
+        Test-Path -LiteralPath (Join-Path ([IO.Path]::GetTempPath()) ('praexo_' + $id)) | Should -BeFalse
+    }
+    It 'refuses a folder of that name that already exists, uses nothing in it and deletes nothing in it, and a file of that name is refused too' {
+        . ([scriptblock]::Create($script:ExoFunctions))
+        $id = [guid]::NewGuid().ToString('N')
+        $existing = Join-Path ([IO.Path]::GetTempPath()) ('praexo_' + $id)
+        $null = New-Item -ItemType Directory -Path $existing -Force
+        [IO.File]::WriteAllText((Join-Path $existing 'planted.txt'), 'x')
+        $acl = Get-Acl -LiteralPath $existing
+        try {
+            { Invoke-PraExoChild -Mode File -Child 'exit 0' -Id $id -TimeoutMilliseconds 120000 -ProgressPath '' } | Should -Throw '*already exists*This run did not create it*Remove-Item -LiteralPath*'
+            Test-Path -LiteralPath (Join-Path $existing 'planted.txt') | Should -BeTrue -Because 'the folder is not deleted'
+            Test-Path -LiteralPath (Join-Path $existing 'child.ps1') | Should -BeFalse -Because 'no script is written into it'
+            (Get-Acl -LiteralPath $existing).AreAccessRulesProtected | Should -Be $acl.AreAccessRulesProtected -Because 'its ACL is not changed'
+            Remove-Item -LiteralPath $existing -Recurse -Force
+            $asFile = Join-Path ([IO.Path]::GetTempPath()) ('praexo_' + ($id.Substring(1) + 'a'))
+            [IO.File]::WriteAllText($asFile, 'x')
+            try { { Invoke-PraExoChild -Mode File -Child 'exit 0' -Id ($id.Substring(1) + 'a') -TimeoutMilliseconds 120000 -ProgressPath '' } | Should -Throw '*already exists*' }
+            finally { Remove-Item -LiteralPath $asFile -Force -ErrorAction SilentlyContinue }
+        }
+        finally { Remove-Item -LiteralPath $existing -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    It 'writes one Detail line, and nothing else, when the folder of the script file cannot be deleted: no error, no warning, no issue' {
+        . ([scriptblock]::Create($script:ExoFunctions))
+        $folder = Join-Path ([IO.Path]::GetTempPath()) ('praexo_' + [guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $folder -Force
+        $log = Join-Path $global:PraGate.Root ('exo-folder-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.log')
+        $context = & $script:NewContext 'Auto'
+        $context.LogFile = $log
+        $held = [IO.File]::Open((Join-Path $folder 'child.ps1'), [IO.FileMode]::Create, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        try {
+            { Remove-PraExoChildFolder -Path $folder -Context $context } | Should -Not -Throw
+            Remove-PraExoChildFolder -Path $folder
+            @([IO.File]::ReadAllLines($log)).Count | Should -Be 1
+            [IO.File]::ReadAllText($log) | Should -Match '\[DETAIL\] The temporary folder of the Exchange Online child process was not deleted \(\w+\)\. Delete it when no program uses it: Remove-Item -LiteralPath'
+            $context.Warnings | Should -Be 0
+            $context.Issues.Count | Should -Be 0
+        }
+        finally { $held.Dispose(); Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue }
+        Remove-PraExoChildFolder -Path $folder -Context $context
+        Remove-PraExoChildFolder -Path '' -Context $context
+        @([IO.File]::ReadAllLines($log)).Count | Should -Be 1 -Because 'a folder that is gone, or no folder, says nothing'
+    }
+    It 'reports a child that stops at once as an exit code, not as an exception, so that the caller can decide' {
+        . ([scriptblock]::Create($script:ExoFunctions))
+        $run = Invoke-PraExoChild -Mode Stdin -Child 'exit 1' -Id ([guid]::NewGuid().ToString('N')) -TimeoutMilliseconds 120000 -ProgressPath ''
+        $run.ExitCode | Should -Be 1
+    }
+    It 'uses no execution policy parameter and no script file on the standard input path, and the Bypass path only for the file' {
+        $match = [regex]::Match($script:StartText, "(?s)if \(Test-PraOrdinalIgnoreCaseEqual \`$Mode 'Stdin'\) \{ \`$si\.Arguments = '([^']*)'")
+        $match.Success | Should -BeTrue
+        $match.Groups[1].Value | Should -BeExactly '-NoLogo -NoProfile -NonInteractive -Command -'
+        $match.Groups[1].Value | Should -Not -Match '(?i)ExecutionPolicy|-File'
+        ([regex]::Matches($script:StartText, '-NonInteractive -ExecutionPolicy Bypass -File')).Count | Should -Be 1
+    }
+    It 'starts once through the standard input and once more from the file, with ONE warning that names the reason, when the child did not connect (Exo.ChildStart <Start>)' -ForEach @(
+        @{ Start = 'Auto' }
+        @{ Start = 'aUTO' }
+        @{ Start = '' }
+    ) {
+        . ([scriptblock]::Create($script:ExoFunctions))
+        $script:PraExoWorker = { 'worker' }
+        Mock Invoke-PraExoChild {
+            $global:PraGate.L330DModes.Add($Mode)
+            if ($Mode -ceq 'Stdin') { return [pscustomobject]@{ Out = ''; Err = 'cannot run'; ExitCode = 1; TimedOut = $false } }
+            [pscustomobject]@{ Out = ('{"Protocol":1,"Id":"' + $Id + '","Ok":true,"Data":{"Probe":"ok"},"Error":""}'); Err = ''; ExitCode = 0; TimedOut = $false }
+        }
+        $context = & $script:NewContext $Start
+        $data = Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null
+        $data.Probe | Should -BeExactly 'ok'
+        ($global:PraGate.L330DModes -join ',') | Should -BeExactly 'Stdin,File'
+        $context.Warnings | Should -Be 1
+        $context.WarningList[0].Message | Should -BeLike '*did not run from its standard input (exit code 1)*AllSigned*Constrained Language*temporary script file*private folder*nothing was sent to Exchange Online*'
+    }
+    It 'starts the second time when the first start throws, and says so once' {
+        . ([scriptblock]::Create($script:ExoFunctions))
+        $script:PraExoWorker = { 'worker' }
+        Mock Invoke-PraExoChild {
+            $global:PraGate.L330DModes.Add($Mode)
+            if ($Mode -ceq 'Stdin') { throw [InvalidOperationException]::new('no start') }
+            [pscustomobject]@{ Out = ('{"Protocol":1,"Id":"' + $Id + '","Ok":true,"Data":{"Probe":"ok"},"Error":""}'); Err = ''; ExitCode = 0; TimedOut = $false }
+        }
+        $context = & $script:NewContext 'Auto'
+        (Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null).Probe | Should -BeExactly 'ok'
+        ($global:PraGate.L330DModes -join ',') | Should -BeExactly 'Stdin,File'
+        $context.WarningList[0].Message | Should -BeLike '*(InvalidOperationException)*'
+    }
+    It 'never starts the second time after the child connected: the child that stopped after its sign-in is an error, started once, without a warning' {
+        . ([scriptblock]::Create($script:ExoFunctions))
+        $script:PraExoWorker = { 'worker' }
+        Mock Invoke-PraExoChild {
+            $global:PraGate.L330DModes.Add($Mode)
+            [IO.File]::WriteAllText((Join-Path ([IO.Path]::GetTempPath()) ('praexo_' + $Id + '.connected')), '1')
+            [pscustomobject]@{ Out = ''; Err = 'The sign-out failed.'; ExitCode = 1; TimedOut = $false }
+        }
+        $context = & $script:NewContext 'Auto'
+        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*Exchange Online child process code=1*'
+        ($global:PraGate.L330DModes -join ',') | Should -BeExactly 'Stdin'
+        $context.Warnings | Should -Be 0
+        @(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Filter 'praexo_*.connected' -Force -ErrorAction SilentlyContinue).Count | Should -Be 0 -Because 'the marker is removed at the end'
+    }
+    It 'starts the child once and says nothing about the execution policy when the child ran its script and failed before it connected (sign-in or module failure): the failure is reported once' {
+        . ([scriptblock]::Create($script:ExoFunctions))
+        $script:PraExoWorker = { 'worker' }
+        Mock Invoke-PraExoChild {
+            $global:PraGate.L330DModes.Add($Mode)
+            [IO.File]::WriteAllText((Join-Path ([IO.Path]::GetTempPath()) ('praexo_' + $Id + '.started')), '1')
+            [pscustomobject]@{ Out = ''; Err = 'AADSTS700027: the certificate was refused.'; ExitCode = 1; TimedOut = $false }
+        }
+        $context = & $script:NewContext 'Auto'
+        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*child process code=1*AADSTS700027*'
+        ($global:PraGate.L330DModes -join ',') | Should -BeExactly 'Stdin'
+        $context.Warnings | Should -Be 0
+        @(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Filter 'praexo_*.started' -Force -ErrorAction SilentlyContinue).Count | Should -Be 0 -Because 'the marker is removed at the end'
+    }
+    It 'writes the start marker as the first statement of the child, before any module is loaded, with the path of this run, and removes it at the end' {
+        $child = [regex]::Match($script:StartText, "(?s)\`$child = @'\r?\n(.*?)\r?\n'@").Groups[1].Value
+        $child | Should -Not -BeNullOrEmpty
+        ($child -split "`r?`n")[0] | Should -BeExactly "[IO.File]::WriteAllText('__STARTED__','1')"
+        $child.IndexOf('__STARTED__', [StringComparison]::Ordinal) | Should -BeLessThan $child.IndexOf('Import-Module', [StringComparison]::Ordinal)
+        $script:StartText | Should -Match '\$child = \$child\.Replace\(''__STARTED__'',\$startedPath\.Replace\("''","''''"\)\)'
+        $script:StartText | Should -Match "foreach \(\`$leftover in @\(\`$progressPath,\`$connectedPath,\`$startedPath\)\)"
+    }
+    It 'runs a real child that cannot load the Exchange Online module: one start, the marker written by the child itself, the failure reported once, no warning and no second child' {
+        $counted = $script:ExoFunctions.Replace("`$exe = Join-Path `$PSHOME 'pwsh.exe'", "`$global:PraGate.L330DRuns++; `$exe = Join-Path `$PSHOME 'pwsh.exe'")
+        $counted | Should -Not -BeExactly $script:ExoFunctions
+        . ([scriptblock]::Create($counted))
+        $script:PraExoWorker = { 'worker' }
+        $empty = Join-Path ([IO.Path]::GetTempPath()) ('praexo-empty-' + [guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $empty -Force
+        $before = $env:PSModulePath
+        $global:PraGate.L330DRuns = 0
+        try {
+            $env:PSModulePath = $empty
+            $context = & $script:NewContext 'Auto'
+            $message = $null
+            try { $null = Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } catch { $message = $_.Exception.Message }
+            $message | Should -BeLike '*Exchange Online child process code=1*'
+            $global:PraGate.L330DRuns | Should -Be 1
+            $context.Warnings | Should -Be 0
+            @(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Filter 'praexo_*.started' -Force -ErrorAction SilentlyContinue).Count | Should -Be 0
+        }
+        finally { $env:PSModulePath = $before; Remove-Item -LiteralPath $empty -Recurse -Force -ErrorAction SilentlyContinue; $global:PraGate.Remove('L330DRuns') }
+    }
+    It 'never starts the second time after a timeout, the state of a write being unknown' {
+        . ([scriptblock]::Create($script:ExoFunctions))
+        $script:PraExoWorker = { 'worker' }
+        Mock Invoke-PraExoChild { $global:PraGate.L330DModes.Add($Mode); [pscustomobject]@{ Out = ''; Err = ''; ExitCode = 0; TimedOut = $true } }
+        $context = & $script:NewContext 'Auto'
+        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*Exchange Online timeout; write state unknown*'
+        ($global:PraGate.L330DModes -join ',') | Should -BeExactly 'Stdin'
+    }
+    It 'follows Exo.ChildStart in any letter case: Stdin alone, File alone, and no second start after a failure of the only start (<Start>: <Expected>)' -ForEach @(
+        @{ Start = 'stdin'; Expected = 'Stdin' }
+        @{ Start = 'STDIN'; Expected = 'Stdin' }
+        @{ Start = 'file'; Expected = 'File' }
+        @{ Start = 'FILE'; Expected = 'File' }
+    ) {
+        . ([scriptblock]::Create($script:ExoFunctions))
+        $script:PraExoWorker = { 'worker' }
+        Mock Invoke-PraExoChild { $global:PraGate.L330DModes.Add($Mode); [pscustomobject]@{ Out = ''; Err = 'failed'; ExitCode = 1; TimedOut = $false } }
+        $context = & $script:NewContext $Start
+        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*child process code=1*'
+        ($global:PraGate.L330DModes -join ',') | Should -BeExactly $Expected
+        $context.Warnings | Should -Be 0
     }
 }

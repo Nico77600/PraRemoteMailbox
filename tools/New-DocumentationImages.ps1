@@ -31,9 +31,9 @@
 .NOTES
     Author  : Nicolas Fabert
     Version : 3.2.0
-    Part of : PRA Remote Mailbox (repository tool, not in the package). Needs PowerShell 7.5+, Microsoft Edge, Windows (WPF).
+    Part of : PRA Remote Mailbox (repository tool, not in the package). Needs PowerShell 7.6, Microsoft Edge, Windows (WPF).
 #>
-#Requires -Version 7.5
+#Requires -Version 7.6
 [CmdletBinding()]
 param(
     [string]$OutputFolder,

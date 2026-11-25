@@ -16,7 +16,7 @@
     Author : Nicolas Fabert
     Version: 3.2.0
 #>
-#Requires -Version 7.5
+#Requires -Version 7.6
 
 $global:PraIntegrity = @{
     Signer = '0F28E442889F17B5F4D251E8F96E7CC6E2C9C6D6'

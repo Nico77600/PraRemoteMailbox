@@ -4,7 +4,7 @@ subtitle: Administrator guide
 version: 3.2.0
 author: Nicolas Fabert
 updated: 2026-11-22
-runtime: PowerShell 7.5+ (engine and window)
+runtime: PowerShell 7.6 (engine and window)
 safety: Backup before every change
 ---
 
@@ -35,7 +35,7 @@ terminal | How it is used | One script, one configuration file, one short **batc
 ## Quick start
 
 ```steps
-Check the prerequisites | **PowerShell 7.5+** (`pwsh`), RSAT `ActiveDirectory`, `ExchangeOnlineManagement` 3.10.1+, `Microsoft.Graph.Authentication` and `Microsoft.Graph.Users` 2.41.1+ (one same version for both), installed for PowerShell 7 (chapter 4).
+Check the prerequisites | **PowerShell 7.6** (`pwsh`), RSAT `ActiveDirectory`, `ExchangeOnlineManagement` 3.10.1+, `Microsoft.Graph.Authentication` and `Microsoft.Graph.Users` 2.41.1+ (one same version for both), installed for PowerShell 7 (chapter 4).
 Edit the configuration | `config\PraRemoteMailbox.config.psd1`: scope, licence group, routing domain, Entra Connect server, tenant (chapter 6).
 Preview | `.\Invoke-PraRemoteMailbox.ps1 -Action Convert` — targets and planned AD changes, **nothing is written**.
 Apply | `.\Invoke-PraRemoteMailbox.ps1 -Action Convert -Mode Apply` — one confirmation, then backup, AD, sync, Exchange Online.
@@ -53,7 +53,7 @@ It starts no operation automatically. Version **3.0.0** has offline validation o
 live-tenant campaign has been performed for this version (the list to replay is in [annex B](#annex-b--lab-test-campaign-2026-09-30)).
 
 > [!IMPORTANT]
-> **Breaking in 3.0.0: PowerShell 7.5 or later is required.** Windows PowerShell 5.1 (`powershell.exe`) is refused by `#Requires` before any code runs, and so is PowerShell 7.4 (the tool reads JSON dates as text with `ConvertFrom-Json -DateKind`, new in 7.5). The **2.2.x releases remain the Windows PowerShell 5.1 version**: keep them for a server that cannot have PowerShell 7. **Backups, proofs and Finalize packages written by 2.x restore unchanged with 3.0.0** (same formats, [annex D](#annex-d--file-formats)), and the files written by 3.0.0 stay readable by 2.2.x.
+> **PowerShell 7.6 is required.** PowerShell 7.6 LTS is the only supported PowerShell 7 line. Windows PowerShell 5.1 (`powershell.exe`) and PowerShell 7.5 or earlier are refused by `#Requires` before any code runs: install PowerShell 7.6 LTS (`winget install Microsoft.PowerShell`, or the MSI from https://aka.ms/powershell, with Microsoft Update) before the upgrade. The **2.2.x releases remain the Windows PowerShell 5.1 version**: keep them for a server that cannot have PowerShell 7. **Backups, proofs and Finalize packages written by older versions are still read and restore unchanged** (same formats, [annex D](#annex-d--file-formats)), and the files written by 3.0.0 stay readable by 2.2.x.
 
 # Part I · Understand
 
@@ -248,13 +248,13 @@ check | Done | on-premises again
 <!-- icon: checklist -->
 ## 4. Prerequisites
 
-> **In short:** Install PowerShell 7.5 and three modules, then ask for the rights of the Permissions table. Nothing needs Domain Admin: the exact rights come from the code.
+> **In short:** Install PowerShell 7.6 and three modules, then ask for the rights of the Permissions table. Nothing needs Domain Admin: the exact rights come from the code.
 
 ### Server or workstation
 
 | Item | AD server (phase AD / Both) | Cloud server (phase Cloud / Both) |
 |---|---|---|
-| **PowerShell 7.5 or later**, 7.6 LTS recommended (`pwsh.exe`; Windows PowerShell 5.1 is refused; 7.5 works and is warned about at every start) | required | required |
+| **PowerShell 7.6** LTS (`pwsh.exe`; Windows PowerShell 5.1 and PowerShell 7.5 or earlier are refused before any code runs) | required | required |
 | RSAT module `ActiveDirectory` (loaded natively by PowerShell 7 on Windows 10 1809+ / Windows Server 2019+) | required | not required for phase Cloud; final AD restoration always runs separately |
 | Entra Connect | the tool runs on the Entra Connect server (module `ADSync`, loaded through the Windows PowerShell compatibility layer), **or** WinRM to `EntraConnect.Server` (the cycle then runs in the Windows PowerShell 5.1 endpoint of that server) | — |
 | `ExchangeOnlineManagement` **3.10.1** or later, installed for PowerShell 7 | phase Both | required |
@@ -264,7 +264,7 @@ check | Done | on-premises again
 The **cloud server** is not a machine hosted in the cloud: it is any Windows machine of the organisation that can reach Microsoft 365 (Exchange Online and Microsoft Graph) through the Internet, in your own server room or an administrator workstation. It needs no access to Active Directory, no RSAT and no Entra Connect. It needs the rows of the *Cloud server* column, the same signed package folder, and a configuration file with the same `Environment`.
 
 ```powershell
-# PowerShell 7.5+ (pwsh), as administrator. winget install Microsoft.PowerShell installs PowerShell 7 if needed.
+# PowerShell 7.6 (pwsh), as administrator. winget install Microsoft.PowerShell installs PowerShell 7 if needed.
 Install-WindowsFeature RSAT-AD-PowerShell                       # Windows Server (client: RSAT optional feature)
 Install-Module ExchangeOnlineManagement -MinimumVersion 3.10.1 -Scope AllUsers -Force
 Install-Module Microsoft.Graph.Authentication -MinimumVersion 2.41.1 -Scope AllUsers -Force     # one command per module: PowerShellGet refuses -MinimumVersion with several names
@@ -274,8 +274,8 @@ Install-Module Microsoft.Graph.Users -MinimumVersion 2.41.1 -Scope AllUsers -For
 > [!NOTE]
 > Run the tool in a **new** PowerShell 7 window: it refuses an Exchange Online or Microsoft Graph session that already exists in the console (it must know which session it signs out).
 
-**Window:** PowerShell 7.5+ (.NET 9+) supplies the native WPF Fluent controls; there is no other window. The window launches
-every actual operation in a fresh **PowerShell 7.5+** process (`pwsh.exe` of the window's own `$PSHOME`) on the same computer, under the
+**Window:** PowerShell 7.6 (.NET 10) supplies the native WPF Fluent controls; there is no other window. The window launches
+every actual operation in a fresh **PowerShell 7.6** process (`pwsh.exe` of the window's own `$PSHOME`) on the same computer, under the
 same Windows account; the child inherits `PSModulePath`.
 
 **Installing the modules for PowerShell 7.** `Install-Module` run in Windows PowerShell 5.1 installs under `WindowsPowerShell\Modules`, which PowerShell 7 does not search by default for modules without `Core` support. Run the `Install-Module` commands above from `pwsh`. The Windows PowerShell 5.1 copies of 2.x are not used by 3.0.0.
@@ -383,7 +383,7 @@ Certificate sign-in for unattended runs: [annex C](#annex-c--certificate-sign-in
 
 > **In short:** Copy the signed package to the server, unblock it, and put Backups on a safe disk. The package checks itself at every start.
 
-1. Install PowerShell 7.5 or later on the server (`winget install Microsoft.PowerShell`, or the MSI of the PowerShell release page), then the modules for PowerShell 7 ([chapter 4](#4-prerequisites)). Copy the package folder (`PraRemoteMailbox-3.0.0`, the signed package built by `tools\New-PraPackage.ps1`, or the extracted release ZIP) to the server, for example `D:\PRA\PraRemoteMailbox`.
+1. Install PowerShell 7.6 on the server (`winget install Microsoft.PowerShell`, or the MSI of the PowerShell release page), then the modules for PowerShell 7 ([chapter 4](#4-prerequisites)). Copy the package folder (`PraRemoteMailbox-3.0.0`, the signed package built by `tools\New-PraPackage.ps1`, or the extracted release ZIP) to the server, for example `D:\PRA\PraRemoteMailbox`.
 2. Unblock the files if they were downloaded: `Get-ChildItem D:\PRA\PraRemoteMailbox -Recurse -File -Force | Unblock-File`.
 3. Put `Backups` on a durable volume (default: `.\Backups` in the tool folder; see `Storage.BackupFolder`).
 4. Fill in the configuration ([chapter 6](#6-configuration)), then run a **Preview**: it checks the configuration, AD access and the scope without writing anything.
@@ -407,6 +407,8 @@ The installed package is verified every time it starts. `module\Test-PackageInte
 **Not** covered, on purpose: `config\PraRemoteMailbox.config.psd1` and the CSV lists you keep in `config\` (your data) and the generated `Backups\`, `logs\` and `reports\`. A signature detects a change; it does not stop the file system from being written.
 
 A reparse point on the path of the package or inside it (junction, symbolic link, mount point) is refused, because it can send the tool to another place. The decision is made on the type of the reparse point, not on its mere presence: the cloud files of OneDrive, data deduplication and the Windows Overlay Filter (compact OS) do not redirect and are accepted, an unknown type is refused, and the signed manifest still detects any change of content. A cloud file that is not downloaded and cannot be downloaded now is named as such: reconnect the computer, or install the tool outside OneDrive.
+
+**An isolated server.** On a computer that cannot build the certificate chain of the publisher (no Internet, no trusted root certificate or no revocation list, as on a server restored in a disaster), Windows reports the signature as *not trusted*. The tool then accepts the package on the conditions it checks itself, without the chain: the signature value and the digest of the text are valid, the signer is the pinned owner certificate (thumbprint above), the file ends with its signature block and holds nothing after it, and the timestamp is verified (its own signature is valid, it covers the signature value, and its time is inside the validity period of the signer certificate); the chain, read at the time of the timestamp, may only report an untrusted root, a partial chain or an unknown revocation status. One warning says so at the start. A changed file, text added after the signature block, a changed signature value, another signer, a missing or invalid timestamp, a certificate that was expired or not yet valid when it signed, and any other certificate error are refused as before. The signer certificate must also be valid on the day of the check, because the timestamping authority cannot be trusted offline: after the certificate expires, this offline acceptance stops and a release re-signed with the current certificate is needed. To remove the warning, install the publisher root certificate on that computer. If you want the strict check, add the publisher to the Trusted Publishers and use the `AllSigned` execution policy.
 
 > **Output folders.** `Storage.BackupFolder`, `Logging.Folder` and `Report.Folder` must be either a folder outside the package or, inside the package, exactly the canonical `Backups`, `logs` and `reports` folder (a sub-folder of its own canonical folder is accepted; the letter case of the name is not compared). Any other folder inside the package, such as `.\audit`, is refused with a clear message before a file is written, because the integrity check would reject the unexpected files at the next start. Choose an external path for a custom location. The test uses the physical location resolved by Windows: a `\\?\` prefix, an 8.3 name, a junction, a SUBST drive or an alias such as `C:\Documents and Settings` cannot hide the package (an accepted canonical folder is then used under its physical path), and a path whose location cannot be resolved is refused rather than assumed to be external.
 
@@ -494,7 +496,8 @@ converge is a **warning that names it**; the synchronisation still runs, and the
 | `Exo.MinModuleVersion` | Oldest `ExchangeOnlineManagement` accepted (default `3.10.1`, which is also the lowest value used: a lower setting is raised to it). With an older module the tool stops before any change and gives the `Install-Module` command; `Exo.UseSubprocess` is the only way to the child process. The Microsoft Graph minimum (`2.41.1`, one same version for `Authentication` and `Users`) is fixed in the tool. |
 | `Exo.DisableWAM` | `$false` (default): interactive sign-in through the Windows broker (WAM). `$true`: browser sign-in instead. See [chapter 8](#8-everyday-use), *Cloud sign-in from the window*. |
 | `Exo.GrantVerifyAttempts`, `GrantVerifyDelaySeconds` | After **one** grant, re-read up to N times (never granted twice). |
-| `Exo.UseSubprocess` | Run every Exchange Online call in a child PowerShell 7 process (certificate only; automatic with a module older than `MinModuleVersion`). |
+| `Exo.UseSubprocess` | Run every Exchange Online call in a child PowerShell 7 process (certificate only; automatic with a module older than `MinModuleVersion`). The log and the run settings say whether it is on. |
+| `Exo.ChildStart` | How that child gets its script. `Auto` (default): through its standard input, so that there is no script file and no `-ExecutionPolicy Bypass` on its command line; if the child never ran its script that way (the execution policy is AllSigned, or PowerShell runs in Constrained Language mode: the child writes a start marker as its first statement, and none was found) one warning says why and it is started once more from a temporary script file in a private folder of the run, which is deleted at the end. A child that ran and failed, for example at the sign-in or while loading the module, is reported once, with no second start. A folder of that name that already exists was not made by the run and is refused. `Stdin`: standard input only, no second start. `File`: the temporary script file only. Any letter case. The second start never happens after the child has signed in to Exchange Online, so no write is ever repeated. Used only with `Exo.UseSubprocess`. |
 | `Polling.IntervalMinutes`, `TimeoutMinutes` | How often (default 1 minute) and how long (default 60) the cloud part waits (15 to 60 minutes is common after a sync). |
 
 ### Retention
@@ -539,6 +542,19 @@ converge is a **warning that names it**; the synchronisation still runs, and the
 | `Storage.ForbiddenBackupRoots` | Volumes where a backup is refused (temporary disks). |
 | `Logging.Folder`, `Report.Folder`, `Report.Enabled` | One log + one transcript per run; CSV + HTML report per run. Inside the package only `.\logs` and `.\reports` are accepted; use an external path for another location. |
 | `Execution.Phase` | Default of `-Phase`: `Both` on one server; `AD` or `Cloud` on the servers of a two-server setup. |
+
+### Records of a run (optional)
+
+Every key below is optional: a configuration without them behaves as before, and every one of them is off, or harmless, by default.
+
+| Setting | Meaning |
+|---|---|
+| `Logging.WindowsEvents` | `Auto` (default): one event in the Windows *Application* log, source `PraRemoteMailbox`, when an Apply starts, when it ends or fails, and for each safety override of the run ([Windows events](#windows-events)). The source is registered once, when the tool runs as administrator. Without the source and without administrator rights the run says so in one warning and goes on without events. `Off`: no event and no warning. Any letter case. |
+| `Logging.JournalChain` | `$true`: each new line of the batch journal also carries the SHA-256 of the line before it (`Prev`, `START` for the first line), so that a line that was edited, cut or removed shows when the journal is read. The chain detects accidental or casual edits only: anyone who can write to the journal can compute the whole chain again, and the removal of the last line is not seen, so protect the folder (see *Protection of the folders*) and compare the journal with the audit logs of Active Directory and Exchange Online. `$false` (default): no chain. A journal that already carries the chain keeps it whatever this setting says later, so that a run with the setting off, or turned off from the console, does not break it. A journal without a chain, such as every journal written by an older version, is read as before. A line cut by a crash or a power loss, after which the next line carries on the chain, is reported as a cut line (one warning), not as a broken chain. |
+| `Logging.RequireJournalChain` | `$true`: a Recover (Preview and Apply) stops, before anything is written, when the chain of the batch journal is broken. `$false` (default): one warning names the lines. A journal without a chain never stops a Recover, and neither does a line cut by a crash alone. |
+| `Logging.TimestampOffset` | `$true`: each line of the text log carries the UTC offset of its local time, for example `2026-01-31 14:05:09.123+01:00 [INFO  ] ...`. `$false` (default): the line format is unchanged. |
+
+**The journal.** Each line of `Journal-<batch>.jsonl` names the account that wrote it (`Account`, the SID, never the name), the computer (`Computer`), the process (`ProcessId`) and the run (`RunId`), besides the time, the object, the operation and the status. Older lines have no such fields.
 
 ### Protection of the folders (optional)
 
@@ -640,7 +656,7 @@ pwsh -STA -File .\Invoke-PraRemoteMailbox.ps1 -Gui -ConfigPath .\config\PraRemot
 
 The console is a guided path of five pages, made for an operator under pressure: **Setup, Task, Verify, Run, Next steps**.
 Opening it, reloading the configuration or picking a batch never connects to Active Directory or Microsoft 365; the engine does that, in its
-own PowerShell 7.5+ process, when you click **Preview** or **Run**. The language of the console is English.
+own PowerShell 7.6 process, when you click **Preview** or **Run**. The language of the console is English.
 
 | Page | What it shows | What it asks |
 |---|---|---|
@@ -708,7 +724,7 @@ configuration file, and the equivalent command line.
 
 #### Cloud sign-in from the window (WAM) and the child console
 
-Each operation runs in its own PowerShell 7.5+ **child process**, started by the window. The child is
+Each operation runs in its own PowerShell 7.6 **child process**, started by the window. The child is
 the same engine as the command line; the window only reads its event file, its output and its exit code. Two
 choices matter for the interactive Microsoft 365 sign-in (`Connect-ExchangeOnline`, `Connect-MgGraph`):
 
@@ -932,6 +948,21 @@ The batch, its backup and its proof are checked in full; the Entra Connect check
 
 **A Convert batch that a Recover rolled back, or started to roll back, cannot be resumed** (`-Phase AD -Batch` and the cloud phase refuse it: "Convert batch X cannot be resumed: Recover batch Y already rolled back objects of it"). A Recover that stopped before its proof counts too: its journal tells which objects it had started on; a journal that is missing counts for every object. On two servers the cloud server learns of the Recover only when the Recover package has been imported there: until then it cannot refuse.
 
+### Windows events
+
+An Apply writes **one event when it starts, one when it ends or fails, and one for each safety override** in the Windows *Application* log, source `PraRemoteMailbox` (`Logging.WindowsEvents`, [chapter 6](#records-of-a-run-optional)). Never one per object. A Preview and a Check write none. The text is English, made of `Key=Value` lines, and does not depend on the language of Windows: find the events by their number. They hold identifiers and counts only (run ID, batch ID, SID of the account, counts), never the name of a person, a mailbox or an object.
+
+| Event ID | Level | When | Fields |
+|---|---|---|---|
+| 4100 | Information | An Apply starts (after its confirmation, or at once with `-Force`); the events 4200 of the overrides of the run follow it, and none is written for an Apply that is not confirmed | `Run`, `Action`, `Phase`, `Batch`, `Account`, `Version`, `Overrides` |
+| 4101 | Information | An Apply ends (exit code 0 or 2) | the same, and `Status`, `ExitCode`, `Success`, `Error`, `Pending`, `Skipped`, `Warnings`, `Overrides` |
+| 4102 | Error | An Apply fails (exit code 1), or stops after its start before its end could be written | the same as 4101, and `FirstErrorSource` and `Issues` (the number of errors) |
+| 4200 | Warning | A safety override is used: `AcceptRetentionRisk`, `IgnoreProof`, `Force`, `IdentityCheckOff`, `RetentionCheckOff` or `Off:<setting>` (a protection of the configuration turned off for this run from the console) | `Override`, `Count` (objects concerned, 0 when not counted), `Origin` (`command line`, `console` or `file`) |
+
+The same overrides are in the log, in the summary and in the report (*Run settings changed*), and the run settings of the report name the settings that steer a privileged action: the identity check, the permission source, the age limit of a retention proof, whether the retention policy is named, whether the Exchange Online child process is on, and whether the confirmation was skipped.
+
+The source is registered the first time an Apply runs as administrator. On a server where nobody runs the tool as administrator, register it once from a window opened as administrator: `[System.Diagnostics.EventLog]::CreateEventSource('PraRemoteMailbox', 'Application')`. An event that cannot be written is one line in the log (level DETAIL) and nothing else: it never changes the result, the exit code or the errors of the run, and it is written after the log and journal lines, never before a write.
+
 <!-- icon: chart -->
 ## 9. Reading the results
 
@@ -941,7 +972,7 @@ The batch, its backup and its proof are checked in full; the Entra Connect check
 
 ![HTML report of one run (synthetic example data)](images/report-phase-light.png)
 
-One page per run in `reports\`: tiles with the counters (including **Warnings**), the next step, the warnings of the run, one row per object, and the run errors. It is self-contained (no external resource, no network, no telemetry).
+One page per run in `reports\`: tiles with the counters (including **Warnings**), the next step, the warnings of the run, one row per object, and the run errors. It is self-contained (no external resource, no network, no telemetry), and its own Content-Security-Policy forbids everything but its own inline script and style (default-src 'none'; the scripts and the style are named by their SHA-256), so that the page cannot load or send anything even if a text of the run held markup. It opens from a file (`file://`) in Microsoft Edge or Google Chrome as before.
 
 The rows are stored in the page as compressed chunks of 20,000 rows (gzip, then base64: compression, **not** encryption; protect the file like the CSV). When the page opens it decodes **all** chunks at once (eager, not lazy; about 0.3 s for 50,000 rows on the test PC), then shows only the rows in view: the *Summary* grid (the eight columns above) and the *All 22 fields* grid never hold more than 200 data rows in the page, whatever the number of rows. Scroll, or use the keyboard (arrows, Page Up/Down, Home/End, Enter for all the fields of a row). Filters (status, type, action, six yes/no flags, ten text fields and a search over the 22 fields) combine with AND, always inspect every row and show the filtered counts; **Reset filters** clears them. **Export filtered CSV** writes every matching row with the 22 fields (semicolon, UTF-8 with BOM, every field quoted, a cell starting with `=`, `+`, `-` or `@` gets a leading `'`). The CSV written next to the report is unchanged and has the raw values. Warnings and run errors are listed 100 per page with their own filter; none is dropped.
 
@@ -1001,9 +1032,13 @@ Before anything is written, the log header records the version and the path of P
 
 | Warning | What it says and what to do |
 |---|---|
-| `PowerShell … is older than 7.6 LTS` | 7.6 LTS is recommended and 7.5 is out of support: install PowerShell 7.6 LTS (MSI, with Microsoft Update). The floor of the tool stays 7.5. |
-| `ExchangeOnlineManagement … is not supported by Microsoft on PowerShell …` | Microsoft documents the module from version 3.10 for PowerShell 7.6: upgrade PowerShell. It is only said when the run uses the cloud part. |
 | `PowerShell … is older than …, the first … release with a published security fix` | Update PowerShell. |
+| `Package integrity: the certificate chain of the publisher cannot be built on this computer` | An isolated server: the package starts on the signature, the pinned signer and the timestamp, see *Package integrity*. |
+| `No Windows event is written in this run: the event source PraRemoteMailbox is not registered` | Nobody ran the tool as administrator on this computer yet. Register the source once (command in *Windows events*) or set `Logging.WindowsEvents` to `Off`. The run goes on. |
+| `The journal … ends a write that was cut at line …` | A crash or a power loss cut a line while it was written, and the next line carries on the chain. Nothing is blocked, not even with `Logging.RequireJournalChain`. If no run was interrupted, compare the journal with the audit logs. |
+| `The chain of the journal … is broken at line …` | The optional journal chain (`Logging.JournalChain`) finds a line that was edited, cut or removed, or that another program wrote. The journal is read as it is; compare it with the audit logs. `Logging.RequireJournalChain` makes a Recover stop instead. |
+| `The Exchange Online child process did not run from its standard input` | With `Exo.UseSubprocess`: the child never ran its script (no start marker): the execution policy is AllSigned or PowerShell is in Constrained Language mode. The child is started once more from a temporary script file in a private folder; nothing was sent to Exchange Online by the first start. |
+| `Cloud.IdentityCheck = Off` | The Entra ID accounts are found by UPN only. Recorded as a safety override (event 4200). |
 | `Folder permissions: …` | See *Protection of the folders*. |
 | `-Verbose or -Debug is on` | The transcript and the log record the output of the Microsoft modules: do not share them without reading them. |
 | `This run is started as SYSTEM` | See [chapter 7](#7-unattended-execution). |
@@ -1152,7 +1187,7 @@ The run state is one hashtable, the **context** (`$context`), created by the ent
 | File | Content |
 |---|---|
 | `Invoke-PraRemoteMailbox.ps1` | Parameters, context, the four actions step by step, batch resolution (`Get-PraBatchFile`), one confirmation (`Confirm-PraApply`), Finalize package (`Save-PraFinalizePackage`, `Get-PraFinalizeInput`), the transfer package at each handover (`Publish-PraTransferPackage`) and its import by `-Batch <zip>` (`Resolve-PraTransferPackagePath`), the plan of steps, next-step hints. |
-| `PraRemoteMailbox.psd1`, `PraRemoteMailbox.psm1` | Module manifest (`ModuleVersion`, `GUID`, `PowerShellVersion 7.5`, explicit `FunctionsToExport`, no wildcard) and root module (package check, then `PRA.Common` and `PRA.Directory`). `PRA.Cloud` stays on demand (Graph before Exchange Online in the dedicated process) and `PRA.Gui` is for `-Gui` only. |
+| `PraRemoteMailbox.psd1`, `PraRemoteMailbox.psm1` | Module manifest (`ModuleVersion`, `GUID`, `PowerShellVersion 7.6`, explicit `FunctionsToExport`, no wildcard) and root module (package check, then `PRA.Common` and `PRA.Directory`). `PRA.Cloud` stays on demand (Graph before Exchange Online in the dedicated process) and `PRA.Gui` is for `-Gui` only. |
 | `module\PRA.Common.psm1` | 1 console theme · 2 console and log (`Write-PraBanner/Step/Item/Log/Summary`) · 3 configuration (`Import-PraConfiguration`, defaults = list of valid keys; `New-PraEffectiveConfiguration` writes the effective copy of one run) · 4 audit (log + transcript) · 5 results (`Get-PraOutcome`, CSV/HTML, `Complete-PraRun`) · transfer packages (`New-`, `Get-` and `Import-PraTransferPackage`: ZIP, manifest, verification before any write) · events (`Write-PraEvent`, `Write-PraProgress`). |
 | `module\PRA.Directory.psm1` | 1 receipts and files · 2 directory reads (`Get-PraTarget`, `Get-PraUser`) · 3 attribute states and before/after display · 4 shared permissions from AD · 5 plans (`New-PraPlan`) · 6 backups and proofs · 7 writes (`Invoke-PraAdBatch`) · 8 Entra Connect (`Invoke-PraSync`). |
 | `module\PRA.Backup.psm1` | Data-only CLIXML codec (write, stream-validate). |
@@ -1207,7 +1242,7 @@ Texts and icons: `PRA.Common.psm1`, region 1-2. The HTML report: `templates\Repo
 | App-only Exchange Online sessions report the organisation domain as `TenantID` | the session guard accepts `Cloud.Organization` + `AppId` |
 | `Import-Module ActiveDirectory` creates an `AD:` drive on a default DC | `$env:ADPS_LoadDefaultDrive = 0` before the import |
 | Files without BOM are read as ANSI by Windows PowerShell 5.1 (the BOM also makes an accidental run under 5.1 stop at `#Requires` with a readable message) | every `.ps1/.psm1/.psd1` is UTF-8 **with BOM** (checked by the gate) |
-| `ConvertFrom-Json` of PowerShell 7 turns ISO 8601 strings into `[DateTime]` (`CapturedUtc`, `CreatedUtc`, `Utc`), so the byte-exact comparisons of the proofs fail | every read goes through `ConvertFrom-PraJson` (`-DateKind String`, PowerShell 7.5+); a test refuses any other `ConvertFrom-Json` in `package\` |
+| `ConvertFrom-Json` of PowerShell 7 turns ISO 8601 strings into `[DateTime]` (`CapturedUtc`, `CreatedUtc`, `Utc`), so the byte-exact comparisons of the proofs fail | every read goes through `ConvertFrom-PraJson` (`-DateKind String`, PowerShell 7.6); a test refuses any other `ConvertFrom-Json` in `package\` |
 | `[IO.Directory]::CreateDirectory(path, security)` and `GetAccessControl(path)` do not exist on .NET | `[IO.FileSystemAclExtensions]::Create` / `GetAccessControl` on a `DirectoryInfo` (the folder is still created with its private ACL) |
 | `Export-Csv -Encoding UTF8` writes no BOM in PowerShell 7 (Excel then reads the `;` CSV as ANSI) | `-Encoding utf8BOM` for the CSV report |
 | `Get-ADUser -Identity` does not search the UPN | exact, escaped LDAP filter (`Get-PraUser`) |
@@ -1388,9 +1423,9 @@ Lab fixes made before the campaign (outside the tool): domain controller `DC2` h
 <!-- icon: key -->
 ### Lab revalidation of the PowerShell 7 engine (3.0.0)
 
-3.0.0 has offline validation only (the gate, which replays the files written by the real 2.2.0 under Windows PowerShell 5.1: `tests\PraLegacyFixtures.Tests.ps1`, 23 checks on the fixtures frozen in `tests\fixtures\ps51-2.2.0`). Before any use in production, replay on the lab, with PowerShell 7.5+:
+3.0.0 has offline validation only (the gate, which replays the files written by the real 2.2.0 under Windows PowerShell 5.1: `tests\PraLegacyFixtures.Tests.ps1`, 23 checks on the fixtures frozen in `tests\fixtures\ps51-2.2.0`). Before any use in production, replay on the lab, with PowerShell 7.6:
 
-1. **Prerequisites on each lab server:** `pwsh` 7.5+, RSAT `ActiveDirectory` (`Get-Module ActiveDirectory -ListAvailable` shows `Core`), `ExchangeOnlineManagement` 3.10+ and `Microsoft.Graph` 2.x installed for PowerShell 7, the application certificate reachable.
+1. **Prerequisites on each lab server:** `pwsh` 7.6, RSAT `ActiveDirectory` (`Get-Module ActiveDirectory -ListAvailable` shows `Core`), `ExchangeOnlineManagement` 3.10+ and `Microsoft.Graph` 2.x installed for PowerShell 7, the application certificate reachable.
 2. **Restoration of a real 2.2.0 history (acceptance test of the compatibility promise):** Recover (AD phase, then cloud phase, then Finalize on two servers) of a Convert batch produced by 2.2.0 under Windows PowerShell 5.1 in the lab, and Check on that batch.
 3. Convert Preview and Apply, users and shared mailboxes (FullAccess, SendAs, SendOnBehalf); Recover; Retention / RestoreTag; Finalize.
 4. **Entra Connect:** a Delta cycle started **locally** on the Entra Connect server (`ADSync` loaded through the Windows PowerShell compatibility layer: check the `Result` and `SyncCycleInProgress` values), a cycle started **remotely** with `EntraConnect.Server` from the AD server, and `EntraConnect.Sync = $false`.
@@ -1474,7 +1509,7 @@ Every JSON has a `.sha256` file; a mismatch is refused. **Version 2.0.0 reads th
 
 > **In short:** What changed between versions and how to upgrade.
 
-**From 2.x to 3.0.0.** Install PowerShell 7.5+ and the AD, Exchange Online and Graph modules for PowerShell 7 ([chapter 4](#4-prerequisites)); replace the package folder; keep `Backups\` and the configuration file (same format; nothing to change); run the commands with `pwsh` (and change the action of scheduled tasks from `powershell.exe` to `pwsh.exe`, [chapter 7](#7-unattended-execution)). Windows PowerShell 5.1 and PowerShell 7.4 are refused before any code runs. The 2.2.x package remains the Windows PowerShell 5.1 version and is the fallback on a server that cannot have PowerShell 7; both versions read the backups of the other.
+**From 2.x to 3.0.0.** Install PowerShell 7.6 and the AD, Exchange Online and Graph modules for PowerShell 7 ([chapter 4](#4-prerequisites)); replace the package folder; keep `Backups\` and the configuration file (same format; nothing to change); run the commands with `pwsh` (and change the action of scheduled tasks from `powershell.exe` to `pwsh.exe`, [chapter 7](#7-unattended-execution)). Windows PowerShell 5.1 and PowerShell 7.5 or earlier are refused before any code runs. The 2.2.x package remains the Windows PowerShell 5.1 version and is the fallback on a server that cannot have PowerShell 7; both versions read the backups of the other.
 
 - **One source**: `$script:ToolVersion` in `module\PRA.Common.psm1`, exported as `Get-PraToolVersion`. The entry script (run context, report, audit, log), the window (title) and the package builder (`tools\New-PraPackage.ps1`, which reads that line as text) take the version from it. Nothing else in the code carries a version literal.
 - **Literals that cannot be computed** (the signature and the manifest hash the exact bytes, so a comment cannot be generated at run time). Change them together with the source, in the same commit; `tests\PraRemoteMailbox.Tests.ps1` fails if one differs:
@@ -1484,7 +1519,7 @@ Every JSON has a `.sha256` file; a mismatch is refused. **Version 2.0.0 reads th
   - `version:` in the front matter of this guide, and the generated `docs\PraRemoteMailbox-Guide.html` (rebuild it);
   - `README.md` (package and repository) and the `CHANGELOG.md` heading;
   - the repository-only headers `Version` of `tools\New-PraPackage.ps1`, `tools\Build-Documentation.ps1`, `tests\Invoke-TestGate.ps1`, `tests\IntegrityFixture.ps1`, `tests\PackageIntegrity.Tests.ps1`, `tests\PraRemoteMailbox.Tests.ps1`, `tests\PraReport.Tests.ps1`.
-- Release checklist: gate PASS · lab campaign ([annex B](#annex-b--lab-test-campaign-2026-09-30)) · `pwsh tools\New-DocumentationImages.ps1` (PowerShell 7.5+, Microsoft Edge, documentation only: every picture of the README and the guides, then the two HTML guides) · **owner signature and manifest (below)** · `tools\New-PraPackage.ps1` · git tag `vX.Y.Z`.
+- Release checklist: gate PASS · lab campaign ([annex B](#annex-b--lab-test-campaign-2026-09-30)) · `pwsh tools\New-DocumentationImages.ps1` (PowerShell 7.6, Microsoft Edge, documentation only: every picture of the README and the guides, then the two HTML guides) · **owner signature and manifest (below)** · `tools\New-PraPackage.ps1` · git tag `vX.Y.Z`.
 - **Signature and manifest after a change.** Editing a signed or hashed file invalidates its signature or hash, and the package then refuses to start (by design). The owner (1) signs, with the timestamp, every PowerShell file of the inventory (`Invoke-PraRemoteMailbox.ps1`, `PraRemoteMailbox.psd1`, `PraRemoteMailbox.psm1`, `module\PRA.Common.psm1`, `PRA.Directory.psm1`, `PRA.Backup.psm1`, `PRA.Cloud.psm1`, `PRA.Gui.psm1`, `PRA.Gui.Directory.ps1`, `Test-PackageIntegrity.ps1`); (2) regenerates `PackageIntegrity.psd1` with the SHA256 of **every** inventory file taken from the final signed bytes (the hash of a signed script includes its signature block, so it cannot be computed before signing), then signs the manifest; (3) runs the gate and `tools\New-PraPackage.ps1`. The gate and the Pester suites also pass on an unsigned working tree (the native-state tests accept the fail-closed state); `tools\New-PraPackage.ps1` and the CI *Package* stage refuse an unsigned or changed source.
 
 **From 3.1.x to 3.2.0.** The configuration file keeps working (new optional settings: `Cloud.IdentityCheck`, `Cloud.RetryBudgetObjectSeconds`, `Cloud.RetryBudgetRunMinutes`, `Retention.CheckBeforeRecover` and `Retention.ProofMaxAgeHours`). **A Recover now checks retention first** and stops when it is not covered: see the Retention section for `-AcceptRetentionRisk` and the retention proof of a two-server setup. **3.2.0 reads Microsoft Graph for every object**, shared mailboxes and runs without a licence check included, to confirm the account of the object and of each trustee: the permission `User.Read.All` (delegated, with the consent of the signing-in administrator; or application, with admin consent) must therefore be in place for every run of the cloud part, not only for the licence checks. A refusal by Graph (403, insufficient privileges) stops the object with a message that names the permission. The alternative is `Cloud.IdentityCheck = 'Off'`, which finds the accounts by UPN only and reads nothing for this purpose (a tenant whose source anchor is neither the `objectGUID` nor `ms-DS-ConsistencyGuid` needs it). Batches and backups of 3.1.x are read as before.

@@ -156,6 +156,7 @@
     Exo = @{
         MinModuleVersion        = '3.10.1'   # the module must be at least this version (the tool stops before any change otherwise)
         UseSubprocess           = $false     # $true = every Exchange Online call in a child PowerShell
+        ChildStart              = 'Auto'     # how that child gets its script: Auto = through its standard input, with the temporary file as the fallback when it cannot start; Stdin = standard input only; File = the temporary file only. Any case. Used only with UseSubprocess
         DisableWAM              = $false     # $false (default) = interactive sign-in through the Windows broker (WAM); $true = browser sign-in instead
         GrantVerifyAttempts     = 13         # re-reads after ONE grant (never retried)
         GrantVerifyDelaySeconds = 10
@@ -219,8 +220,22 @@
         BackupFolder         = '.\Backups'
         ForbiddenBackupRoots = @()           # volumes where backups are refused (e.g. temporary disks 'D:\')
     }
+    # Logging. Every key after Folder is optional and a configuration without them behaves as before.
+    #   WindowsEvents       : Auto (default) = one event in the Windows Application log (source PraRemoteMailbox) when an Apply starts, ends or fails, and one
+    #                  for each safety override of the run (-AcceptRetentionRisk, -Force, -IgnoreProof, a protection turned off). The text holds identifiers and counts
+    #                  only. The source is registered once, when the tool runs as administrator; without it, and without administrator rights, the run says so once and goes on.
+    #                  Off = no event. Any case. A failed event never changes the result of the run.
+    #   JournalChain        : $true = each new line of the batch journal also carries the SHA-256 of the line before it, so that an edited, cut or removed line is
+    #                  seen when the journal is read. It is a seal against careless changes, not against someone who recomputes it. OFF by default; a journal
+    #                  without the chain is read as before.
+    #   RequireJournalChain : $true = a Recover stops, before it writes anything, when the chain of the batch journal is broken. $false (default) = one warning.
+    #   TimestampOffset     : $true = each line of the text log carries the UTC offset of the local time (2026-01-31 14:05:09.123+01:00). OFF by default: the line format is unchanged.
     Logging = @{
-        Folder = '.\logs'                    # one log + one transcript per run
+        Folder              = '.\logs'       # one log + one transcript per run
+        WindowsEvents       = 'Auto'
+        JournalChain        = $false
+        RequireJournalChain = $false
+        TimestampOffset     = $false
     }
     Report = @{
         Enabled = $true                      # CSV + HTML report of each run

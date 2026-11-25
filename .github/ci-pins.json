@@ -11,18 +11,8 @@
       "hashSource": "https://github.com/PowerShell/PowerShell/releases/download/v7.6.10/hashes.sha256",
       "supportEnds": "2028-11-14",
       "supportSource": "https://learn.microsoft.com/powershell/scripting/install/powershell-support-lifecycle"
-    },
-    {
-      "role": "floor",
-      "line": "7.5",
-      "version": "7.5.13",
-      "dotNetRuntime": "9.0.22",
-      "sha256": "120B8F0B04F3B3F6E8C351DDBE568BF596CDCA15EEB2ECB7E724060051A36D65",
-      "source": "https://github.com/PowerShell/PowerShell/releases/tag/v7.5.13",
-      "hashSource": "https://github.com/PowerShell/PowerShell/releases/download/v7.5.13/hashes.sha256",
-      "supportEnds": "2026-11-10",
-      "supportSource": "https://learn.microsoft.com/powershell/scripting/install/powershell-support-lifecycle"
     }
+
   ],
   "signingCertificate": {
     "thumbprint": "0F28E442889F17B5F4D251E8F96E7CC6E2C9C6D6",

@@ -15,8 +15,9 @@
     columns in gzip+base64 chunks (compression is not encryption), decoded by the script at the end of this file and
     displayed through virtual grids (at most 200 data rows exist in the page at any time, whatever the row count).
     Everything else is static: edit texts, colours or layout here.
+    The Content-Security-Policy meta names the SHA-256 of each inline script and of the style element (the data blocks are not scripts). Change the text of one of them and the matching hash in the meta together.
 -->
-<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<html lang="en"><head><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-cVIb+9lyn6jz/lfcdOcQmC71jJEZDMRn/ydUbl4yxcM=' 'sha256-bNycuzvqqHNP8cYePBfN2r8VFpPqCcYQ4WNcwrJ4w6s='; style-src 'sha256-Qzg2aNknafsNwNl4PjBKV71bmz1h1//1kS1oke/28yE='; base-uri 'none'; form-action 'none'"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{TITLE}}</title>
 <script>
   (() => {

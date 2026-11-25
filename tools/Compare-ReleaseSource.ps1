@@ -1,4 +1,4 @@
-﻿#Requires -Version 7.5
+﻿#Requires -Version 7.6
 <#
 .SYNOPSIS
     Compares a release ZIP with the source tree committed in git, byte for byte, and states what that proves.

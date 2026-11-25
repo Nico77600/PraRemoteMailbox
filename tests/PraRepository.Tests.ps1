@@ -5,14 +5,14 @@
     Keeps the repository machinery honest:
       - every `uses:` of every workflow is a full commit with an exact tag in its comment;
       - the CI PowerShell, Pester and PSScriptAnalyzer are pinned with their hashes, and a package that does not match its hash stops the step;
-      - the CI runs the blocking leg on PowerShell 7.6 and one non-blocking leg on 7.5;
+      - the CI runs on PowerShell 7.6, the only supported line, and every runtime file requires it;
       - the monthly dependency watch only reads and only reports;
       - the tools that write the bill of materials and compare a ZIP with the committed source behave as they say.
 .NOTES
     Author  : Nicolas Fabert
     Version : 3.2.0
 #>
-#Requires -Version 7.5
+#Requires -Version 7.6
 
 BeforeAll {
     . (Join-Path $PSScriptRoot 'IntegrityFixture.ps1')
@@ -104,14 +104,14 @@ Describe 'Release 3.3.0 - every action of every workflow is a full commit with i
     }
 }
 
-Describe 'Release 3.3.0 - the CI runs on PowerShell 7.6 with one non-blocking 7.5 leg (repository files)' -Tag 'Release330a' {
-    It 'pins the two PowerShell releases with a version and a SHA-256 together, from the official release pages' {
+Describe 'Release 3.3.0 - the CI runs on PowerShell 7.6, the only supported line (repository files)' -Tag 'Release330a' {
+    It 'pins the PowerShell release with a version and a SHA-256 together, from the official release page' {
         $pins = @((Get-PinData).powerShell)
-        $primary = @($pins | Where-Object role -eq 'primary'); $floor = @($pins | Where-Object role -eq 'floor')
-        $primary.Count | Should -Be 1; $floor.Count | Should -Be 1
+        $pins.Count | Should -Be 1
+        $primary = @($pins | Where-Object role -eq 'primary')
+        $primary.Count | Should -Be 1
         $primary[0].line | Should -BeExactly '7.6'
-        $floor[0].line | Should -BeExactly '7.5'
-        foreach ($pin in @($primary[0], $floor[0])) {
+        foreach ($pin in @($primary[0])) {
             $pin.version | Should -Match '\A\d+\.\d+\.\d+\z'
             $pin.version.StartsWith($pin.line + '.', [StringComparison]::Ordinal) | Should -BeTrue
             $pin.sha256 | Should -Match '\A[0-9A-F]{64}\z'
@@ -127,15 +127,22 @@ Describe 'Release 3.3.0 - the CI runs on PowerShell 7.6 with one non-blocking 7.
             $text | Should -Not -Match ([regex]::Escape($pin.sha256))
         }
     }
-    It 'the blocking leg is Validate (PowerShell 7) on the 7.6 line and the 7.5 leg never fails the workflow' {
+    It 'the only leg is Validate (PowerShell 7) on the 7.6 line and it fails the workflow' {
         $ci = Read-RepoText '.github\workflows\ci.yml'
         $ci | Should -Match "(?m)^    name: Validate \(\$\{\{ matrix\.engine \}\}\)$"
-        $ci | Should -Match "(?m)^    continue-on-error: \$\{\{ !matrix\.blocking \}\}$"
-        $ci | Should -Match "(?s)- engine: PowerShell 7\n\s+line: '7\.6'\n\s+blocking: true\n"
-        $ci | Should -Match "(?s)- engine: PowerShell 7\.5 non-blocking\n\s+line: '7\.5'\n\s+blocking: false\n"
+        $ci | Should -Not -Match 'continue-on-error'
+        $ci | Should -Match "(?s)- engine: PowerShell 7\n\s+line: '7\.6'\n"
+        $ci | Should -Not -Match '7\.5'
         $ci | Should -Match "Install-PowerShell\.ps1 -Line '\$\{\{ matrix\.line \}\}'"
         $ci | Should -Match 'name: ci-powershell-\$\{\{ matrix\.line \}\}'
-        @([regex]::Matches($ci, '(?m)^\s+- engine:')).Count | Should -Be 2
+        @([regex]::Matches($ci, '(?m)^\s+- engine:')).Count | Should -Be 1
+    }
+    It 'every runtime file, the manifest and the pin name the same PowerShell line' {
+        $line = [string]((Get-PinData).powerShell | Where-Object role -eq 'primary').line
+        (Import-PowerShellDataFile -LiteralPath (Join-Path $script:Repo 'package\PraRemoteMailbox.psd1')).PowerShellVersion | Should -BeExactly $line
+        foreach ($file in Get-ChildItem -LiteralPath (Join-Path $script:Repo 'package') -Recurse -File | Where-Object { $_.Extension -in '.ps1', '.psm1' }) {
+            [IO.File]::ReadAllText($file.FullName) | Should -Match ('(?m)^(\uFEFF)?#Requires -Version ' + [regex]::Escape($line) + '\r?$') -Because $file.Name
+        }
     }
     It 'the job timeout stays at 150 minutes: the last run took about 75 minutes for the whole job' {
         (Read-RepoText '.github\workflows\ci.yml') | Should -Match '(?m)^    timeout-minutes: 150$'

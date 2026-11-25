@@ -1,4 +1,4 @@
-﻿#Requires -Version 7.5
+﻿#Requires -Version 7.6
 <#
 .SYNOPSIS
     Synthetic report-only data for the HTML report tests (dot-sourced by tests\PraReport.Tests.ps1).
