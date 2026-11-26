@@ -4,7 +4,7 @@ All notable changes of PRA Remote Mailbox. Author: Nicolas Fabert. Versions foll
 a MAJOR version changes the command line or the configuration file, a MINOR version adds a feature,
 a PATCH version fixes a defect. The backup formats have their own version (see the guide, annex D).
 
-## 3.3.0 — 2026-11-25
+## 3.3.0 — 2026-11-27
 
 **PowerShell 7.6 is now required.** Windows PowerShell 5.1 and PowerShell 7.5 are refused before any code runs: install PowerShell 7.6 LTS before replacing the package folder. Files written by older versions are still read, every new setting is optional, and a new check warns before it refuses.
 

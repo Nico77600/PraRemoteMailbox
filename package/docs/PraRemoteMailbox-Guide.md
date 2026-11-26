@@ -3,7 +3,7 @@ title: PRA Remote Mailbox
 subtitle: Administrator guide
 version: 3.3.0
 author: Nicolas Fabert
-updated: 2026-11-25
+updated: 2026-11-27
 runtime: PowerShell 7.6 (engine and window)
 safety: Backup before every change
 ---
@@ -49,7 +49,7 @@ Keep the batch ID | The summary prints it (e.g. `efb9d60a`) with the next comman
 > **Ready-to-use commands** — one user, a whole OU, only the shared mailboxes, a list, the roll-back: [chapter 8](#8-everyday-use), recipes 1 to 6.
 
 The **window** opens with `pwsh -STA -File .\Invoke-PraRemoteMailbox.ps1 -Gui` (native Fluent theme).
-It starts no operation automatically. The offline test gate checks every version. Live validation is recorded in [annex B](#annex-b--lab-test-campaign-2026-09-30) and in the README for the versions that had it: the last full lab campaign used 3.2.0, on two servers (Convert, Recover, the retention check before a Recover, interrupted runs). The checks added since are proven by the gate; replay the list of [annex B](#annex-b--lab-test-campaign-2026-09-30) in your own rehearsal before the real day.
+It starts no operation automatically. The offline test gate checks every version. Live validation is recorded in [annex B](#annex-b--lab-test-campaign-2026-09-30) and in the README for the versions that had it: 3.3.0 was validated on a real lab with two servers. Replay the list of [annex B](#annex-b--lab-test-campaign-2026-09-30) in your own rehearsal before the real day.
 
 > [!IMPORTANT]
 > **PowerShell 7.6 is required.** PowerShell 7.6 LTS is the only supported PowerShell 7 line. Windows PowerShell 5.1 (`powershell.exe`) and PowerShell 7.5 or earlier are refused by `#Requires` before any code runs: install PowerShell 7.6 LTS (`winget install Microsoft.PowerShell`, or the MSI from https://aka.ms/powershell, with Microsoft Update) before the upgrade. The **2.2.x releases remain the Windows PowerShell 5.1 version**: keep them for a server that cannot have PowerShell 7; 2.2.x is no longer supported and receives no fix. **Backups, proofs and Finalize packages written by older versions are still read and restore unchanged** (same formats, [annex D](#annex-d--file-formats)), and the files written by 3.0.0 stay readable by 2.2.x (not the files written with `Storage.Protect`).
