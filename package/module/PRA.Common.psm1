@@ -3351,7 +3351,7 @@ function Write-PraVerifiedMarker {
         if ($kept) {
             # The verdict stays as it is; the selection recorded is the one of this import.
             try {
-                $record = [IO.File]::ReadAllText($path) | ConvertFrom-Json -AsHashtable -DateKind String -ErrorAction Stop
+                $record = [IO.File]::ReadAllText($path) | ConvertFrom-Json -DateKind String -AsHashtable -ErrorAction Stop
                 if ($null -ne $selectionRecord) { $record['Selection'] = $selectionRecord } else { $record.Remove('Selection') }
                 $temporary = $path + '.' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.tmp'
                 [IO.File]::WriteAllText($temporary, ($record | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding($false)))
