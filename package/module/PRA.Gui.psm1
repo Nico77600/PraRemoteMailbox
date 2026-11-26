@@ -2034,21 +2034,22 @@ function Get-PraGuiPackageSelection {
 }
 
 function Get-PraGuiRunSelection {
-    <# The objects that the run of the window takes from the package of the picked batch: only when the run reads that batch (a rollback, a Finalize, the cloud phase of a Convert; not the finish of a batch) and the package is for that very kind of batch (a Recover package names objects of its Recover batch, not of the Convert batch that it brings along). $null otherwise. One rule for the request, the line under the list and the summary. #>
+    <# The objects that the run of the window takes from the package of the picked batch. The kind of the package is tied to the run: a Convert package for the cloud phase of a Convert, a Recover package for the cloud phase of a Recover, a Finalize package for the Finalize action; nothing for a rollback of the AD side, for the finish of a batch or for a batch of another kind. One rule for the request, the line under the list and the summary. #>
     $g=$script:Gui
     $row=$g.SelectedBatch; $action=$g.Action
     if (-not $row -or -not $action) { return $null }
     $phase=Get-PraGuiPhase
     $finish=(Test-GuiOrdinal $action 'Convert' -IgnoreCase) -and (Test-GuiOrdinal $g.Mode 'Continue' -IgnoreCase) -and (Test-PraGuiFinishRow $row)
-    $readsBatch=(Test-GuiOrdinalIn $action @('Recover','Finalize') -IgnoreCase) -or ((Test-GuiOrdinal $action 'Convert' -IgnoreCase) -and (Test-GuiOrdinal $phase 'Cloud' -IgnoreCase))
-    if (-not $readsBatch -or $finish) { return $null }
+    $kind=''; $operation=''
+    if ((Test-GuiOrdinal $action 'Convert' -IgnoreCase) -and (Test-GuiOrdinal $phase 'Cloud' -IgnoreCase) -and -not $finish) { $kind='Convert'; $operation='Convert' }
+    elseif ((Test-GuiOrdinal $action 'Recover' -IgnoreCase) -and (Test-GuiOrdinal $g.Mode 'Continue' -IgnoreCase) -and (Test-GuiOrdinal $phase 'Cloud' -IgnoreCase)) { $kind='Recover'; $operation='Recover' }
+    elseif ((Test-GuiOrdinal $action 'Finalize' -IgnoreCase)) { $kind='Finalize'; $operation='RecoverFinalize' }
+    if (-not $kind) { return $null }
     $selection=Get-PraGuiPackageSelection $row
     if (-not $selection) { return $null }
-    $operation=if (Test-GuiOrdinal ([string]$selection.Kind) 'Finalize' -IgnoreCase) { 'RecoverFinalize' } else { [string]$selection.Kind }
-    if (Test-GuiOrdinal ([string]$row.Operation) $operation -IgnoreCase) { return $selection }
+    if ((Test-GuiOrdinal ([string]$selection.Kind) $kind -IgnoreCase) -and (Test-GuiOrdinal ([string]$row.Operation) $operation -IgnoreCase)) { return $selection }
     return $null
 }
-
 function Get-PraGuiSelectionText {
     <# What a selection says in words: the account, or the scope. #>
     param($Selection)

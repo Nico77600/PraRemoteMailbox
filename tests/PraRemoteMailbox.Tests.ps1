@@ -21414,7 +21414,25 @@ Describe 'Release 3.3.0 - the command printed for the next phase or the other se
         $info.Valid | Should -BeTrue -Because $info.Error
         $info.Selection.Identity | Should -BeExactly ''
         $info.Selection.Scope | Should -BeExactly 'UsersOnly'
-        (ConvertFrom-G330Command (Get-G330PrintedCommand $recover)).Identity | Should -BeExactly $long
+        $parsed = ConvertFrom-G330Command (Get-G330PrintedCommand $recover)
+        $parsed.Identity | Should -BeExactly $long
+        $null = Copy-G330Package $recover $cloud
+        $parsed.ConfigPath = $cloud.ConfigPath; $parsed.Force = $true
+        $worked = Invoke-GateProcess $cloud $parsed -TimeoutSeconds 120
+        (Get-G330Flat $worked) | Should -Match ', AD proof verified' -Because (Get-G330Why $worked)
+        (Get-G330Flat $worked) | Should -Not -Match 'This package was made for a part of its batch' -Because 'the run has the identity: there is nothing to add'
+    }
+    It 'a package that keeps a scope only still warns a cloud run that has neither the scope nor an identity' {
+        $convert = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath} -TimeoutSeconds 120
+        $convert.ExitCode | Should -Be 2 -Because (Get-G330Why $convert)
+        $recover = Invoke-GateProcess $runtime @{Action='Recover';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=[string]$convert.MainResult.BatchId;Scope='UsersOnly'} -TimeoutSeconds 120
+        $recover.ExitCode | Should -Be 2 -Because (Get-G330Why $recover)
+        $parsed = ConvertFrom-G330Command (Get-G330PrintedCommand $recover)
+        $parsed.Remove('Scope')
+        $null = Copy-G330Package $recover $cloud
+        $parsed.ConfigPath = $cloud.ConfigPath; $parsed.Force = $true
+        $worked = Invoke-GateProcess $cloud $parsed -TimeoutSeconds 120
+        (Get-G330Flat $worked) | Should -Match 'This package was made for a part of its batch \(-Scope UsersOnly\)' -Because (Get-G330Why $worked)
     }
     It 'a Convert of one object names the whole of its batch: the package records no selection and the cloud run is not warned, with or without the identity' {
         $runtime.State.ExpectedGuids = @([string]$runtime.State.Users[0].ObjectGUID)
@@ -21792,6 +21810,54 @@ Describe 'Release 3.3.0 - the transfer package records the objects it is for as 
         }
         [IO.File]::WriteAllText($markerPath, $good)
         (Get-PraImportSelection -BackupFolder $backups -FolderPath $folder).Identity | Should -BeExactly 'USER2'
+    }
+    It 'a Finalize marker gives its selection back only while the Finalize manifest and the AD proof are the files it recorded (<Name>)' -ForEach @(
+        @{ Name = 'untouched'; Leaf = ''; Expect = $true }
+        @{ Name = 'the Finalize manifest changed'; Leaf = 'RecoverFinalize-LAB.json'; Expect = $false }
+        @{ Name = 'the AD proof changed'; Leaf = 'State-{0}.json'; Expect = $false }
+    ) {
+        $backups = Join-Path $script:G330Pkg ('finalize-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $id = [guid]::NewGuid().ToString('N')
+        $folder = Join-Path $backups ('Finalize-' + $id)
+        $null = New-Item -ItemType Directory -Path $folder -Force
+        [IO.File]::WriteAllText((Join-Path $folder 'RecoverFinalize-LAB.json'), '{"Items":[]}')
+        [IO.File]::WriteAllText((Join-Path $folder ('State-' + $id + '.json')), '{"Records":[]}')
+        Write-PraVerifiedMarker -BackupFolder $backups -FolderPath $folder -Origin Package -Sha256 'x' -Auth Valid -Selection ([pscustomobject]@{ Identity = 'USER2'; Scope = ''; Kind = 'Finalize' })
+        if ($Leaf) { [IO.File]::AppendAllText((Join-Path $folder ($Leaf -f $id)), ' ') }
+        $read = Get-PraImportSelection -BackupFolder $backups -FolderPath $folder
+        if ($Expect) { $read.Identity | Should -BeExactly 'USER2'; $read.Kind | Should -BeExactly 'Finalize' } else { $read | Should -BeNullOrEmpty }
+    }
+    It 'the package helper of the window leaves the selection and the kind of an imported Recover package on the marker of its own batch only, and answers them' {
+        $work = Join-Path $script:G330Pkg ('helper-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $own = [guid]::NewGuid().ToString('N'); $other = [guid]::NewGuid().ToString('N')
+        $ownFolder = Join-Path $work ('Batch-' + $own); $otherFolder = Join-Path $work ('Batch-' + $other)
+        foreach ($pair in @(@($ownFolder, 'Recover-LAB.json'), @($otherFolder, 'Convert-LAB.json'))) { $null = New-Item -ItemType Directory -Path $pair[0] -Force; [IO.File]::WriteAllText((Join-Path $pair[0] $pair[1]), '{}') }
+        $package = New-PraTransferPackage -Kind Recover -Environment LAB -BatchId $own -Folders @($otherFolder, $ownFolder) -OutboxFolder (Join-Path $work 'Outbox') -NextCommand 'next' -ToolVersion '3.3.0' -Selection @{ Identity = 'USER2'; Scope = '' }
+        $backups = Join-Path $work 'Imported-Backups'
+        $result = Join-Path $work 'answer.json'
+        $helper = Join-Path $global:PraGate.Package 'module\PRA.Gui.Directory.ps1'
+        $arguments = @('-NoProfile', '-NonInteractive', '-File', $helper, '-ConfigPath', (Join-Path $work 'none.psd1'), '-ResultPath', $result, '-PackagePath', $package.Path, '-Environment', 'LAB', '-Import', '-BackupFolder', $backups)
+        $info = New-Object Diagnostics.ProcessStartInfo
+        $info.FileName = Join-Path $PSHOME 'pwsh.exe'
+        $info.Arguments = ($arguments | ForEach-Object { '"' + $_ + '"' }) -join ' '
+        $info.UseShellExecute = $false; $info.CreateNoWindow = $true; $info.RedirectStandardOutput = $true; $info.RedirectStandardError = $true
+        $process = [Diagnostics.Process]::Start($info)
+        try {
+            $out = $process.StandardOutput.ReadToEndAsync(); $err = $process.StandardError.ReadToEndAsync()
+            $process.WaitForExit(120000) | Should -BeTrue
+            $process.ExitCode | Should -Be 0 -Because ($out.Result + $err.Result)
+        }
+        finally { $process.Dispose() }
+        $answer = [IO.File]::ReadAllText($result) | ConvertFrom-Json -DateKind String
+        $answer.Success | Should -BeTrue -Because ($answer | ConvertTo-Json -Depth 4 -Compress)
+        $answer.Kind | Should -BeExactly 'Recover'
+        $answer.Selection.Identity | Should -BeExactly 'USER2'
+        $answer.Selection.Kind | Should -BeExactly 'Recover'
+        $mine = Get-PraImportSelection -BackupFolder $backups -FolderPath (Join-Path $backups ('Batch-' + $own))
+        $mine.Identity | Should -BeExactly 'USER2'
+        $mine.Kind | Should -BeExactly 'Recover'
+        Get-PraImportSelection -BackupFolder $backups -FolderPath (Join-Path $backups ('Batch-' + $other)) | Should -BeNullOrEmpty -Because 'the Convert batch only travels with the package'
+        Test-Path -LiteralPath (Get-PraVerifiedMarkerPath -BackupFolder $backups -Id $other) | Should -BeTrue -Because 'it is still a verified import'
     }
     It 'a Valid verdict that is kept keeps its record, and its selection is replaced by the one of the new import or removed; a weaker verdict never becomes a Valid one' {
         $backups = Join-Path $script:G330Pkg ('marker-' + [guid]::NewGuid().ToString('N').Substring(0, 6))

@@ -2217,7 +2217,7 @@ try {
         $packageIdentity = [string](Get-PraValue $imported.Selection 'Identity' ''); $packageScope = [string](Get-PraValue $imported.Selection 'Scope' '')
         if (Test-PraOrdinalIgnoreCaseEqual $packageScope 'All') { $packageScope = '' }
         if ([string](Get-PraValue $imported.Selection 'Note' '')) { Write-PraItem -Context $context -Status Warn -Icon Batch -Text ('The package carries a selection that this version does not read in full ({0}): what cannot be read is ignored, and the package is used as it is.' -f $imported.Selection.Note) }
-        if (($packageIdentity -and -not $Identity) -or (-not $packageIdentity -and $packageScope -and -not $PSBoundParameters.ContainsKey('Scope'))) {
+        if (($packageIdentity -and -not $Identity) -or (-not $packageIdentity -and $packageScope -and -not $Identity -and -not $PSBoundParameters.ContainsKey('Scope'))) {
             $packageOption = if ($packageIdentity) { '-Identity ' + (ConvertTo-PraLiteral $packageIdentity) } else { '-Scope ' + $packageScope }
             Write-PraItem -Context $context -Status Warn -Icon Batch -Text ('This package was made for a part of its batch ({0}): the first server printed its command with that option. This run was not given it, so the run stops at the objects that were not verified. Add {0} to the command; nothing is applied from the package itself.' -f $packageOption)
         }
