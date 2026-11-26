@@ -466,6 +466,7 @@ $context = @{
 $context.Approval = New-PraApprovalCallback $caller $context
 # Lets the modules write a command line of this run's own style (-ConfigPath kept) in a message; defined here because Get-PraCommandLine is a function of this script.
 $context.CommandLineFor = { param([string]$ActionName, [string]$PhaseName, [string]$BatchId) Get-PraCommandLine -ActionName $ActionName -PhaseName $PhaseName -BatchId $BatchId }
+$context.RerunCommandFor = { param([string]$ActionName, [string]$PhaseName, [string]$BatchId) Get-PraCommandLine -ActionName $ActionName -PhaseName $PhaseName -BatchId $BatchId -KeepFilters }
 $context.GroupCommandLineFor = { param([string]$GroupName) Get-PraCommandLine -ActionName $Action -PhaseName $effectivePhase -ModeName $effectiveMode -KeepFilters -Only Group -GroupName $GroupName }
 
 # =================================================================================================
@@ -487,9 +488,21 @@ function ConvertTo-PraLiteral {
     return "'" + $escaped + "'"
 }
 
+function Get-PraSelectionIdentity {
+    <# The -Identity of this run in a form that the next phase finds in the batch: as typed when the batch holds exactly one object that it names (account name, UPN or object GUID), else the account name of the one object of the batch or of the run. '' when the run has no -Identity. #>
+    if (-not $Identity) { return '' }
+    $records = @(Get-PraList (Get-PraValue (Get-PraValue $context 'Source' $null) 'Data' $null) 'Records')
+    $named = @($records | Where-Object { (Test-PraOrdinalIgnoreCaseEqual ([string](Get-PraValue $_ 'SamAccountName' '')) $Identity) -or (Test-PraOrdinalIgnoreCaseEqual ([string](Get-PraValue $_ 'UserPrincipalName' '')) $Identity) -or (Test-PraOrdinalIgnoreCaseEqual ([string](Get-PraValue $_ 'ObjectGuid' '')) $Identity) })
+    if ($named.Count -eq 1) { return [string]$Identity }
+    if ($records.Count -eq 1 -and [string](Get-PraValue $records[0] 'SamAccountName' '')) { return [string]$records[0].SamAccountName }
+    $rows = @(Get-PraList $context 'Rows' | Where-Object { [string](Get-PraValue $_ 'SamAccountName' '') })
+    if ($rows.Count -eq 1) { return [string]$rows[0].SamAccountName }
+    return [string]$Identity
+}
+
 function Get-PraCommandLine {
     <# Command line suggested in "Next step", with the options of this run that still apply. Every free-text value is quoted as data. #>
-    param([string]$ActionName, [string]$ModeName = 'Apply', [string]$PhaseName = '', [string]$BatchId = '', [switch]$KeepFilters, [switch]$OtherServer,
+    param([string]$ActionName, [string]$ModeName = 'Apply', [string]$PhaseName = '', [string]$BatchId = '', [switch]$KeepFilters, [switch]$KeepSelection, [switch]$OtherServer,
         [ValidateSet('', 'Identity', 'SearchBase', 'CsvPath', 'Group', 'None')][string]$Only = '', [string]$GroupName = '', [string]$CsvOverride = '')
     $parts = @('.\Invoke-PraRemoteMailbox.ps1', "-Action $ActionName")
     # With -Only, the one object selector kept (-Identity, -SearchBase, -CsvPath or -Group; None keeps no selector): the others are left out.
@@ -497,6 +510,12 @@ function Get-PraCommandLine {
     if ($PhaseName) { $parts += "-Phase $PhaseName" }
     if ((Test-PraOrdinalIgnoreCaseEqual $ModeName 'Apply')) { $parts += '-Mode Apply' }
     if ($BatchId) { $parts += $(if ($BatchId -match '^[0-9a-fA-F]+\z') { "-Batch $BatchId" } else { '-Batch ' + (ConvertTo-PraLiteral $BatchId) }) }
+    # -KeepSelection: the objects of this run, for the next phase or the other server (the batch of a subset names all its objects): the account and the scope, as that phase reads them.
+    if ($KeepSelection -and -not $KeepFilters) {
+        $selected = Get-PraSelectionIdentity
+        if ($selected) { $parts += '-Identity ' + (ConvertTo-PraLiteral $selected) }
+        if ((-not (Test-PraOrdinalIgnoreCaseEqual $Scope 'All'))) { $parts += "-Scope $Scope" }
+    }
     if ($KeepFilters) {
         if ($Identity -and (& $keepSelector 'Identity')) { $parts += '-Identity ' + (ConvertTo-PraLiteral $Identity) }
         if ((-not (Test-PraOrdinalIgnoreCaseEqual $Scope 'All'))) { $parts += "-Scope $Scope" }
@@ -581,7 +600,7 @@ function Get-PraFallbackNext {
             if ((Test-PraOrdinalIgnoreCaseEqual $Action 'Convert') -and (Test-PraOrdinalIgnoreCaseEqual $effectivePhase 'AD')) {
                 return @(('{0} Fix the problem named above, then finish the batch (Entra Connect sync and transfer package; AD is not changed again):' -f $kept), (Get-PraCommandLine -ActionName 'Convert' -PhaseName 'AD' -BatchId $batchId))
             }
-            return @(('{0} Fix the problem named above, then run the Exchange Online part:' -f $kept), (Get-PraCommandLine -ActionName $Action -PhaseName 'Cloud' -BatchId $batchId))
+            return @(('{0} Fix the problem named above, then run the Exchange Online part:' -f $kept), (Get-PraCommandLine -ActionName $Action -PhaseName 'Cloud' -BatchId $batchId -KeepSelection))
         }
         $mayBe = @(Get-PraList $context 'MayBeChanged')
         if (($written -gt 0 -or $mayBe.Count) -and $batchId -and (Test-PraOrdinalIgnoreCaseEqual $Action 'Convert')) {
@@ -814,7 +833,7 @@ function Save-PraFinalizePackage {
     $context.BatchId = $short
     Write-PraItem -Context $context -Status Ok -Icon Batch -Text ("Finalize package {0} written: {1}" -f $short, $directory)
     Publish-PraTransferPackage -Kind 'Finalize' -BatchId $packageId -Folders @($directory) -NextAction 'Finalize' `
-        -FallbackSteps @("Copy the folder $directory to the Backups folder of the AD server, then run there:", (Get-PraCommandLine -ActionName 'Finalize' -BatchId $short -OtherServer))
+        -FallbackSteps @("Copy the folder $directory to the Backups folder of the AD server, then run there:", (Get-PraCommandLine -ActionName 'Finalize' -BatchId $short -KeepSelection -OtherServer))
 }
 
 function Get-PraFinalizeInput {
@@ -1124,7 +1143,7 @@ function Publish-PraTransferPackage {
     }
     try {
         $name = Get-PraTransferPackageName -Kind $Kind -Environment $context.Config.Environment -BatchId $BatchId
-        $command = Get-PraCommandLine -ActionName $NextAction -PhaseName $NextPhase -BatchId $name -OtherServer
+        $command = Get-PraCommandLine -ActionName $NextAction -PhaseName $NextPhase -BatchId $name -KeepSelection -OtherServer
         $package = New-PraTransferPackage -Kind $Kind -Environment $context.Config.Environment -BatchId $BatchId -Folders $Folders `
             -OutboxFolder (Join-Path $context.BackupFolder 'Outbox') -NextCommand $command -ToolVersion $context.Version -Identity (Get-PraRunIdentity -Context $context)
         $context.TransferPackage = $package.Path; $context.TransferPackageKind = $Kind; $context.TransferPackageFingerprint = [string]$package.Fingerprint
@@ -1278,7 +1297,7 @@ function Save-PraRetentionProof {
         $written = Write-PraRetentionProof -Folder $outbox -BatchId ([string]$context.Source.Data.BatchId) -SourceBackupHash ([string]$context.Source.Hash) -Environment ([string]$context.Config.Environment) -PolicyGuid $guids -Object $objects.ToArray() -Identity (Get-PraRunIdentity -Context $context)
         $withoutMailbox = @($objects | Where-Object { Test-PraOrdinalEqual $_.Verdict 'NoMailbox' }).Count
         Write-PraItem -Context $context -Status Ok -Icon Batch -Text ('Retention proof written: {0} of {1} object(s) covered{2} ({3})' -f $written.CoveredCount, $written.ObjectCount, $(if ($withoutMailbox) { ', {0} without a mailbox in Exchange Online (nothing to retain)' -f $withoutMailbox } else { '' }), $written.Path) -Detail $written.Path
-        $next = Get-PraCommandLine -ActionName 'Recover' -PhaseName 'AD' -ModeName 'Preview' -BatchId (Get-PraShortId ([string]$context.Source.Data.BatchId)) -OtherServer
+        $next = Get-PraCommandLine -ActionName 'Recover' -PhaseName 'AD' -ModeName 'Preview' -BatchId (Get-PraShortId ([string]$context.Source.Data.BatchId)) -KeepSelection -OtherServer
         Write-PraItem -Context $context -Status Info -Icon Batch -Text ('Retention proof fingerprint {0} (the start of its SHA-256): the Recover on the AD server prints the fingerprint of the proof it accepts; they must be the same.' -f $written.Fingerprint)
         $authFile = Write-PraAuthFile -Path $written.Path -FileKind 'RetentionProof' -BatchId ([string]$context.Source.Data.BatchId) -CreatedUtc ($written.CreatedUtc.ToUniversalTime().ToString('o', [Globalization.CultureInfo]::InvariantCulture)) -Sha256 ([string]$written.Sha256) -What 'retention proof'
         $copyProof = if ($authFile) { 'For the Recover on the AD server, copy these three files to its Backups\Inbox folder: {0}, {1} and {2}. The AD server accepts a proof for as many hours as its own Retention.ProofMaxAgeHours says (24 by default), so copy them soon. Then run there:' -f $written.Path, $written.Sidecar, $authFile }
@@ -1523,7 +1542,7 @@ function Invoke-PraRetentionGate {
         return
     }
     $shortBatch = Get-PraShortId ([string]$context.Source.Data.BatchId)
-    $check = (Get-PraCommandLine -ActionName 'Check' -ModeName 'Preview' -BatchId $shortBatch -OtherServer:$script:RetentionProofRoute) + ' -Expect Retained'
+    $check = (Get-PraCommandLine -ActionName 'Check' -ModeName 'Preview' -BatchId $shortBatch -KeepSelection -OtherServer:$script:RetentionProofRoute) + ' -Expect Retained'
     $typedBatch = if ($script:PreviewPackage) { $script:PreviewPackage } elseif ($script:PackageArgument) { $script:PackageArgument } else { $Batch }
     $again = Get-PraCommandLine -ActionName 'Recover' -PhaseName $(if ($Phase) { $Phase } else { '' }) -ModeName 'Preview' -BatchId $typedBatch -KeepFilters
     $anyway = (Get-PraCommandLine -ActionName 'Recover' -PhaseName $(if ($Phase) { $Phase } else { '' }) -ModeName 'Apply' -BatchId $typedBatch -KeepFilters) + ' -AcceptRetentionRisk'
@@ -1852,7 +1871,7 @@ function Get-PraPartialStopStep {
     $what = if ($Partial.Complete) { 'All {1} object(s) are converted and verified (their AD proof is written) but the run stopped before it finished' } else { 'The batch stopped at its first error: {0} of {1} object(s) are converted and verified (their AD proof is written), the others were not converted by it' }
     $steps = @((($what + '. What this run already did is kept. To continue the {0} converted object(s) ({2}; AD is not changed again):') -f $Partial.Verified, $Partial.Planned, $(if ($both) { 'Entra Connect synchronisation' } else { 'Entra Connect synchronisation, then the transfer package' })),
         (Get-PraCommandLine -ActionName 'Convert' -PhaseName 'AD' -BatchId $Partial.ShortId))
-    if ($both) { $steps += @('Then the Exchange Online part of those objects:', (Get-PraCommandLine -ActionName 'Convert' -PhaseName 'Cloud' -BatchId $Partial.ShortId)) }
+    if ($both) { $steps += @('Then the Exchange Online part of those objects:', (Get-PraCommandLine -ActionName 'Convert' -PhaseName 'Cloud' -BatchId $Partial.ShortId -KeepSelection)) }
     if ($Partial.Complete) { return $steps }
     return $steps + @(Get-PraPartialRestStep ([pscustomobject]@{ ShortId = $Partial.ShortId; Verified = $Partial.Verified; NotConverted = $Partial.NotConverted; NotConvertedIdentifiers = $Partial.NotConvertedIdentifiers; MayBeChanged = $Partial.MayBeChanged; Side = 'Run' }))
 }
@@ -2290,7 +2309,7 @@ try {
             Write-PraStep -Context $context -Title 'Creating the transfer package' -Icon Batch
             Publish-PraTransferPackage -Kind 'Convert' -BatchId ([string]$context.Source.Data.BatchId) -Folders @($batchFolder) -NextAction 'Convert' -NextPhase 'Cloud' `
                 -FallbackSteps @("Copy the folder $batchFolder to the Backups folder of the cloud server, then run there:",
-                    (Get-PraCommandLine -ActionName 'Convert' -PhaseName 'Cloud' -BatchId $context.BatchId -OtherServer))
+                    (Get-PraCommandLine -ActionName 'Convert' -PhaseName 'Cloud' -BatchId $context.BatchId -KeepSelection -OtherServer))
         }
         else { $context.NextSteps = @(Get-PraCommandLine -ActionName 'Convert' -PhaseName 'AD' -BatchId $context.BatchId) }
     }
@@ -2344,7 +2363,7 @@ try {
                 Write-PraStep -Context $context -Title 'Creating the transfer package' -Icon Batch
                 Publish-PraTransferPackage -Kind 'Convert' -BatchId ([string]$receipt.Data.BatchId) -Folders @(Split-Path $receipt.Path -Parent) -NextAction 'Convert' -NextPhase 'Cloud' `
                     -FallbackSteps @("Copy the folder $(Split-Path $receipt.Path -Parent) to the Backups folder of the cloud server, then run there:",
-                        (Get-PraCommandLine -ActionName 'Convert' -PhaseName 'Cloud' -BatchId $context.BatchId -OtherServer))
+                        (Get-PraCommandLine -ActionName 'Convert' -PhaseName 'Cloud' -BatchId $context.BatchId -KeepSelection -OtherServer))
             }
         }
         else {
@@ -2467,7 +2486,7 @@ try {
                 Write-PraStep -Context $context -Title 'Creating the transfer package' -Icon Batch
                 Publish-PraTransferPackage -Kind 'Recover' -BatchId ([string]$receipt.Data.BatchId) -Folders @((Split-Path $receipt.Path -Parent), (Split-Path $context.Source.Path -Parent)) -NextAction 'Recover' -NextPhase 'Cloud' `
                     -FallbackSteps @("Copy the folders $(Split-Path $receipt.Path -Parent) and $(Split-Path $context.Source.Path -Parent) to the Backups folder of the cloud server, then run there:",
-                        (Get-PraCommandLine -ActionName 'Recover' -PhaseName 'Cloud' -BatchId $context.BatchId -OtherServer))
+                        (Get-PraCommandLine -ActionName 'Recover' -PhaseName 'Cloud' -BatchId $context.BatchId -KeepSelection -OtherServer))
             }
         }
         elseif ($plans.Count) {
@@ -2697,7 +2716,7 @@ try {
                 # The Active Directory part of the batch is written and verified (Convert or Recover): only the Exchange Online part is left, and the batch is continued by its ID.
                 $bothContinues = $true
                 $bothFirst = if ($network) { '{0}. What this run already did is kept (Active Directory is changed and verified): run the Exchange Online part {1}:' -f $unanswered, $whenAgain } else { 'What this run already did is kept (Active Directory is changed and verified). Fix the problem named above, then run the Exchange Online part:' }
-                $context.NextSteps = @($bothFirst, (Get-PraCommandLine -ActionName $Action -PhaseName 'Cloud' -BatchId $context.BatchId))
+                $context.NextSteps = @($bothFirst, (Get-PraCommandLine -ActionName $Action -PhaseName 'Cloud' -BatchId $context.BatchId -KeepSelection))
                 $context.NextOnFailure = $true
             }
             throw $(if ($bothContinues) { '{0}: the cloud part of this batch is not complete; Active Directory is done, see the next steps.' -f $lead } elseif ((Test-PraOrdinalIgnoreCaseEqual $Action 'Recover')) { '{0}: the cloud part of this batch is not complete, so the final restore and clean-up are not done; run it again with the same command.' -f $lead } else { '{0}: the cloud part of this batch is not complete; run it again with the same command.' -f $lead })
@@ -2775,7 +2794,7 @@ try {
             ('AD is changed and verified. The Entra Connect sync did not run: {0}.' -f $syncFailure.Reason),
             ('Run a delta sync on {0} (Start-ADSyncSyncCycle -PolicyType Delta) or wait for the next automatic cycle (about 30 minutes).' -f $syncFailure.Server))
         if ((Test-PraOrdinalIn $Action @('Convert','Recover') -IgnoreCase) -and (Test-PraOrdinalIgnoreCaseEqual $effectivePhase 'Both') -and $context.BatchId) {
-            $syncLines += ('Then continue this batch from here (it waits for the Exchange Online part to be ready): ' + (Get-PraCommandLine -ActionName $Action -PhaseName 'Cloud' -BatchId $context.BatchId))
+            $syncLines += ('Then continue this batch from here (it waits for the Exchange Online part to be ready): ' + (Get-PraCommandLine -ActionName $Action -PhaseName 'Cloud' -BatchId $context.BatchId -KeepSelection))
         }
         $context.NextSteps = @($syncLines) + @(Get-PraList $context 'NextSteps')
     }

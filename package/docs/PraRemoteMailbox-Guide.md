@@ -1056,6 +1056,8 @@ Use the batch ID of the Convert (summary, report, or the folder name `Backups\Ba
 .\Invoke-PraRemoteMailbox.ps1 -Action Recover -Batch 1d5ac20b -Identity jdupont@contoso.com -Mode Apply   # one object of the batch
 ```
 
+With **two servers**, a roll-back of part of a batch (`-Identity` or `-Scope`) names the same objects in the next phase: the commands printed for the cloud server (and then for the Finalize on the AD server) carry `-Identity <the object>` or `-Scope` as the run used them, quoted as data, so that each command works as printed. The cloud phase reads the whole batch and verifies only what the AD phase verified, so without the selection it stops at *Object not verified by the AD phase of this batch*. An identity typed as a distinguished name is printed as the account name of the object. The same goes for the commands that continue a batch after a stop.
+
 Users get their original attributes back and leave the licence group. Shared mailboxes are first removed from Exchange Online; their on-premises attributes come back when Exchange Online confirms it (up to `Polling.TimeoutMinutes`), in the same run. Their on-premises permissions were never changed.
 
 The Preview also checks that the retention policy holds the mailboxes that carry the retention tag; the Apply stops before any change when it does not (see *Retention* in [chapter 6](#retention)). To go on anyway, for this one run: `.\Invoke-PraRemoteMailbox.ps1 -Action Recover -Batch 1d5ac20b -Mode Apply -AcceptRetentionRisk`.

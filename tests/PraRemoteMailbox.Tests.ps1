@@ -21186,3 +21186,156 @@ Describe 'Release 3.3.0 - the warning about SYSTEM concerns a run that signs in 
         }
     }
 }
+
+
+Describe 'Release 3.3.0 - the command printed for the next phase or the other server carries the objects that the run selected, and works as printed (real main, production Directory module, synthetic AD and cloud barrier)' -Tag 'Release330G' {
+    BeforeAll {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        function script:Get-G330Why($Run) { (@(([string]$Run.Output + [string]$Run.Error) -split '\r?\n' | Where-Object { $_ -match 'Stopped at step|refused|Nothing was|cannot|failed|Error' } | Select-Object -First 8) -join ' | ') }
+        function script:Get-G330Flat($Run) { [regex]::Replace([string]$Run.Output, '\s+', ' ') }
+        # A printed command line read back from its text: the words after the script name, each parameter with its value (-Batch 'x.zip' gives Batch = x.zip).
+        function script:ConvertFrom-G330Command([string]$Text) {
+            $tokens = [Management.Automation.Language.Parser]::ParseInput($Text, [ref]$null, [ref]$null).Find({ param($n) $n -is [Management.Automation.Language.CommandAst] }, $true).CommandElements
+            $parsed = @{}
+            for ($position = 1; $position -lt $tokens.Count; $position++) {
+                if ($tokens[$position] -isnot [Management.Automation.Language.CommandParameterAst]) { continue }
+                $parsed[$tokens[$position].ParameterName] = [string]$tokens[$position + 1].Value
+            }
+            $parsed
+        }
+        # The last printed command of a run that ends with a transfer package: the one that carries the fingerprint.
+        function script:Get-G330PrintedCommand($Run) { @($Run.MainResult.NextSteps | Where-Object { $_ -match '^\.\\Invoke-PraRemoteMailbox\.ps1 ' } | Select-Object -Last 1)[0] }
+        function script:Copy-G330Package($Run, $To) {
+            $package = [string]$Run.MainResult.TransferPackage
+            $inbox = Join-Path $To.State.BackupFolder 'Inbox'; $null = New-Item -ItemType Directory -Path $inbox -Force
+            Copy-Item -LiteralPath $package, ($package + '.sha256') -Destination $inbox
+            [IO.Path]::GetFileName($package)
+        }
+    }
+    BeforeEach {
+        $runtime = New-GateRuntime -Name 'selection-330g'
+        $env:PRA_GATE_STATE = $runtime.StatePath
+        $env:PSModulePath = $runtime.Modules + ';' + (Join-Path $PSHOME 'Modules')
+        Remove-Module PRA.Directory -Force -ErrorAction SilentlyContinue
+        Get-Module ActiveDirectory -All | Remove-Module -Force -ErrorAction Stop
+        Import-Module (Join-Path $runtime.Modules 'ActiveDirectory\ActiveDirectory.psm1') -Force -Global
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Directory.psm1') -Force -Global
+        $cloud = New-GateRuntime -Name 'selection-cloud-330g'
+    }
+    AfterAll { Remove-Item -LiteralPath 'Function:\Get-G330Why', 'Function:\Get-G330Flat', 'Function:\ConvertFrom-G330Command', 'Function:\Get-G330PrintedCommand', 'Function:\Copy-G330Package' -ErrorAction SilentlyContinue }
+    It 'a Recover of one object of a batch of two: the cloud command carries -Identity as typed, works as printed, and the Finalize command that follows carries it too' {
+        $convert = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath} -TimeoutSeconds 120
+        $convert.ExitCode | Should -Be 2 -Because (Get-G330Why $convert)
+        $recover = Invoke-GateProcess $runtime @{Action='Recover';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=[string]$convert.MainResult.BatchId;Identity='USER2'} -TimeoutSeconds 120
+        $recover.ExitCode | Should -Be 2 -Because (Get-G330Why $recover)
+        $printed = Get-G330PrintedCommand $recover
+        $parsed = ConvertFrom-G330Command $printed
+        @($parsed.Keys | Sort-Object) | Should -Be @('Action', 'Batch', 'ExpectedFingerprint', 'Identity', 'Mode', 'Phase') -Because $printed
+        $parsed.Identity | Should -BeExactly 'USER2'
+        $parsed.Phase | Should -BeExactly 'Cloud'
+        $name = Copy-G330Package $recover $cloud
+        $parsed.Batch | Should -BeExactly $name
+        $without = $parsed.Clone(); $without.Remove('Identity'); $without.ConfigPath = $cloud.ConfigPath; $without.Force = $true
+        $refused = Invoke-GateProcess $cloud $without -TimeoutSeconds 120
+        $refused.ExitCode | Should -Be 1 -Because 'without the selection the cloud phase asks for the objects that the AD phase did not verify'
+        (Get-G330Flat $refused) | Should -Match 'Object not verified by the AD phase of this batch'
+        $printed = $parsed.Clone(); $printed.ConfigPath = $cloud.ConfigPath; $printed.Force = $true
+        $worked = Invoke-GateProcess $cloud $printed -TimeoutSeconds 120
+        (Get-G330Flat $worked) | Should -Match ', AD proof verified' -Because 'the batch was loaded with its one verified object'
+        (Get-G330Flat $worked) | Should -Not -Match 'Object not verified by the AD phase of this batch'
+    }
+    It 'a Convert of one object in the AD phase: the cloud command carries -Identity as typed and works as printed' {
+        $runtime.State.ExpectedGuids = @([string]$runtime.State.Users[0].ObjectGUID)
+        [IO.File]::WriteAllText($runtime.StatePath, [Management.Automation.PSSerializer]::Serialize($runtime.State, 35))
+        $convert = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath;Identity='USER1'} -TimeoutSeconds 120
+        $convert.ExitCode | Should -Be 2 -Because (Get-G330Why $convert)
+        $printed = Get-G330PrintedCommand $convert
+        $parsed = ConvertFrom-G330Command $printed
+        @($parsed.Keys | Sort-Object) | Should -Be @('Action', 'Batch', 'ExpectedFingerprint', 'Identity', 'Mode', 'Phase') -Because $printed
+        $parsed.Identity | Should -BeExactly 'USER1'
+        $null = Copy-G330Package $convert $cloud
+        $parsed.ConfigPath = $cloud.ConfigPath; $parsed.Force = $true
+        $worked = Invoke-GateProcess $cloud $parsed -TimeoutSeconds 120
+        $worked.ExitCode | Should -BeIn @(0, 2) -Because (Get-G330Why $worked)
+        (Get-G330Flat $worked) | Should -Not -Match 'Stopped at step'
+        (Get-G330Flat $worked) | Should -Match 'Batch [0-9a-f]{8}: 1 object\(s\)'
+    }
+    It 'a value that needs quoting, typed in another letter case, is printed as a literal that reads back the same and is found in the batch' {
+        $runtime.State.Users[0].SamAccountName = "o'brien"
+        $runtime.State.ExpectedGuids = @([string]$runtime.State.Users[0].ObjectGUID)
+        [IO.File]::WriteAllText($runtime.StatePath, [Management.Automation.PSSerializer]::Serialize($runtime.State, 35))
+        $convert = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath;Identity="O'Brien"} -TimeoutSeconds 120
+        $convert.ExitCode | Should -Be 2 -Because (Get-G330Why $convert)
+        $printed = Get-G330PrintedCommand $convert
+        $printed | Should -Match " -Identity 'O''Brien' "
+        $parsed = ConvertFrom-G330Command $printed
+        $parsed.Identity | Should -BeExactly "O'Brien"
+        $null = Copy-G330Package $convert $cloud
+        $parsed.ConfigPath = $cloud.ConfigPath; $parsed.Force = $true
+        $worked = Invoke-GateProcess $cloud $parsed -TimeoutSeconds 120
+        $worked.ExitCode | Should -BeIn @(0, 2) -Because (Get-G330Why $worked)
+        (Get-G330Flat $worked) | Should -Not -Match 'Stopped at step'
+    }
+    It 'an identity typed as the distinguished name is printed as the account name of the object, which the cloud phase finds in the batch' {
+        $dn = [string]$runtime.State.Users[1].DistinguishedName
+        $runtime.State.ExpectedGuids = @([string]$runtime.State.Users[1].ObjectGUID)
+        [IO.File]::WriteAllText($runtime.StatePath, [Management.Automation.PSSerializer]::Serialize($runtime.State, 35))
+        $convert = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath;Identity=$dn} -TimeoutSeconds 120
+        $convert.ExitCode | Should -Be 2 -Because (Get-G330Why $convert)
+        $parsed = ConvertFrom-G330Command (Get-G330PrintedCommand $convert)
+        $parsed.Identity | Should -BeExactly ([string]$runtime.State.Users[1].SamAccountName)
+        $null = Copy-G330Package $convert $cloud
+        $parsed.ConfigPath = $cloud.ConfigPath; $parsed.Force = $true
+        $worked = Invoke-GateProcess $cloud $parsed -TimeoutSeconds 120
+        $worked.ExitCode | Should -BeIn @(0, 2) -Because (Get-G330Why $worked)
+    }
+    It 'a scope is carried to the next phase, and a run that names no object prints no -Identity' {
+        $convert = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath;Scope='UsersOnly'} -TimeoutSeconds 120
+        $convert.ExitCode | Should -Be 2 -Because (Get-G330Why $convert)
+        $parsed = ConvertFrom-G330Command (Get-G330PrintedCommand $convert)
+        $parsed.Scope | Should -BeExactly 'UsersOnly'
+        $parsed.Contains('Identity') | Should -BeFalse
+        $null = Copy-G330Package $convert $cloud
+        $parsed.ConfigPath = $cloud.ConfigPath; $parsed.Force = $true
+        $worked = Invoke-GateProcess $cloud $parsed -TimeoutSeconds 120
+        $worked.ExitCode | Should -BeIn @(0, 2) -Because (Get-G330Why $worked)
+        (Get-G330Flat $worked) | Should -Not -Match 'Stopped at step'
+    }
+}
+
+
+Describe 'Release 3.3.0 - the Finalize command printed by the cloud phase of a Recover of one object carries that object and works as printed (real main, production Directory module, synthetic AD and cloud barrier)' -Tag 'Release330G' {
+    It 'prints -Identity as typed in the Finalize command, and the AD server runs that command as printed' {
+        $oldEventPath = $env:PRA_EVENT_FILE
+        try {
+            $runtime = New-GateRuntime -Name 'finalize-selection-330g' -Shared13 -Case CloudConfirmed13
+            $env:PRA_GATE_STATE = $runtime.StatePath; $env:PSModulePath = $runtime.Modules + ';' + (Join-Path $PSHOME 'Modules')
+            Import-Module ActiveDirectory -Force -Global
+            $context = New-GateContext $runtime
+            $plans = @(1..13 | ForEach-Object { New-PraPlan $context ('user' + $_) 'Convert' })
+            $source = Invoke-PraAdBatch $context $plans 'Convert'
+            [IO.File]::WriteAllText($runtime.StatePath, [Management.Automation.PSSerializer]::Serialize($global:PraGateAd, 35))
+            $recover = Invoke-GateProcess $runtime -Certificate @{Action='Recover';Mode='Apply';Phase='AD';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=$source.Path;Identity='USER3'} -TimeoutSeconds 120
+            $recover.ExitCode | Should -Be 2 -Because ($recover.Output + $recover.Error)
+            $recoverPath = @(Get-ChildItem -LiteralPath $runtime.State.BackupFolder -Recurse -File -Filter 'Recover-*.json')[0].FullName
+            $cloud = Invoke-GateProcess $runtime @{Action='Recover';Mode='Apply';Phase='Cloud';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=$recoverPath;Identity='USER3'} -TimeoutSeconds 120
+            $cloud.ExitCode | Should -Be 2 -Because ($cloud.Output + $cloud.Error)
+            $printed = @($cloud.MainResult.NextSteps | Where-Object { $_ -match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Finalize ' } | Select-Object -Last 1)[0]
+            $printed | Should -Not -BeNullOrEmpty
+            $tokens = [Management.Automation.Language.Parser]::ParseInput($printed, [ref]$null, [ref]$null).Find({ param($n) $n -is [Management.Automation.Language.CommandAst] }, $true).CommandElements
+            $parsed = @{}
+            for ($position = 1; $position -lt $tokens.Count; $position++) { if ($tokens[$position] -is [Management.Automation.Language.CommandParameterAst]) { $parsed[$tokens[$position].ParameterName] = [string]$tokens[$position + 1].Value } }
+            @($parsed.Keys | Sort-Object) | Should -Be @('Action', 'Batch', 'ExpectedFingerprint', 'Identity', 'Mode') -Because $printed
+            $parsed.Identity | Should -BeExactly 'USER3'
+            $parsed.Batch | Should -Match '^PRA-SYNTHETIC_GATE-Finalize-[0-9a-f]{8}-for-AD\.zip$'
+            $other = New-GateRuntime -Name 'finalize-selection-ad-330g' -Shared13 -Case CloudConfirmed13
+            $inbox = Join-Path $other.State.BackupFolder 'Inbox'; $null = New-Item -ItemType Directory -Path $inbox -Force
+            $package = [string]$cloud.MainResult.TransferPackage
+            Copy-Item -LiteralPath $package, ($package + '.sha256') -Destination $inbox
+            $parsed.ConfigPath = $other.ConfigPath; $parsed.Force = $true
+            $ran = Invoke-GateProcess $other $parsed -TimeoutSeconds 120
+            ([string]$ran.Output + [string]$ran.Error) | Should -Match 'is the one given with -ExpectedFingerprint'
+            ([string]$ran.Output + [string]$ran.Error) | Should -Not -Match "Identity '.*' is not authorised by this Finalize package"
+        } finally { $env:PRA_EVENT_FILE = $oldEventPath }
+    }
+}

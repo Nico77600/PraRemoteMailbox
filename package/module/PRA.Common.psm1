@@ -5469,6 +5469,8 @@ function Get-PraRerunCommand {
     <# The command that runs this run again: the command line of the entry script when it gave the context a way to write one, otherwise the action, phase and batch of the context. #>
     param([hashtable]$Context)
     $action = [string](Get-PraValue $Context 'Action' ''); $phase = [string](Get-PraValue $Context 'Phase' ''); $batch = [string](Get-PraValue $Context 'BatchId' '')
+    $hook = Get-PraValue $Context 'RerunCommandFor' $null
+    if ($hook -is [scriptblock]) { return [string](& $hook $action $phase $batch) }
     $hook = Get-PraValue $Context 'CommandLineFor' $null
     if ($hook -is [scriptblock]) { return [string](& $hook $action $phase $batch) }
     $parts = @('.\Invoke-PraRemoteMailbox.ps1', "-Action $action")
