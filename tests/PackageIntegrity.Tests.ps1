@@ -362,11 +362,15 @@ Describe 'Controlled fixture - real verifier, bootstrap, hash and path logic (si
         $case = Copy-Case
         $moved = Join-Path $script:Work ('moved-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
         Move-Item -LiteralPath (Join-Path $case $Path) -Destination $moved
-        $null = New-Item -ItemType Junction -Path (Join-Path $case $Path) -Target $moved
-        $verifier = if ($Path -eq 'module') { Join-Path $moved 'Test-PackageIntegrity.ps1' } else { Join-Path $case 'module\Test-PackageIntegrity.ps1' }
-        $result = Invoke-Pwsh -Arguments @('-File', $verifier, '-Root', $case, '-Distribution')
-        $result.Code | Should -Not -Be 0
-        $result.Text | Should -Match 'Package integrity:'
+        $link = Join-Path $case $Path
+        $null = New-Item -ItemType Junction -Path $link -Target $moved
+        try {
+            $verifier = if ($Path -eq 'module') { Join-Path $moved 'Test-PackageIntegrity.ps1' } else { Join-Path $case 'module\Test-PackageIntegrity.ps1' }
+            $result = Invoke-Pwsh -Arguments @('-File', $verifier, '-Root', $case, '-Distribution')
+            $result.Code | Should -Not -Be 0
+            $result.Text | Should -Match 'Package integrity:'
+        }
+        finally { [IO.Directory]::Delete($link, $false) }
     }
     It 'fails the entry (CLI and GUI) before any import, configuration or operation when a stable file changed' {
         $case = Copy-Case
@@ -617,10 +621,14 @@ Describe 'Release 3.3.0 - a reparse point is judged by its tag, and the generate
         $case = Copy-Case
         $moved = Join-Path $script:Work ('tagmoved-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
         Move-Item -LiteralPath (Join-Path $case 'templates') -Destination $moved
-        $null = New-Item -ItemType Junction -Path (Join-Path $case 'templates') -Target $moved
-        $result = Invoke-Verifier $case -Distribution
-        $result.Code | Should -Not -Be 0
-        $result.Text | Should -Match 'Package integrity: reparse[- ]point.*not accepted \(tag 0xA0000003\)'
+        $link = Join-Path $case 'templates'
+        $null = New-Item -ItemType Junction -Path $link -Target $moved
+        try {
+            $result = Invoke-Verifier $case -Distribution
+            $result.Code | Should -Not -Be 0
+            $result.Text | Should -Match 'Package integrity: reparse[- ]point.*not accepted \(tag 0xA0000003\)'
+        }
+        finally { [IO.Directory]::Delete($link, $false) }
     }
 }
 

@@ -25,6 +25,24 @@ BeforeAll {
     }
     $global:PraGate.Source = Join-Path $global:PraGate.Release 'package'
     $null = New-Item -ItemType Directory -Path $global:PraGate.Root -Force
+    function global:Remove-GateReparsePoint {
+        param([Parameter(Mandatory)][string]$Root)
+        if (-not [IO.Directory]::Exists($Root)) { return }
+        $found = [Collections.Generic.List[string]]::new()
+        $pending = [Collections.Generic.Stack[string]]::new()
+        $pending.Push($Root)
+        while ($pending.Count -gt 0) {
+            $folder = $pending.Pop()
+            try { $children = [IO.DirectoryInfo]::new($folder).GetFileSystemInfos() } catch { continue }
+            foreach ($child in $children) {
+                if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { $found.Add($child.FullName) }
+                elseif (($child.Attributes -band [IO.FileAttributes]::Directory) -ne 0) { $pending.Push($child.FullName) }
+            }
+        }
+        foreach ($path in @($found | Sort-Object { $_.Length } -Descending)) {
+            try { if ([IO.Directory]::Exists($path)) { [IO.Directory]::Delete($path, $false) } else { [IO.File]::Delete($path) } } catch { $null = $_ }
+        }
+    }
     . (Join-Path $PSScriptRoot 'IntegrityFixture.ps1')
     $global:PraGate.Package = Join-Path $global:PraGate.Root 'package-fixture'
     New-PraIntegrityFixture -SourcePackage $global:PraGate.Source -Destination $global:PraGate.Package -Changelog (Join-Path $global:PraGate.Release 'CHANGELOG.md')
@@ -836,7 +854,7 @@ exit `$code
             }
         }
         if ($stopped) { throw ('SYNTHETIC controlled stop: '+$stopped+'; peakPrivateBytes='+$peakPrivate+'; timeoutSeconds='+$TimeoutSeconds) }
-        [pscustomobject]@{ExitCode=$code;Output=$out;Error=$err;Runtime=$Runtime;Events=$record.Events;MainResult=$mainSummary;PeakPrivateBytes=$peakPrivate;PeakWorkingSetBytes=$peakWorkingSet;MemorySamples=$samples;RuntimeMilliseconds=$clock.ElapsedMilliseconds;WatchdogStopped=$stopped}
+        [pscustomobject]@{ExitCode=$code;Output=($out -replace "\x1B\[[0-9;?]*[ -/]*[@-~]", '');Error=($err -replace "\x1B\[[0-9;?]*[ -/]*[@-~]", '');Runtime=$Runtime;Events=$record.Events;MainResult=$mainSummary;PeakPrivateBytes=$peakPrivate;PeakWorkingSetBytes=$peakWorkingSet;MemorySamples=$samples;RuntimeMilliseconds=$clock.ElapsedMilliseconds;WatchdogStopped=$stopped}
     }
     function global:New-GateSourceBundles {
         param($Context,[switch]$ApplySnapshots)
@@ -7946,8 +7964,8 @@ Describe 'Release 3.1.2 - cloud module versions, hand-over exit code, refused wr
             $out = $process.StandardOutput.ReadToEndAsync(); $err = $process.StandardError.ReadToEndAsync()
             $process.WaitForExit(60000) | Should -BeTrue -Because 'the script must not wait for an answer'
             $process.ExitCode | Should -Be 1
-            $text = ($out.Result + $err.Result) -replace '\s+', ' '
-            $text | Should -Match '-Action is missing: nothing was done\. Give the task: -Action Convert, Recover, Finalize or Check'
+            $text = (($out.Result + $err.Result) -replace "\x1B\[[0-9;?]*[ -/]*[@-~]", '') -replace '\s+', ' '
+            $text | Should -Match '-Action is missing: nothing was done\. Give the task: -Action Convert, Recover, Finalize, Check or Cleanup'
             $text | Should -Match 'Example: \.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Mode Preview'
         } finally { if (-not $process.HasExited) { $process.Kill() }; $process.Dispose() }
     }
@@ -9754,8 +9772,9 @@ AfterAll {
     if ($env:PRA_GATE_EVIDENCE) {
         [IO.File]::WriteAllText((Join-Path $env:PRA_GATE_EVIDENCE 'fixture-provenance.txt'),"SYNTHETIC ONLY. AD and ADSync from temporary PSModulePath; production main/Common/Directory copied unchanged. Main Cloud replaced by declared synthetic barrier. No real AD/EXO/Graph/ADSync executed. Temporary fixture root: $($global:PraGate.Root)")
     }
+    Remove-GateReparsePoint -Root $global:PraGate.Root
     if ([IO.Directory]::Exists($global:PraGate.Root)) { [IO.Directory]::Delete($global:PraGate.Root,$true) }
-    foreach ($name in @('Read-PraGlobalReportData','Import-PraGateGraphProxy','Register-PraTestProxy','New-GateUser','New-GateRuntime','New-GateContext','Get-GateEvents','Set-GateConfigText','Get-GateWrites','Save-GateDeltaEvidence','Invoke-GateProcess','New-GateSourceBundles','Get-GateCodec','Get-GateExpectedNodes','Assert-GateWireSnapshot','Save-GateOomEvidence')) { Remove-Item -LiteralPath ('Function:\'+$name) -ErrorAction SilentlyContinue }
+    foreach ($name in @('Read-PraGlobalReportData','Import-PraGateGraphProxy','Register-PraTestProxy','New-GateUser','New-GateRuntime','New-GateContext','Get-GateEvents','Set-GateConfigText','Get-GateWrites','Save-GateDeltaEvidence','Invoke-GateProcess','New-GateSourceBundles','Get-GateCodec','Get-GateExpectedNodes','Assert-GateWireSnapshot','Save-GateOomEvidence','Remove-GateReparsePoint')) { Remove-Item -LiteralPath ('Function:\'+$name) -ErrorAction SilentlyContinue }
     Remove-Variable PraGateAd,PraGate -Scope Global -ErrorAction SilentlyContinue
 }
 
@@ -20097,6 +20116,7 @@ Describe 'Release 3.3.0 - the cleanup helper: what it lists, what it never lists
         $script:E334Convert = 'aaaaaaaa11111111aaaaaaaa11111111'; $script:E334Recover = 'bbbbbbbb22222222bbbbbbbb22222222'
         $script:E334Guids = @('00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000002')
     }
+    AfterAll { Remove-GateReparsePoint -Root $script:E334Root }
     It 'lists the stale Preview folders (more than 24 hours, made of the folders of a package) and nothing else of the logs folder, and deletes them only in the Apply with the typed word (<Culture>)' -ForEach @(@{ Culture = 'en-US' }, @{ Culture = 'fr-FR' }) {
         Use-E334Culture $Culture {
             $tree = New-E334Tree
@@ -20276,28 +20296,31 @@ Describe 'Release 3.3.0 - the cleanup helper: what it lists, what it never lists
         $outside = Join-Path $tree.Root 'outside'; $null = New-Item -ItemType Directory -Path $outside -Force; [IO.File]::WriteAllText((Join-Path $outside 'precious.txt'), 'keep')
         $convert = New-E334Batch $tree.Backups $script:E334Convert
         $recover = New-E334Batch $tree.Backups $script:E334Recover -Operation Recover -SourceHash $convert.Sha -Restored $script:E334Guids
-        $null = New-Item -ItemType Junction -Path (Join-Path $convert.Folder 'link') -Target $outside
-        Set-E334Age $recover.Folder 100
-        $found = Get-PraCleanupCandidate -Config $tree.Config -TempFolder $tree.Temp
-        @($found.Items | Where-Object Kind -EQ 'Batch').Count | Should -Be 0
-        (@($found.Kept | Where-Object { $_.Path -eq $convert.Folder })[0].Reason) | Should -Match 'reparse point that is not accepted is inside'
-        Test-Path -LiteralPath (Join-Path $outside 'precious.txt') | Should -BeTrue
-        $stale = Join-Path $tree.Logs 'preview-0123456789ab'; $null = New-Item -ItemType Directory -Path (Join-Path $stale ('Batch-' + $script:E334Convert)) -Force; Set-E334Age $stale 3
-        $listed = Get-PraCleanupCandidate -Config $tree.Config -TempFolder $tree.Temp
-        @($listed.Items | Where-Object Path -EQ $stale).Count | Should -Be 1
-        $null = New-Item -ItemType Junction -Path (Join-Path $stale ('Batch-' + $script:E334Convert) + '\sneaky') -Target $outside
-        $done = Invoke-PraCleanup -Config $tree.Config -Item @($listed.Items | Where-Object Path -EQ $stale) -ConfirmationWord 'cleanup' -TempFolder $tree.Temp
-        @($done.Deleted).Count | Should -Be 0
-        @($done.Skipped) | Should -Be @($stale)
-        Test-Path -LiteralPath (Join-Path $outside 'precious.txt') | Should -BeTrue
-        $linkedLogs = Join-Path $tree.Root 'linked-logs'
-        $null = New-Item -ItemType Junction -Path $linkedLogs -Target $outside
-        $config = @{ Environment = 'LAB'; Storage = @{ BackupFolder = $tree.Backups }; Logging = @{ Folder = $linkedLogs }; Report = @{ Folder = $tree.Reports }; Cleanup = @{ OlderThanDays = 30 } }
-        [IO.File]::WriteAllText((Join-Path $outside 'PRA_x_1a2b3c4d.log'), 'Audit: host=x'); Set-E334Age (Join-Path $outside 'PRA_x_1a2b3c4d.log') 100
-        $viaLink = Get-PraCleanupCandidate -Config $config -TempFolder $tree.Temp
-        @($viaLink.Items | Where-Object Kind -EQ 'Log').Count | Should -Be 0
-        @($viaLink.Notes).Count | Should -Be 1
-        $viaLink.Notes[0] | Should -Match 'is a reparse point that is not accepted: nothing is listed in it'
+        try {
+            $null = New-Item -ItemType Junction -Path (Join-Path $convert.Folder 'link') -Target $outside
+            Set-E334Age $recover.Folder 100
+            $found = Get-PraCleanupCandidate -Config $tree.Config -TempFolder $tree.Temp
+            @($found.Items | Where-Object Kind -EQ 'Batch').Count | Should -Be 0
+            (@($found.Kept | Where-Object { $_.Path -eq $convert.Folder })[0].Reason) | Should -Match 'reparse point that is not accepted is inside'
+            Test-Path -LiteralPath (Join-Path $outside 'precious.txt') | Should -BeTrue
+            $stale = Join-Path $tree.Logs 'preview-0123456789ab'; $null = New-Item -ItemType Directory -Path (Join-Path $stale ('Batch-' + $script:E334Convert)) -Force; Set-E334Age $stale 3
+            $listed = Get-PraCleanupCandidate -Config $tree.Config -TempFolder $tree.Temp
+            @($listed.Items | Where-Object Path -EQ $stale).Count | Should -Be 1
+            $null = New-Item -ItemType Junction -Path (Join-Path $stale ('Batch-' + $script:E334Convert) + '\sneaky') -Target $outside
+            $done = Invoke-PraCleanup -Config $tree.Config -Item @($listed.Items | Where-Object Path -EQ $stale) -ConfirmationWord 'cleanup' -TempFolder $tree.Temp
+            @($done.Deleted).Count | Should -Be 0
+            @($done.Skipped) | Should -Be @($stale)
+            Test-Path -LiteralPath (Join-Path $outside 'precious.txt') | Should -BeTrue
+            $linkedLogs = Join-Path $tree.Root 'linked-logs'
+            $null = New-Item -ItemType Junction -Path $linkedLogs -Target $outside
+            $config = @{ Environment = 'LAB'; Storage = @{ BackupFolder = $tree.Backups }; Logging = @{ Folder = $linkedLogs }; Report = @{ Folder = $tree.Reports }; Cleanup = @{ OlderThanDays = 30 } }
+            [IO.File]::WriteAllText((Join-Path $outside 'PRA_x_1a2b3c4d.log'), 'Audit: host=x'); Set-E334Age (Join-Path $outside 'PRA_x_1a2b3c4d.log') 100
+            $viaLink = Get-PraCleanupCandidate -Config $config -TempFolder $tree.Temp
+            @($viaLink.Items | Where-Object Kind -EQ 'Log').Count | Should -Be 0
+            @($viaLink.Notes).Count | Should -Be 1
+            $viaLink.Notes[0] | Should -Match 'is a reparse point that is not accepted: nothing is listed in it'
+        }
+        finally { Remove-GateReparsePoint -Root $tree.Root }
     }
     It 'lists the logs, transcripts, reports and effective configurations that carry the mark of the tool and are old enough, never the current run, and never a file that only has the name (<Culture>)' -ForEach @(@{ Culture = 'en-US' }, @{ Culture = 'fr-FR' }) {
         Use-E334Culture $Culture {
