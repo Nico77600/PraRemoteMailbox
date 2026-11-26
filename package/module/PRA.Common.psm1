@@ -2448,14 +2448,7 @@ function Invoke-PraTransferPackage {
         $nextCommand = [string](Get-PraValue $manifest 'NextCommand' '')
         if ($nextCommand.Length -gt 1000) { throw 'Transfer package: invalid NextCommand in transfer.json.' }
         # The objects of the batch that the package is for (optional): read as data, never applied by the engine; the console and the messages show them.
-        $selectionIdentity = ''; $selectionScope = ''
-        $selectionData = Get-PraValue $manifest 'Selection' $null
-        if ($null -ne $selectionData) {
-            $recordedIdentity = Get-PraValue $selectionData 'Identity' ''; $recordedScope = Get-PraValue $selectionData 'Scope' ''
-            if ($selectionData -is [string] -or $selectionData -is [Array] -or $selectionData -is [ValueType] -or $recordedIdentity -isnot [string] -or $recordedScope -isnot [string] -or $recordedIdentity.Length -gt 1024 -or $recordedIdentity -match '[\x00-\x1f\x7f]' -or ($recordedScope -and -not (Test-PraOrdinalIn $recordedScope @('All', 'UsersOnly', 'SharedOnly') -IgnoreCase))) { throw 'Transfer package: invalid Selection in transfer.json.' }
-            $selectionIdentity = $recordedIdentity
-            $selectionScope = if ($recordedScope) { @('All', 'UsersOnly', 'SharedOnly') | Where-Object { Test-PraOrdinalIgnoreCaseEqual $_ $recordedScope } | Select-Object -First 1 } else { '' }
-        }
+        $selection = ConvertFrom-PraSelectionData (Get-PraValue $manifest 'Selection' $null)
         $recordedTenant = [string](Get-PraValue $manifest 'TenantId' ''); if ($recordedTenant -notmatch '\A[0-9A-Fa-f-]{36}\z') { $recordedTenant = '' }
         $recordedSid = [string](Get-PraValue $manifest 'DomainSid' ''); if ($recordedSid -notmatch '\AS-1-5-21(-[0-9]{1,10}){3}\z') { $recordedSid = '' }
         $recordedRoot = [string](Get-PraValue $manifest 'DomainDnsRoot' ''); if ($recordedRoot -notmatch '\A[A-Za-z0-9.-]{1,255}\z') { $recordedRoot = '' }
@@ -2509,7 +2502,7 @@ function Invoke-PraTransferPackage {
             Sha256 = $zipHash; Direction = [string]$script:PraTransferKinds[$kind].Direction; Folders = [string[]]$folders; NextCommand = $nextCommand
             Fingerprint = (Format-PraFingerprint $zipHash); TenantId = $recordedTenant; DomainSid = $recordedSid; DomainDnsRoot = $recordedRoot
             Entries = @($expected.Keys | Get-PraOrdinalSorted | ForEach-Object { [pscustomobject]@{ Name = [string]$_; Size = [long]$expected[$_].Size; Sha256 = [string]$expected[$_].Sha256 } })
-            Selection = [pscustomobject]@{ Identity = [string]$selectionIdentity; Scope = [string]$selectionScope }
+            Selection = $selection
         }
         if (-not $Extract) { return $info }
         if ($null -ne $BeforeExtract) { & $BeforeExtract $info }
@@ -3007,7 +3000,7 @@ function Get-PraTransferPackage {
     $result = [pscustomobject][ordered]@{
         Path = $Path; Name = ''; Valid = $false; Error = ''; Kind = ''; Environment = ''; CreatedUtc = ''; ToolVersion = ''; BatchId = ''
         SizeBytes = [long]0; EntryCount = 0; Sha256 = ''; Direction = ''; Folders = [string[]]@(); NextCommand = ''
-        Fingerprint = ''; TenantId = ''; DomainSid = ''; DomainDnsRoot = ''; Entries = @(); Selection = [pscustomobject]@{ Identity = ''; Scope = '' }
+        Fingerprint = ''; TenantId = ''; DomainSid = ''; DomainDnsRoot = ''; Entries = @(); Selection = [pscustomobject]@{ Identity = ''; Scope = ''; Note = '' }
     }
     try {
         $result.Path = [IO.Path]::GetFullPath($Path); $result.Name = [IO.Path]::GetFileName($result.Path)
@@ -3282,41 +3275,101 @@ function Get-PraVerifiedMarkerPath {
     return (Join-Path (Join-Path $BackupFolder 'Imported') ($Id.ToLowerInvariant() + '.verified.json'))
 }
 
+function Get-PraMarkerFileHash {
+    <# The SHA-256 of the first file of a batch folder that matches the pattern and is not a side file (checksum, phase data, journal), or '' when there is none: what a verified marker records for the manifest and for the AD proof. #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string]$Folder, [Parameter(Mandatory)][string]$Pattern)
+    foreach ($file in [IO.Directory]::GetFiles($Folder, $Pattern)) {
+        $leaf = [IO.Path]::GetFileName($file)
+        if ($leaf.EndsWith('.sha256', [StringComparison]::OrdinalIgnoreCase) -or $leaf.StartsWith('PhaseData-', [StringComparison]::OrdinalIgnoreCase) -or $leaf.StartsWith('PhaseEvents-', [StringComparison]::OrdinalIgnoreCase) -or $leaf.StartsWith('Journal-', [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $stream = [IO.File]::Open($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        try { return (Get-PraStreamSha256 $stream) } finally { $stream.Dispose() }
+    }
+    return ''
+}
+
+function ConvertFrom-PraSelectionData {
+    <# The objects that a package is for, read as data and never refused: Identity (text of at most 1024 characters without a control character) and Scope (All, UsersOnly or SharedOnly, in any letter case). What cannot be read is left out and Note says what, so that the caller warns. #>
+    [CmdletBinding()]
+    param([AllowNull()]$Data)
+    $notes = New-Object 'Collections.Generic.List[string]'
+    $identity = ''; $scope = ''
+    if ($null -ne $Data) {
+        if ($Data -is [string] -or $Data -is [Array] -or $Data -is [ValueType]) { $notes.Add('the selection is not an object and is ignored') }
+        else {
+            $recordedIdentity = Get-PraValue $Data 'Identity' ''; $recordedScope = Get-PraValue $Data 'Scope' ''
+            if ($recordedIdentity -isnot [string]) { $notes.Add('the identity is not text and is left out') }
+            elseif ($recordedIdentity.Length -gt 1024) { $notes.Add('the identity is longer than 1024 characters and is left out') }
+            elseif ($recordedIdentity -match '[\x00-\x1f\x7f]') { $notes.Add('the identity holds a control character and is left out') }
+            else { $identity = $recordedIdentity }
+            if ($recordedScope -isnot [string]) { $notes.Add('the scope is not text and is left out') }
+            elseif ($recordedScope) {
+                $canonical = @('All', 'UsersOnly', 'SharedOnly') | Where-Object { Test-PraOrdinalIgnoreCaseEqual $_ $recordedScope } | Select-Object -First 1
+                if ($canonical) { $scope = [string]$canonical } else { $notes.Add(('the scope ''{0}'' is not known to this version and is left out' -f (Get-PraSafeText $recordedScope))) }
+            }
+        }
+    }
+    return [pscustomobject]@{ Identity = [string]$identity; Scope = [string]$scope; Note = ($notes -join '; ') }
+}
+
+function Get-PraImportOwnFolder {
+    <# The folder of an imported package that carries the batch of the package itself (Batch-<id> or Finalize-<id>, by the kind of the package), or '' when it is not among the folders: the other folders are batches that the package only brings along. #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)]$Imported)
+    $kind = [string](Get-PraValue $Imported 'Kind' '')
+    if (-not $script:PraTransferKinds.ContainsKey($kind)) { return '' }
+    $wanted = [string]$script:PraTransferKinds[$kind].Prefix + [string](Get-PraValue $Imported 'BatchId' '')
+    foreach ($folder in @($Imported.Folders)) { if (Test-PraOrdinalIgnoreCaseEqual ([IO.Path]::GetFileName(([string]$folder).TrimEnd('\'))) $wanted) { return [string]$folder } }
+    return ''
+}
+
 function Write-PraVerifiedMarker {
     <#
     .SYNOPSIS
         Records, for a folder that arrived or was made here, that its origin was verified: Origin Local (made by this server) or Package (imported from a zip with this SHA-256 and this verdict on its .auth file),
         the full path of the folder and the SHA-256 of its manifest and of its AD proof. A later verification replaces an Absent or Invalid verdict; a Valid verdict is never replaced by a weaker one. Best effort.
+    .PARAMETER Selection
+        The objects that the package is for (Identity, Scope and Kind, the kind of the package), recorded only for the folder of the package's own batch. A Valid verdict that is kept keeps its record, and its Selection is replaced by this one (or removed).
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$BackupFolder, [Parameter(Mandatory)][string]$FolderPath, [Parameter(Mandatory)][string]$Origin, [string]$Sha256 = '', [string]$Auth = '', $Selection = $null)
     $full = [IO.Path]::GetFullPath($FolderPath).TrimEnd('\')
     $id = ([IO.Path]::GetFileName($full)) -replace '(?i)\A(Finalize|Batch)-', ''
-    $hashOf = {
-        param([string]$Pattern)
-        foreach ($file in [IO.Directory]::GetFiles($full, $Pattern)) {
-            $leaf = [IO.Path]::GetFileName($file)
-            if ($leaf.EndsWith('.sha256', [StringComparison]::OrdinalIgnoreCase) -or $leaf.StartsWith('PhaseData-', [StringComparison]::OrdinalIgnoreCase) -or $leaf.StartsWith('PhaseEvents-', [StringComparison]::OrdinalIgnoreCase) -or $leaf.StartsWith('Journal-', [StringComparison]::OrdinalIgnoreCase)) { continue }
-            $stream = [IO.File]::Open($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
-            try { return (Get-PraStreamSha256 $stream) } finally { $stream.Dispose() }
-        }
-        return ''
-    }
+    $selected = ConvertFrom-PraSelectionData $Selection
+    $selectionRecord = $null
+    $selectedKind = [string](Get-PraValue $Selection 'Kind' '')
+    if (($selected.Identity -or $selected.Scope) -and $script:PraTransferKinds.ContainsKey($selectedKind)) { $selectionRecord = [ordered]@{ Identity = $selected.Identity; Scope = $selected.Scope; Kind = $selectedKind } }
     $path = Get-PraVerifiedMarkerPath -BackupFolder $BackupFolder -Id $id
     if ([IO.File]::Exists($path)) {
-        try { $old = [IO.File]::ReadAllText($path) | ConvertFrom-PraJson; if ((Test-PraOrdinalEqual ([string](Get-PraValue $old 'Auth' '')) 'Valid') -and (Test-PraOrdinalEqual ([string](Get-PraValue $old 'Origin' '')) $Origin) -and -not (Test-PraOrdinalEqual $Auth 'Valid')) { return }; } catch { $null = $_ }
+        $kept = $false
+        try {
+            $old = [IO.File]::ReadAllText($path) | ConvertFrom-PraJson
+            $kept = (Test-PraOrdinalEqual ([string](Get-PraValue $old 'Auth' '')) 'Valid') -and (Test-PraOrdinalEqual ([string](Get-PraValue $old 'Origin' '')) $Origin) -and -not (Test-PraOrdinalEqual $Auth 'Valid')
+        } catch { $null = $_ }
+        if ($kept) {
+            # The verdict stays as it is; the selection recorded is the one of this import.
+            try {
+                $record = [IO.File]::ReadAllText($path) | ConvertFrom-Json -AsHashtable
+                if ($null -ne $selectionRecord) { $record['Selection'] = $selectionRecord } else { $record.Remove('Selection') }
+                $temporary = $path + '.' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.tmp'
+                [IO.File]::WriteAllText($temporary, ($record | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding($false)))
+                [IO.File]::Move($temporary, $path, $true)
+            } catch { $null = $_ }
+            return
+        }
     }
     Initialize-PraPrivateFolder -Path (Split-Path $path -Parent)
-    $record = [ordered]@{ Origin = $Origin; Path = $full; ManifestSha256 = (& $hashOf '*Finalize*.json'); StateSha256 = (& $hashOf 'State-*.json'); Sha256 = $Sha256; Auth = $Auth; Utc = [DateTime]::UtcNow.ToString('o') }
-    $selectedIdentity = [string](Get-PraValue $Selection 'Identity' ''); $selectedScope = [string](Get-PraValue $Selection 'Scope' '')
-    if ($selectedIdentity -or $selectedScope) { $record['Selection'] = [ordered]@{ Identity = $selectedIdentity; Scope = $selectedScope } }
+    $record = [ordered]@{ Origin = $Origin; Path = $full; ManifestSha256 = (Get-PraMarkerFileHash -Folder $full -Pattern '*Finalize*.json'); StateSha256 = (Get-PraMarkerFileHash -Folder $full -Pattern 'State-*.json'); Sha256 = $Sha256; Auth = $Auth; Utc = [DateTime]::UtcNow.ToString('o') }
+    if ($null -ne $selectionRecord) { $record['Selection'] = $selectionRecord }
     $temporary = $path + '.' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.tmp'
-    [IO.File]::WriteAllText($temporary, ($record | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))
+    [IO.File]::WriteAllText($temporary, ($record | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding($false)))
     [IO.File]::Move($temporary, $path, $true)
 }
 
 function Get-PraImportSelection {
-    <# The objects that the package of a folder is for, as its verified marker records them: Identity and Scope (read as data, checked again here), or $null when the folder has no marker or its package named none. #>
+    <# The objects that the package of a folder is for, as the verified marker of the folder records them: Identity, Scope and Kind (the kind of the package). $null when the folder has no marker of an import, the marker does not name this folder or its files have changed since, the package named no object, or it named the whole batch. Read as data: what cannot be read is left out. #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$BackupFolder, [Parameter(Mandatory)][string]$FolderPath)
     try {
@@ -3325,14 +3378,16 @@ function Get-PraImportSelection {
         $path = Get-PraVerifiedMarkerPath -BackupFolder $BackupFolder -Id $id
         if (-not [IO.File]::Exists($path)) { return $null }
         $marker = [IO.File]::ReadAllText($path) | ConvertFrom-PraJson
-        if (-not (Test-PraOrdinalIgnoreCaseEqual ([string](Get-PraValue $marker 'Path' '')) $full)) { return $null }
-        $selection = Get-PraValue $marker 'Selection' $null
-        if ($null -eq $selection -or $selection -is [string] -or $selection -is [Array] -or $selection -is [ValueType]) { return $null }
-        $identity = Get-PraValue $selection 'Identity' ''; $scope = Get-PraValue $selection 'Scope' ''
-        if ($identity -isnot [string] -or $scope -isnot [string] -or $identity.Length -gt 1024 -or $identity -match '[\x00-\x1f\x7f]' -or ($scope -and -not (Test-PraOrdinalIn $scope @('All', 'UsersOnly', 'SharedOnly') -IgnoreCase))) { return $null }
-        if (-not $identity -and -not $scope) { return $null }
-        $canonical = if ($scope) { @('All', 'UsersOnly', 'SharedOnly') | Where-Object { Test-PraOrdinalIgnoreCaseEqual $_ $scope } | Select-Object -First 1 } else { '' }
-        return [pscustomobject]@{ Identity = $identity; Scope = [string]$canonical }
+        if (-not (Test-PraOrdinalEqual ([string](Get-PraValue $marker 'Origin' '')) 'Package') -or -not (Test-PraOrdinalIgnoreCaseEqual ([string](Get-PraValue $marker 'Path' '')) $full)) { return $null }
+        $recorded = Get-PraValue $marker 'Selection' $null
+        if ($null -eq $recorded) { return $null }
+        $selected = ConvertFrom-PraSelectionData $recorded
+        $kind = [string](Get-PraValue $recorded 'Kind' '')
+        if (-not $script:PraTransferKinds.ContainsKey($kind)) { return $null }
+        $scope = if (Test-PraOrdinalIgnoreCaseEqual $selected.Scope 'All') { '' } else { $selected.Scope }
+        if (-not $selected.Identity -and -not $scope) { return $null }
+        if (-not (Test-PraOrdinalIgnoreCaseEqual ([string](Get-PraValue $marker 'ManifestSha256' '')) (Get-PraMarkerFileHash -Folder $full -Pattern '*Finalize*.json')) -or -not (Test-PraOrdinalIgnoreCaseEqual ([string](Get-PraValue $marker 'StateSha256' '')) (Get-PraMarkerFileHash -Folder $full -Pattern 'State-*.json'))) { return $null }
+        return [pscustomobject]@{ Identity = $selected.Identity; Scope = $scope; Kind = $kind }
     }
     catch { return $null }
 }
@@ -6882,7 +6937,7 @@ function Write-PraCertificateWarning {
 #endregion
 
 Export-ModuleMember -Function Register-PraObjectName, Get-PraList, ConvertTo-PraImmutableId, Get-PraSourceAnchor, Register-PraObjectBackup, Save-PraPhaseData, Copy-PraPhaseData, Copy-PraPhaseFile, Read-PraPhaseData, New-PraPhaseRecord, Get-PraGlobalModel, Write-PraGlobalReport, Write-PraGlobalReportHtml, Write-PraGlobalReportCsv, Write-PraGlobalEventsCsv, Write-PraGlobalIssuesCsv, Get-PraGlobalJourney, Test-PraBatchSideFile, Write-PraRetentionProof, Get-PraRetentionProof, Test-PraRetentionCheckRecord, Test-PraCloudMailboxKept, Get-PraBatchApplyState, Get-PraConvertCloudDone, Test-PraGlobalReportWanted, Limit-PraText, Get-PraEventObjectName, Test-PraOrdinalEqual, Test-PraOrdinalIgnoreCaseEqual, Test-PraOrdinalIn, Test-PraOrdinalIgnoreCaseIn, Get-PraOrdinalSorted, Get-PraOrdinalUnique, New-PraRecordIndex, Get-PraRecordIndex, Find-PraRecord, Compare-PraX500Address, ConvertFrom-PraJson, Get-PraNativeProcessApi, Read-PraCsvText, Get-PraToolVersion, Get-PraCloudModuleReport, New-PraPrivateDirectorySecurity, Initialize-PraPrivateFolder, ConvertTo-PraCsvCell, Get-PraValue, Format-PraDuration, Add-PraIssue, Write-PraLog, Write-PraItem, Write-PraBanner, Write-PraStep,
-    Write-PraSummary, Write-PraHost, Resolve-PraPath, Import-PraConfiguration, Test-PraScopeConfiguration, Initialize-PraAudit, Get-PraOutcome, Complete-PraRun, Write-PraEvent, Get-PraWin32ErrorText, Test-PraOwnEntryProcess, Get-PraTargetOverride, Read-PraTargetCsv, Write-PraProgress, Get-PraTransferPackageName, Get-PraTransferPackage, Import-PraTransferPackage, New-PraTransferPackage, New-PraEffectiveConfiguration, Get-PraConfigurationDifference, Get-PraPhysicalPath, Write-PraRuntimeReport, Write-PraRunWarning, Add-PraOverride, Initialize-PraWindowsEvent, Write-PraApplyStarted, Get-PraFolderExposure, Write-PraFolderExposure, Format-PraExposureRefusal, Initialize-PraInboxFolder, Write-PraRunSetting, Write-PraCertificateWarning, Format-PraFingerprint, Test-PraFingerprintMatch, Test-PraPackageOrigin, Get-PraRunIdentity, Get-PraIdentityDifference, New-PraAuthKeyFile, Write-PraAuthSidecar, Test-PraAuthSidecar, Test-PraAuthPassphraseEqual, Get-PraAuthVerdict, Get-PraKeyFileExposure, Get-PraVerifiedMarkerPath, Write-PraVerifiedMarker, Test-PraVerifiedMarker, Get-PraFinalizeOriginalComparison, Get-PraOriginalFinding, ConvertTo-PraSafeText, New-PraProtection, Enable-PraProtection, Disable-PraProtection, Get-PraProtection, Test-PraProtectionOn, Get-PraProtectionLabel, Test-PraProtectionKey, Write-PraProtectedFile, Test-PraProtectedFile, Open-PraContentStream, Read-PraFileText, Read-PraFileHead, Get-PraCleanupCandidate, Invoke-PraCleanup, Format-PraCleanupSize, Get-PraImportSelection, Get-PraImportMarkerPath, New-PraImportUndo, Register-PraImportMarker, Undo-PraImport, Test-PraCertificateSignIn
+    Write-PraSummary, Write-PraHost, Resolve-PraPath, Import-PraConfiguration, Test-PraScopeConfiguration, Initialize-PraAudit, Get-PraOutcome, Complete-PraRun, Write-PraEvent, Get-PraWin32ErrorText, Test-PraOwnEntryProcess, Get-PraTargetOverride, Read-PraTargetCsv, Write-PraProgress, Get-PraTransferPackageName, Get-PraTransferPackage, Import-PraTransferPackage, New-PraTransferPackage, New-PraEffectiveConfiguration, Get-PraConfigurationDifference, Get-PraPhysicalPath, Write-PraRuntimeReport, Write-PraRunWarning, Add-PraOverride, Initialize-PraWindowsEvent, Write-PraApplyStarted, Get-PraFolderExposure, Write-PraFolderExposure, Format-PraExposureRefusal, Initialize-PraInboxFolder, Write-PraRunSetting, Write-PraCertificateWarning, Format-PraFingerprint, Test-PraFingerprintMatch, Test-PraPackageOrigin, Get-PraRunIdentity, Get-PraIdentityDifference, New-PraAuthKeyFile, Write-PraAuthSidecar, Test-PraAuthSidecar, Test-PraAuthPassphraseEqual, Get-PraAuthVerdict, Get-PraKeyFileExposure, Get-PraVerifiedMarkerPath, Write-PraVerifiedMarker, Test-PraVerifiedMarker, Get-PraFinalizeOriginalComparison, Get-PraOriginalFinding, ConvertTo-PraSafeText, New-PraProtection, Enable-PraProtection, Disable-PraProtection, Get-PraProtection, Test-PraProtectionOn, Get-PraProtectionLabel, Test-PraProtectionKey, Write-PraProtectedFile, Test-PraProtectedFile, Open-PraContentStream, Read-PraFileText, Read-PraFileHead, Get-PraCleanupCandidate, Invoke-PraCleanup, Format-PraCleanupSize, Get-PraImportSelection, Get-PraImportOwnFolder, Get-PraImportMarkerPath, New-PraImportUndo, Register-PraImportMarker, Undo-PraImport, Test-PraCertificateSignIn
 
 # SIG # Begin signature block
 # MIImKgYJKoZIhvcNAQcCoIImGzCCJhcCAQExDzANBglghkgBZQMEAgEFADB5Bgor

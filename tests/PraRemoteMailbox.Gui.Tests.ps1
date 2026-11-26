@@ -3160,14 +3160,17 @@ Describe 'Release 3.3.0 - the console fills and fixes the objects of an imported
         $runtime = New-GuiTestRoot
         $backups = Join-Path $runtime.Root 'Backups'
         $byIdentity = New-GuiTestBatch -Runtime $runtime -Operation 'Recover'
-        Write-PraVerifiedMarker -BackupFolder $backups -FolderPath $byIdentity.Folder -Origin Package -Sha256 'x' -Auth Valid -Selection ([pscustomobject]@{ Identity = "O$([char]0x2019)Brien"; Scope = '' })
+        Write-PraVerifiedMarker -BackupFolder $backups -FolderPath $byIdentity.Folder -Origin Package -Sha256 'x' -Auth Valid -Selection ([pscustomobject]@{ Identity = "O$([char]0x2019)Brien"; Scope = ''; Kind = 'Recover' })
         $byScope = New-GuiTestBatch -Runtime $runtime -Operation 'Recover'
-        Write-PraVerifiedMarker -BackupFolder $backups -FolderPath $byScope.Folder -Origin Package -Sha256 'x' -Auth Valid -Selection ([pscustomobject]@{ Identity = ''; Scope = 'SharedOnly' })
+        Write-PraVerifiedMarker -BackupFolder $backups -FolderPath $byScope.Folder -Origin Package -Sha256 'x' -Auth Valid -Selection ([pscustomobject]@{ Identity = ''; Scope = 'SharedOnly'; Kind = 'Recover' })
+        # the Convert batch that a Recover package brings along: a marker of an older build that carried the selection of the Recover, and one with a selection of another kind
+        $convertBatch = New-GuiTestBatch -Runtime $runtime
+        Write-PraVerifiedMarker -BackupFolder $backups -FolderPath $convertBatch.Folder -Origin Package -Sha256 'x' -Auth Valid -Selection ([pscustomobject]@{ Identity = 'wrong'; Scope = 'SharedOnly'; Kind = 'Recover' })
         $plain = New-GuiTestBatch -Runtime $runtime -Operation 'Recover'
         Write-PraVerifiedMarker -BackupFolder $backups -FolderPath $plain.Folder -Origin Package -Sha256 'x' -Auth Valid
         $probe = Join-Path $runtime.Root 'wpf-probe-selection.ps1'
         Write-GuiTestFile $probe @'
-param($Common,$Gui,$Root,$Config,$IdentityId,$ScopeId,$PlainId)
+param($Common,$Gui,$Root,$Config,$IdentityId,$ScopeId,$PlainId,$ConvertId)
 $ErrorActionPreference='Stop'
 Import-Module $Common -Force
 Import-Module $Gui -Force
@@ -3211,6 +3214,26 @@ try {
  $request=& (Get-Module PRA.Gui) { Get-PraGuiWindowRequest 'Preview' }
  if($request.Identity -or $request.Scope -cne (& (Get-Module PRA.Gui) { Get-PraGuiField 'Scope' })){throw ('Plain request: '+($request | ConvertTo-Json -Compress))}
  if($c.SelectionInfo.Text){throw ('Plain info: '+$c.SelectionInfo.Text)}
+ # the Convert batch that the Recover package brought along is not the batch of the package: the selection of the Recover is not applied to it, in a rollback list or in the cloud part of a Convert
+ $c.Mode_New.IsChecked=$true; Pump 80
+ $g.BatchFilter='All'; & (Get-Module PRA.Gui) { Update-PraGuiBatchList }; Pump 80
+ $rowConvert=RowOf $g $ConvertId
+ if(-not $rowConvert){throw 'The Convert batch is not listed for a rollback'}
+ $c.BatchList.SelectedItem=$rowConvert; Pump 80
+ $request=& (Get-Module PRA.Gui) { Get-PraGuiWindowRequest 'Preview' }
+ if($request.Identity -or $request.Scope -cne (& (Get-Module PRA.Gui) { Get-PraGuiField 'Scope' })){throw ('Rollback of the Convert batch: '+($request | ConvertTo-Json -Compress))}
+ if($c.SelectionInfo.Text){throw ('Convert batch info: '+$c.SelectionInfo.Text)}
+ & (Get-Module PRA.Gui) { Update-PraGuiVerifyView }
+ if($c.UsedText.Text -cmatch 'wrong|shared mailboxes of the batch only'){throw ('Convert batch used: '+$c.UsedText.Text)}
+ $c.T_Convert.IsChecked=$true; Pump 80
+ $c.Mode_Continue.IsChecked=$true; Pump 80
+ Click $g 'BtnReload'; Pump 80
+ $g.BatchFilter='All'; & (Get-Module PRA.Gui) { Update-PraGuiBatchList }; Pump 80
+ $rowConvert=RowOf $g $ConvertId
+ $c.BatchList.SelectedItem=$rowConvert; Pump 80
+ $request=& (Get-Module PRA.Gui) { Get-PraGuiWindowRequest 'Preview' }
+ if($request.Action -cne 'Convert' -or $request.Phase -cne 'Cloud' -or $request.Identity -or $request.Scope -cne (& (Get-Module PRA.Gui) { Get-PraGuiField 'Scope' })){throw ('Cloud part of the Convert batch: '+($request | ConvertTo-Json -Compress))}
+ if($c.SelectionInfo.Text){throw ('Convert cloud info: '+$c.SelectionInfo.Text)}
  # the next step of the console that wrote the package names the objects
  $package='C:\Synthetic\PRA-GuiSynthetic-Recover-490cc62e-for-Cloud.zip'
  $result=[pscustomobject]@{ kind='result'; status='Pending'; exitCode=2; action='Recover'; mode='Apply'; phase='AD'; success=0; error=0; pending=1; skipped=0; planned=0; total=1; issues=@(); batchId='490cc62e'
@@ -3226,7 +3249,7 @@ try {
 } finally { $g.Form.Close() }
 [Console]::WriteLine('SELECTION-PASS')
 '@
-        $tokens = @('-NoProfile', '-NonInteractive', '-STA', '-File', $probe, '-Common', $script:GuiCommon, '-Gui', $script:GuiModule, '-Root', $runtime.Root, '-Config', $runtime.Config, '-IdentityId', $byIdentity.Id, '-ScopeId', $byScope.Id, '-PlainId', $plain.Id)
+        $tokens = @('-NoProfile', '-NonInteractive', '-STA', '-File', $probe, '-Common', $script:GuiCommon, '-Gui', $script:GuiModule, '-Root', $runtime.Root, '-Config', $runtime.Config, '-IdentityId', $byIdentity.Id, '-ScopeId', $byScope.Id, '-PlainId', $plain.Id, '-ConvertId', $convertBatch.Id)
         $info = New-Object Diagnostics.ProcessStartInfo
         $info.FileName = (Join-Path $PSHOME 'pwsh.exe'); $info.Arguments = (@($tokens | ForEach-Object { ConvertTo-PraGuiNativeArgument $_ }) -join ' ')
         $info.UseShellExecute = $false; $info.CreateNoWindow = $true; $info.RedirectStandardOutput = $true; $info.RedirectStandardError = $true

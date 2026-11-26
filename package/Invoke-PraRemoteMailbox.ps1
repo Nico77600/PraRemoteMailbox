@@ -468,11 +468,12 @@ $context.Approval = New-PraApprovalCallback $caller $context
 $context.CommandLineFor = { param([string]$ActionName, [string]$PhaseName, [string]$BatchId) Get-PraCommandLine -ActionName $ActionName -PhaseName $PhaseName -BatchId $BatchId }
 $context.RerunCommandFor = {
     param([string]$ActionName, [string]$PhaseName, [string]$BatchId)
-    # A Recover is run again with the Convert batch that it read, not with the Recover batch that it made.
+    # The AD phase of a Recover is run again with the Convert batch that it read, not with the Recover batch that it made; the cloud phase takes the batch of its own command.
+    $adPart = (Test-PraOrdinalIgnoreCaseEqual $ActionName 'Recover') -and (-not $PhaseName -or (Test-PraOrdinalIn $PhaseName @('AD', 'Both') -IgnoreCase))
     $sourceBatch = [string](Get-PraValue (Get-PraValue (Get-PraValue $context 'Source' $null) 'Data' $null) 'BatchId' '')
-    if ((Test-PraOrdinalIgnoreCaseEqual $ActionName 'Recover') -and $sourceBatch) { $BatchId = Get-PraShortId $sourceBatch }
+    if ($adPart -and $sourceBatch) { $BatchId = Get-PraShortId $sourceBatch }
     $again = Get-PraCommandLine -ActionName $ActionName -PhaseName $PhaseName -ModeName $effectiveMode -BatchId $BatchId -KeepFilters
-    if ($AcceptRetentionRisk -and (Test-PraOrdinalIgnoreCaseEqual $ActionName 'Recover')) { $again += ' -AcceptRetentionRisk' }
+    if ($AcceptRetentionRisk -and $adPart) { $again += ' -AcceptRetentionRisk' }
     return $again
 }
 $context.GroupCommandLineFor = { param([string]$GroupName) Get-PraCommandLine -ActionName $Action -PhaseName $effectivePhase -ModeName $effectiveMode -KeepFilters -Only Group -GroupName $GroupName }
@@ -506,6 +507,12 @@ function Get-PraSelectionIdentity {
     $rows = @(Get-PraList $context 'Rows' | Where-Object { [string](Get-PraValue $_ 'SamAccountName' '') })
     if ($rows.Count -eq 1) { return [string]$rows[0].SamAccountName }
     return ''
+}
+
+function Test-PraSelectionNarrows {
+    <# True when the objects named by this run are a part of what the next phase reads: a Recover and the cloud phase of a Convert read a batch that holds more, and a batch of more than one object holds more than the one object named. A Convert of one object names the whole of its batch. #>
+    if ((Test-PraOrdinalIgnoreCaseEqual $Action 'Recover') -or ((Test-PraOrdinalIgnoreCaseEqual $Action 'Convert') -and (Test-PraOrdinalIgnoreCaseEqual $effectivePhase 'Cloud'))) { return $true }
+    return (@(Get-PraList (Get-PraValue (Get-PraValue $context 'Source' $null) 'Data' $null) 'Records').Count -gt 1)
 }
 
 function Get-PraSelectionScope {
@@ -1161,9 +1168,14 @@ function Publish-PraTransferPackage {
         $name = Get-PraTransferPackageName -Kind $Kind -Environment $context.Config.Environment -BatchId $BatchId
         $command = Get-PraCommandLine -ActionName $NextAction -PhaseName $NextPhase -BatchId $name -KeepSelection -OtherServer
         # The objects of this run travel in the package as data (the console reads them); a command longer than the limit of the manifest is printed in the next steps only.
-        $selectedIdentity = Get-PraSelectionIdentity
-        $selectedScope = if ($selectedIdentity) { '' } else { Get-PraSelectionScope }
-        $selection = @{ Identity = $(if ($selectedIdentity.Length -le 1024) { $selectedIdentity } else { '' }); Scope = $selectedScope }
+        $selectedIdentity = if (Test-PraSelectionNarrows) { Get-PraSelectionIdentity } else { '' }
+        if ($selectedIdentity.Length -gt 1024) {
+            Write-PraItem -Context $context -Status Warn -Icon Batch -Text 'The identity of this run is longer than 1024 characters: it is left out of the transfer package (the command below carries it), and the package keeps the scope when there is one.'
+            $selectedIdentity = ''
+            $selectedScope = Get-PraSelectionScope
+        }
+        else { $selectedScope = if ($selectedIdentity -or -not (Test-PraSelectionNarrows)) { '' } else { Get-PraSelectionScope } }
+        $selection = @{ Identity = $selectedIdentity; Scope = $selectedScope }
         $package = New-PraTransferPackage -Kind $Kind -Environment $context.Config.Environment -BatchId $BatchId -Folders $Folders `
             -OutboxFolder (Join-Path $context.BackupFolder 'Outbox') -NextCommand $(if ($command.Length -le 1000) { $command } else { '' }) -ToolVersion $context.Version -Identity (Get-PraRunIdentity -Context $context) -Selection $selection
         $context.TransferPackage = $package.Path; $context.TransferPackageKind = $Kind; $context.TransferPackageFingerprint = [string]$package.Fingerprint
@@ -2203,6 +2215,8 @@ try {
         if ((Test-PraOrdinalIgnoreCaseEqual $effectiveMode 'Apply')) { $script:ImportUndo = New-PraImportUndo -BackupFolder $importRoot -CreatedFolder @($imported.Created) -Entry @($imported.Entries) -MarkerPath @(Get-PraImportMarkerPath -BackupFolder $importRoot -BatchId ([string]$imported.BatchId) -FolderPath @($imported.Folders)) }
         Write-PraItem -Context $context -Status Ok -Icon Batch -Text ('Transfer package {0} verified (checksums, Environment, names): {1} folder(s) extracted, {2} already present and identical' -f $imported.Name, $imported.Created.Count, $imported.Existing.Count)
         $packageIdentity = [string](Get-PraValue $imported.Selection 'Identity' ''); $packageScope = [string](Get-PraValue $imported.Selection 'Scope' '')
+        if (Test-PraOrdinalIgnoreCaseEqual $packageScope 'All') { $packageScope = '' }
+        if ([string](Get-PraValue $imported.Selection 'Note' '')) { Write-PraItem -Context $context -Status Warn -Icon Batch -Text ('The package carries a selection that this version does not read in full ({0}): what cannot be read is ignored, and the package is used as it is.' -f $imported.Selection.Note) }
         if (($packageIdentity -and -not $Identity) -or (-not $packageIdentity -and $packageScope -and -not $PSBoundParameters.ContainsKey('Scope'))) {
             $packageOption = if ($packageIdentity) { '-Identity ' + (ConvertTo-PraLiteral $packageIdentity) } else { '-Scope ' + $packageScope }
             Write-PraItem -Context $context -Status Warn -Icon Batch -Text ('This package was made for a part of its batch ({0}): the first server printed its command with that option. This run was not given it, so the run stops at the objects that were not verified. Add {0} to the command; nothing is applied from the package itself.' -f $packageOption)
@@ -2215,7 +2229,8 @@ try {
             try {
             Initialize-PraPrivateFolder -Path $markerFolder
             [IO.File]::WriteAllText((Join-Path $markerFolder (([string]$imported.BatchId).ToLowerInvariant() + '.txt')), ('{0} {1}' -f $imported.Name, [DateTime]::UtcNow.ToString('o')), (New-Object Text.UTF8Encoding($false)))
-            foreach ($importedFolder in @($imported.Folders)) { try { Write-PraVerifiedMarker -BackupFolder $importRoot -FolderPath $importedFolder -Origin 'Package' -Sha256 ([string]$imported.Sha256) -Auth ([string]$script:ImportAuth) -Selection $imported.Selection } catch { Write-PraLog -Context $context -Level Detail -Message ('The marker of a verified folder could not be written: ' + $_.Exception.Message) } }
+            $ownFolder = Get-PraImportOwnFolder -Imported $imported
+            foreach ($importedFolder in @($imported.Folders)) { try { Write-PraVerifiedMarker -BackupFolder $importRoot -FolderPath $importedFolder -Origin 'Package' -Sha256 ([string]$imported.Sha256) -Auth ([string]$script:ImportAuth) -Selection $(if ($ownFolder -and (Test-PraOrdinalIgnoreCaseEqual ([string]$importedFolder).TrimEnd('\') $ownFolder.TrimEnd('\'))) { [pscustomobject]@{ Identity = [string]$imported.Selection.Identity; Scope = [string]$imported.Selection.Scope; Kind = [string]$imported.Kind } } else { $null }) } catch { Write-PraLog -Context $context -Level Detail -Message ('The marker of a verified folder could not be written: ' + $_.Exception.Message) } }
             }
             finally { Register-PraImportMarker -Undo $script:ImportUndo }
         }

@@ -2033,6 +2033,22 @@ function Get-PraGuiPackageSelection {
     try { return (Get-PraImportSelection -BackupFolder ([string]$g.State.Config.Storage.BackupFolder) -FolderPath (Split-Path ([string]$Row.Path) -Parent)) } catch { return $null }
 }
 
+function Get-PraGuiRunSelection {
+    <# The objects that the run of the window takes from the package of the picked batch: only when the run reads that batch (a rollback, a Finalize, the cloud phase of a Convert; not the finish of a batch) and the package is for that very kind of batch (a Recover package names objects of its Recover batch, not of the Convert batch that it brings along). $null otherwise. One rule for the request, the line under the list and the summary. #>
+    $g=$script:Gui
+    $row=$g.SelectedBatch; $action=$g.Action
+    if (-not $row -or -not $action) { return $null }
+    $phase=Get-PraGuiPhase
+    $finish=(Test-GuiOrdinal $action 'Convert' -IgnoreCase) -and (Test-GuiOrdinal $g.Mode 'Continue' -IgnoreCase) -and (Test-PraGuiFinishRow $row)
+    $readsBatch=(Test-GuiOrdinalIn $action @('Recover','Finalize') -IgnoreCase) -or ((Test-GuiOrdinal $action 'Convert' -IgnoreCase) -and (Test-GuiOrdinal $phase 'Cloud' -IgnoreCase))
+    if (-not $readsBatch -or $finish) { return $null }
+    $selection=Get-PraGuiPackageSelection $row
+    if (-not $selection) { return $null }
+    $operation=if (Test-GuiOrdinal ([string]$selection.Kind) 'Finalize' -IgnoreCase) { 'RecoverFinalize' } else { [string]$selection.Kind }
+    if (Test-GuiOrdinal ([string]$row.Operation) $operation -IgnoreCase) { return $selection }
+    return $null
+}
+
 function Get-PraGuiSelectionText {
     <# What a selection says in words: the account, or the scope. #>
     param($Selection)
@@ -2046,7 +2062,7 @@ function Update-PraGuiSelectionInfo {
     <# The line under the batch list that says which objects the picked package is for: the run uses them, and they cannot be changed here. #>
     $g=$script:Gui
     if (-not $g.Controls.ContainsKey('SelectionInfo')) { return }
-    $selection=if ($g.SelectedBatch) { Get-PraGuiPackageSelection $g.SelectedBatch } else { $null }
+    $selection=Get-PraGuiRunSelection
     $g.Controls.SelectionInfo.Text=$(if ($selection) { 'This package was made for ' + (Get-PraGuiSelectionText $selection) + ': the run uses exactly these objects, and they are not changed here.' } else { '' })
 }
 
@@ -2070,9 +2086,7 @@ function Get-PraGuiWindowRequest {
     $identity=''; $ou=''; $csv=''; $group=''
     $scope=Get-PraGuiField 'Scope'
     # The objects that the package of the picked batch is for: they are the ones of the run, and the window's scope does not apply to them.
-    $readsBatch=(Test-GuiOrdinalIn $action @('Recover','Finalize') -IgnoreCase) -or ((Test-GuiOrdinal $action 'Convert' -IgnoreCase) -and (Test-GuiOrdinal $phase 'Cloud' -IgnoreCase))
-    $fromPackage=$null
-    if ($row -and $readsBatch -and -not $finish) { $fromPackage=Get-PraGuiPackageSelection $row }
+    $fromPackage=Get-PraGuiRunSelection
     if ($fromPackage) { $identity=[string]$fromPackage.Identity; $scope=$(if ($fromPackage.Scope) { [string]$fromPackage.Scope } else { 'All' }) }
     if ((Test-GuiOrdinal $action 'Check' -IgnoreCase)) { $identity=Get-PraGuiField 'CheckUpn' }
     elseif ((Test-GuiOrdinal $action 'Convert' -IgnoreCase) -and (Test-GuiOrdinalIn $phase @('AD','Both') -IgnoreCase) -and -not $finish) {
@@ -2248,7 +2262,7 @@ function Update-PraGuiVerifyView {
     $c.ConfirmBox.IsEnabled=($null -ne $g.Pending) -and -not $g.Run
     $c.ConfirmText.Text=$(if ($word) { "To start, type $word in the box (capitals or not). This avoids a run started by a stray click." } else { '' })
     $c.ConfirmTick.Visibility=$(if ($g.Pending -and $word -and (Test-PraGuiConfirmed)) { 'Visible' } else { 'Hidden' })
-    $packageSelection=if ($g.SelectedBatch) { Get-PraGuiPackageSelection $g.SelectedBatch } else { $null }
+    $packageSelection=Get-PraGuiRunSelection
     $source=if ($g.SelectedBatch) { ('Batch ' + [string]$g.SelectedBatch.BatchId + $(if ($packageSelection) { ', ' + (Get-PraGuiSelectionText $packageSelection) } else { '' })) } elseif ((Test-GuiOrdinal $action 'Check' -IgnoreCase)) { Get-PraGuiField 'CheckUpn' } elseif ((Test-GuiOrdinal $action 'Convert' -IgnoreCase)) { Get-PraGuiSourceSummary } else { '' }
     $changed=@($script:GuiSettingKeys | Where-Object { -not ((Test-GuiOrdinal $_ 'Env' -IgnoreCase) -and $g.EnvLock) -and -not ((Test-GuiOrdinalIn $_ @('AppId','Thumb') -IgnoreCase) -and (-not (Test-GuiOrdinal (Get-PraGuiField 'Signin') 'Cert' -IgnoreCase))) -and (Test-PraGuiModified $_) }).Count
     $replicationLine=if ((Test-GuiOrdinalIn $action @('Convert','Recover','Finalize') -IgnoreCase) -and [bool](Get-PraGuiField 'Repl')) { "`nActive Directory replication before the sync: on" } else { '' }
@@ -3248,7 +3262,8 @@ function Complete-PraGuiImport {
     foreach ($line in @(Get-PraGuiValue $Result 'Lines' @())) { Add-PraGuiLine ([string](Get-PraGuiValue $line 'Text' '')) $(if (Test-GuiOrdinal ([string](Get-PraGuiValue $line 'Status' 'Info')) 'Warn') { 'Warn' } else { 'Info' }) }
     Add-PraGuiLine ('Package {0} imported: {1} folder(s) verified in {2}' -f (Split-Path $Job.Path -Leaf),$folders.Count,$folder) 'Ok'
     $importedSelection=Get-PraGuiValue $Result 'Selection' $null
-    if ($importedSelection -and ([string](Get-PraGuiValue $importedSelection 'Identity' '') -or [string](Get-PraGuiValue $importedSelection 'Scope' ''))) { Add-PraGuiLine ('The package was made for {0}: the run uses exactly these objects.' -f (Get-PraGuiSelectionText ([pscustomobject]@{ Identity=[string](Get-PraGuiValue $importedSelection 'Identity' ''); Scope=[string](Get-PraGuiValue $importedSelection 'Scope' '') }))) 'Info' }
+    if ($importedSelection -and [string](Get-PraGuiValue $importedSelection 'Note' '')) { Add-PraGuiLine ('The package carries a selection that this version does not read in full ({0}): what cannot be read is ignored.' -f [string](Get-PraGuiValue $importedSelection 'Note' '')) 'Warn' }
+    if ($importedSelection -and ([string](Get-PraGuiValue $importedSelection 'Identity' '') -or ([string](Get-PraGuiValue $importedSelection 'Scope' '') -and -not (Test-GuiOrdinal ([string](Get-PraGuiValue $importedSelection 'Scope' '')) 'All' -IgnoreCase)))) { Add-PraGuiLine ('The package was made for {0}: the run uses exactly these objects.' -f (Get-PraGuiSelectionText ([pscustomobject]@{ Identity=[string](Get-PraGuiValue $importedSelection 'Identity' ''); Scope=[string](Get-PraGuiValue $importedSelection 'Scope' '') }))) 'Info' }
     Reset-PraGuiPreview
     Update-PraGuiView
     if ($Job.Then) { & $Job.Then ($null -ne $g.SelectedBatch) }

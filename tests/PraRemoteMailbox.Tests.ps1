@@ -21382,24 +21382,78 @@ Describe 'Release 3.3.0 - the command printed for the next phase or the other se
     It 'an identity of about 900 characters does not break the package: the manifest holds it, the command that would not fit the manifest is printed in the next steps, and it works as printed' {
         $long = 'a' * 900
         $runtime.State.Users[0].SamAccountName = $long
-        $runtime.State.ExpectedGuids = @([string]$runtime.State.Users[0].ObjectGUID)
         [IO.File]::WriteAllText($runtime.StatePath, [Management.Automation.PSSerializer]::Serialize($runtime.State, 35))
-        $convert = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath;Identity=$long.ToUpperInvariant()} -TimeoutSeconds 120
+        $convert = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath} -TimeoutSeconds 120
         $convert.ExitCode | Should -Be 2 -Because (Get-G330Why $convert)
-        $zip = [string]$convert.MainResult.TransferPackage
-        $info = Get-PraTransferPackage -Path $zip -Environment SYNTHETIC_GATE
+        $recover = Invoke-GateProcess $runtime @{Action='Recover';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=[string]$convert.MainResult.BatchId;Identity=$long.ToUpperInvariant()} -TimeoutSeconds 120
+        $recover.ExitCode | Should -Be 2 -Because (Get-G330Why $recover)
+        $info = Get-PraTransferPackage -Path ([string]$recover.MainResult.TransferPackage) -Environment SYNTHETIC_GATE
         $info.Valid | Should -BeTrue -Because $info.Error
         $info.NextCommand | Should -BeExactly '' -Because 'a command of more than 1000 characters does not fit the manifest'
         $info.Selection.Identity | Should -BeExactly $long.ToUpperInvariant()
-        $printed = Get-G330PrintedCommand $convert
+        $printed = Get-G330PrintedCommand $recover
         $printed.Length | Should -BeGreaterThan 1000
         $parsed = ConvertFrom-G330Command $printed
         $parsed.Identity | Should -BeExactly $long.ToUpperInvariant()
+        $null = Copy-G330Package $recover $cloud
+        $parsed.ConfigPath = $cloud.ConfigPath; $parsed.Force = $true
+        $worked = Invoke-GateProcess $cloud $parsed -TimeoutSeconds 120
+        (Get-G330Flat $worked) | Should -Match ', AD proof verified' -Because (Get-G330Why $worked)
+        (Get-G330Flat $worked) | Should -Not -Match 'Object not verified by the AD phase of this batch'
+    }
+    It 'an identity of more than 1024 characters is left out of the package with a warning, the scope stays, and the printed command still carries the identity' {
+        $long = 'b' * 1100
+        $runtime.State.Users[0].SamAccountName = $long
+        [IO.File]::WriteAllText($runtime.StatePath, [Management.Automation.PSSerializer]::Serialize($runtime.State, 35))
+        $convert = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath} -TimeoutSeconds 120
+        $convert.ExitCode | Should -Be 2 -Because (Get-G330Why $convert)
+        $recover = Invoke-GateProcess $runtime @{Action='Recover';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=[string]$convert.MainResult.BatchId;Identity=$long;Scope='UsersOnly'} -TimeoutSeconds 120
+        $recover.ExitCode | Should -Be 2 -Because (Get-G330Why $recover)
+        (Get-G330Flat $recover) | Should -Match 'The identity of this run is longer than 1024 characters: it is left out of the transfer package'
+        $info = Get-PraTransferPackage -Path ([string]$recover.MainResult.TransferPackage) -Environment SYNTHETIC_GATE
+        $info.Valid | Should -BeTrue -Because $info.Error
+        $info.Selection.Identity | Should -BeExactly ''
+        $info.Selection.Scope | Should -BeExactly 'UsersOnly'
+        (ConvertFrom-G330Command (Get-G330PrintedCommand $recover)).Identity | Should -BeExactly $long
+    }
+    It 'a Convert of one object names the whole of its batch: the package records no selection and the cloud run is not warned, with or without the identity' {
+        $runtime.State.ExpectedGuids = @([string]$runtime.State.Users[0].ObjectGUID)
+        [IO.File]::WriteAllText($runtime.StatePath, [Management.Automation.PSSerializer]::Serialize($runtime.State, 35))
+        $convert = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath;Identity='USER1'} -TimeoutSeconds 120
+        $convert.ExitCode | Should -Be 2 -Because (Get-G330Why $convert)
+        $info = Get-PraTransferPackage -Path ([string]$convert.MainResult.TransferPackage) -Environment SYNTHETIC_GATE
+        $info.Selection.Identity | Should -BeExactly ''
+        $info.Selection.Scope | Should -BeExactly ''
+        [string]$convert.MainResult.TransferPackageIdentity | Should -BeExactly ''
+        $parsed = ConvertFrom-G330Command (Get-G330PrintedCommand $convert)
+        $parsed.Remove('Identity')
         $null = Copy-G330Package $convert $cloud
         $parsed.ConfigPath = $cloud.ConfigPath; $parsed.Force = $true
         $worked = Invoke-GateProcess $cloud $parsed -TimeoutSeconds 120
         $worked.ExitCode | Should -BeIn @(0, 2) -Because (Get-G330Why $worked)
-        (Get-G330Flat $worked) | Should -Not -Match 'Stopped at step'
+        (Get-G330Flat $worked) | Should -Not -Match 'This package was made for a part of its batch'
+        (Get-G330Flat $worked) | Should -Match 'Batch [0-9a-f]{8}: 1 object\(s\)'
+    }
+    It 'a Recover package leaves its selection on the marker of its own batch folder only, also when the Convert folder that it brings along is already there; the Convert batch is then run with the window or the command line, not with the selection of the Recover' {
+        $convert = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath} -TimeoutSeconds 120
+        $convert.ExitCode | Should -Be 2 -Because (Get-G330Why $convert)
+        $recover = Invoke-GateProcess $runtime @{Action='Recover';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=[string]$convert.MainResult.BatchId;Identity='USER2'} -TimeoutSeconds 120
+        $recover.ExitCode | Should -Be 2 -Because (Get-G330Why $recover)
+        $info = Get-PraTransferPackage -Path ([string]$recover.MainResult.TransferPackage) -Environment SYNTHETIC_GATE
+        $own = 'Batch-' + $info.BatchId
+        $other = @($info.Folders | Where-Object { $_ -ne $own })
+        $other.Count | Should -Be 1
+        Copy-Item -LiteralPath (Join-Path $runtime.State.BackupFolder $other[0]) -Destination $cloud.State.BackupFolder -Recurse
+        $null = Copy-G330Package $recover $cloud
+        $parsed = ConvertFrom-G330Command (Get-G330PrintedCommand $recover)
+        $parsed.ConfigPath = $cloud.ConfigPath; $parsed.Force = $true
+        $worked = Invoke-GateProcess $cloud $parsed -TimeoutSeconds 120
+        (Get-G330Flat $worked) | Should -Match '1 already present and identical' -Because (Get-G330Why $worked)
+        $mine = Get-PraImportSelection -BackupFolder $cloud.State.BackupFolder -FolderPath (Join-Path $cloud.State.BackupFolder $own)
+        $mine.Identity | Should -BeExactly 'USER2'
+        $mine.Kind | Should -BeExactly 'Recover'
+        Get-PraImportSelection -BackupFolder $cloud.State.BackupFolder -FolderPath (Join-Path $cloud.State.BackupFolder $other[0]) | Should -BeNullOrEmpty -Because 'the Convert batch is not the batch of the package'
+        Test-Path -LiteralPath (Get-PraVerifiedMarkerPath -BackupFolder $cloud.State.BackupFolder -Id ($other[0] -replace '^Batch-', '')) | Should -BeTrue -Because 'the folder is still a verified import'
     }
 }
 
@@ -21576,6 +21630,8 @@ Describe 'Release 3.3.0 - a scope carried to the next phase filters the batch th
         $context = @{ Source = [pscustomobject]@{ Data = [pscustomobject]@{ BatchId = '0123456789abcdef0123456789abcdef' } } }
         $effectiveMode = 'Apply'; $AcceptRetentionRisk = [switch]$true
         & $hook 'Recover' 'Both' 'ffffffff' | Should -BeExactly 'Recover|Both|Apply|01234567|True -AcceptRetentionRisk'
+        & $hook 'Recover' 'Cloud' 'ffffffff' | Should -BeExactly 'Recover|Cloud|Apply|ffffffff|True' -Because 'the cloud phase of a Recover reads the batch it was given (its Source is the Convert batch), and the switch belongs to the AD part'
+        & $hook 'Recover' '' 'ffffffff' | Should -BeExactly 'Recover||Apply|01234567|True -AcceptRetentionRisk' -Because 'a run with no phase named is the AD part'
         & $hook 'Convert' 'Cloud' 'ffffffff' | Should -BeExactly 'Convert|Cloud|Apply|ffffffff|True' -Because 'a Convert is run again with its own batch, and never with a switch that only a Recover has'
         $AcceptRetentionRisk = [switch]$false; $effectiveMode = 'Preview'
         & $hook 'Recover' 'AD' 'ffffffff' | Should -BeExactly 'Recover|AD|Preview|01234567|True'
@@ -21583,9 +21639,10 @@ Describe 'Release 3.3.0 - a scope carried to the next phase filters the batch th
 }
 
 
-Describe 'Release 3.3.0 - the transfer package records the objects it was made for as data: optional, checked, and read back by the import and by its marker (production Common module, synthetic folders)' -Tag 'Release330G' {
+Describe 'Release 3.3.0 - the transfer package records the objects it is for as data: optional, read without ever refusing the package, kept on the marker of its own batch only (production Common module, synthetic folders)' -Tag 'Release330G' {
     BeforeAll {
         Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
         $script:G330Pkg = Join-Path $global:PraGate.Root ('sel-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
         $null = New-Item -ItemType Directory -Path $script:G330Pkg -Force
         function script:New-G330Package {
@@ -21597,70 +21654,162 @@ Describe 'Release 3.3.0 - the transfer package records the objects it was made f
             if ($null -ne $Selection) { $parameters.Selection = $Selection }
             New-PraTransferPackage @parameters
         }
+        # The manifest of a package written again with another Selection (any JSON value), and its checksum file: what another version could have written.
+        function script:Set-G330Selection($Made, $Value) {
+            $zip = [IO.Compression.ZipFile]::Open($Made.Path, [IO.Compression.ZipArchiveMode]::Update)
+            try {
+                $entry = $zip.GetEntry('transfer.json')
+                $reader = New-Object IO.StreamReader($entry.Open()); $manifest = $reader.ReadToEnd() | ConvertFrom-Json -AsHashtable; $reader.Dispose()
+                $manifest['Selection'] = $Value
+                $entry.Delete()
+                $replacement = $zip.CreateEntry('transfer.json')
+                $writer = New-Object IO.StreamWriter($replacement.Open(), (New-Object Text.UTF8Encoding($false))); $writer.Write(($manifest | ConvertTo-Json -Depth 8)); $writer.Dispose()
+            }
+            finally { $zip.Dispose() }
+            [IO.File]::WriteAllText($Made.Sidecar, (Get-FileHash -LiteralPath $Made.Path -Algorithm SHA256).Hash.ToLowerInvariant())
+        }
     }
-    AfterAll { Remove-Item -LiteralPath 'Function:\New-G330Package' -ErrorAction SilentlyContinue }
+    AfterAll { Remove-Item -LiteralPath 'Function:\New-G330Package', 'Function:\Set-G330Selection' -ErrorAction SilentlyContinue }
     It 'a package made without a selection reports an empty one, and the shape of its report is the one of a package that cannot be read' {
         $made = New-G330Package $null
         $info = Get-PraTransferPackage -Path $made.Path -Environment LAB
         $info.Valid | Should -BeTrue -Because $info.Error
         $info.Selection.Identity | Should -BeExactly ''
         $info.Selection.Scope | Should -BeExactly ''
+        $info.Selection.Note | Should -BeExactly ''
         $missing = Get-PraTransferPackage -Path (Join-Path $script:G330Pkg 'missing.zip') -Environment LAB
         ($missing.PSObject.Properties.Name -join ',') | Should -BeExactly ($info.PSObject.Properties.Name -join ',')
     }
     It 'records the identity as typed and the scope in its official spelling, whatever the letter case it is given in, and the import returns them' {
-        Add-Type -AssemblyName System.IO.Compression.FileSystem
         $made = New-G330Package @{ Identity = "O$([char]0x2019)Brien"; Scope = 'sharedonly' }
         $info = Get-PraTransferPackage -Path $made.Path -Environment LAB
         $info.Valid | Should -BeTrue -Because $info.Error
         $info.Selection.Identity | Should -BeExactly "O$([char]0x2019)Brien"
         $info.Selection.Scope | Should -BeExactly 'SharedOnly'
+        $info.Selection.Note | Should -BeExactly ''
         $imported = Import-PraTransferPackage -Path $made.Path -BackupFolder (Join-Path $script:G330Pkg ('in-' + [guid]::NewGuid().ToString('N').Substring(0, 6))) -Environment LAB
         $imported.Selection.Identity | Should -BeExactly "O$([char]0x2019)Brien"
         $imported.Selection.Scope | Should -BeExactly 'SharedOnly'
     }
-    It 'refuses a selection that is not data of the expected kind: a scope that is not one, a control character, an identity of more than 1024 characters' -ForEach @(
-        @{ Name = 'a scope that is not one'; Selection = @{ Scope = 'Everything' } }
-        @{ Name = 'a control character in the identity'; Selection = @{ Identity = "user`u{1}one" } }
-        @{ Name = 'a line break in the identity'; Selection = @{ Identity = "user`none" } }
-        @{ Name = 'an identity of 1025 characters'; Selection = @{ Identity = ('a' * 1025) } }
+    It 'never refuses a package for a selection that it cannot read: what is unreadable is left out, what is readable is kept, and the note says what (<Name>)' -ForEach @(
+        @{ Name = 'a scope of a later version'; Selection = @{ Scope = 'Everything' }; Identity = ''; Scope = ''; Note = 'the scope ''Everything'' is not known to this version' }
+        @{ Name = 'a control character in the identity'; Selection = @{ Identity = "user$([char]1)one" }; Identity = ''; Scope = ''; Note = 'the identity holds a control character' }
+        @{ Name = 'a line break in the identity'; Selection = @{ Identity = "user`none" }; Identity = ''; Scope = ''; Note = 'the identity holds a control character' }
+        @{ Name = 'an identity of 1025 characters and a scope'; Selection = @{ Identity = ('a' * 1025); Scope = 'SharedOnly' }; Identity = ''; Scope = 'SharedOnly'; Note = 'the identity is longer than 1024 characters and is left out' }
+        @{ Name = 'a good identity and a scope of a later version'; Selection = @{ Identity = 'user2'; Scope = 'Nope' }; Identity = 'user2'; Scope = ''; Note = 'is not known to this version' }
     ) {
-        { New-G330Package $Selection } | Should -Throw '*invalid Selection*'
+        $info = Get-PraTransferPackage -Path (New-G330Package $Selection).Path -Environment LAB
+        $info.Valid | Should -BeTrue -Because $info.Error
+        $info.Selection.Identity | Should -BeExactly $Identity
+        $info.Selection.Scope | Should -BeExactly $Scope
+        $info.Selection.Note | Should -BeLike ('*' + $Note + '*')
+    }
+    It 'reads a selection that is not an object as no selection, with a note (<Name>)' -ForEach @(
+        @{ Name = 'text'; Value = 'user2' }
+        @{ Name = 'a list'; Value = @('user2') }
+        @{ Name = 'a number'; Value = 7 }
+    ) {
+        $made = New-G330Package $null
+        Set-G330Selection $made $Value
+        $info = Get-PraTransferPackage -Path $made.Path -Environment LAB
+        $info.Valid | Should -BeTrue -Because $info.Error
+        $info.Selection.Identity | Should -BeExactly ''
+        $info.Selection.Note | Should -BeLike '*is not an object*'
     }
     It 'accepts an identity of exactly 1024 characters' {
         $info = Get-PraTransferPackage -Path (New-G330Package @{ Identity = ('a' * 1024) }).Path -Environment LAB
         $info.Valid | Should -BeTrue -Because $info.Error
         $info.Selection.Identity.Length | Should -Be 1024
+        $info.Selection.Note | Should -BeExactly ''
     }
-    It 'the verified marker of an imported folder keeps the selection, and reads it back only when the marker is intact, names the folder and holds data of the expected kind' {
+    It 'finds the folder of the batch of the package itself among the folders it brings along, for each kind and in any letter case' -ForEach @(
+        @{ Kind = 'Recover'; Own = 'Batch-{0}'; Other = 'Batch-ccccccccccccccccccccccccccccccc1' }
+        @{ Kind = 'Convert'; Own = 'BATCH-{0}'; Other = $null }
+        @{ Kind = 'Finalize'; Own = 'finalize-{0}'; Other = 'Batch-ccccccccccccccccccccccccccccccc1' }
+    ) {
+        $id = 'a1b2c3d4e5f60718293a4b5c6d7e8f90'
+        $folders = @((Join-Path 'C:\Backups' ($Own -f $id)))
+        if ($Other) { $folders = @((Join-Path 'C:\Backups' $Other)) + $folders }
+        Get-PraImportOwnFolder -Imported ([pscustomobject]@{ Kind = $Kind; BatchId = $id.ToUpperInvariant(); Folders = $folders }) | Should -BeExactly (Join-Path 'C:\Backups' ($Own -f $id))
+        Get-PraImportOwnFolder -Imported ([pscustomobject]@{ Kind = $Kind; BatchId = ('0' * 32); Folders = $folders }) | Should -BeExactly ''
+        Get-PraImportOwnFolder -Imported ([pscustomobject]@{ Kind = 'Nothing'; BatchId = $id; Folders = $folders }) | Should -BeExactly ''
+    }
+    It 'the verified marker keeps the selection and its kind, and reads it back only for an imported folder whose files are the ones it recorded (<Name>)' -ForEach @(
+        @{ Name = 'intact'; Mutate = { param($state, $manifestless, $marker) }; Expect = $true }
+        @{ Name = 'the AD proof changed since'; Mutate = { param($state, $manifestless, $marker) [IO.File]::AppendAllText($state, ' ') }; Expect = $false }
+    ) {
         $backups = Join-Path $script:G330Pkg ('marker-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
         $id = [guid]::NewGuid().ToString('N')
         $folder = Join-Path $backups ('Batch-' + $id)
         $null = New-Item -ItemType Directory -Path $folder -Force
         [IO.File]::WriteAllText((Join-Path $folder 'Recover-LAB.json'), '{}')
+        $state = Join-Path $folder ('State-' + $id + '.json'); [IO.File]::WriteAllText($state, '{"Records":[]}')
         Get-PraImportSelection -BackupFolder $backups -FolderPath $folder | Should -BeNullOrEmpty -Because 'no marker yet'
-        Write-PraVerifiedMarker -BackupFolder $backups -FolderPath $folder -Origin Package -Sha256 'x' -Auth Valid -Selection ([pscustomobject]@{ Identity = 'USER2'; Scope = '' })
+        Write-PraVerifiedMarker -BackupFolder $backups -FolderPath $folder -Origin Package -Sha256 'x' -Auth Valid -Selection ([pscustomobject]@{ Identity = 'USER2'; Scope = ''; Kind = 'Recover' })
+        & $Mutate $state $null $null
         $read = Get-PraImportSelection -BackupFolder $backups -FolderPath $folder
-        $read.Identity | Should -BeExactly 'USER2'
-        $read.Scope | Should -BeExactly ''
+        if ($Expect) {
+            $read.Identity | Should -BeExactly 'USER2'
+            $read.Scope | Should -BeExactly ''
+            $read.Kind | Should -BeExactly 'Recover'
+        }
+        else { $read | Should -BeNullOrEmpty }
+    }
+    It 'reads the selection of a marker only when it is the marker of an import, names the folder and holds data that can be read; a scope of All without an identity names no object' {
+        $backups = Join-Path $script:G330Pkg ('marker-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $id = [guid]::NewGuid().ToString('N')
+        $folder = Join-Path $backups ('Batch-' + $id)
+        $null = New-Item -ItemType Directory -Path $folder -Force
+        [IO.File]::WriteAllText((Join-Path $folder 'Recover-LAB.json'), '{}')
+        Write-PraVerifiedMarker -BackupFolder $backups -FolderPath $folder -Origin Package -Sha256 'x' -Auth Valid -Selection ([pscustomobject]@{ Identity = 'USER2'; Scope = 'SharedOnly'; Kind = 'Recover' })
         $markerPath = Get-PraVerifiedMarkerPath -BackupFolder $backups -Id $id
         $good = [IO.File]::ReadAllText($markerPath)
         $mutations = @(
-            { param($o) $o.Selection.Identity = 'USER2' + [char]1 }
-            { param($o) $o.Selection.Scope = 'Everything' }
-            { param($o) $o.Path = 'C:\somewhere\else' }
-            { param($o) $o.Selection = @('USER2') }
-            { param($o) $o.Selection = 'USER2' }
-            { param($o) $o.Selection.Identity = ('a' * 1025) }
-        )
+            @{ Name = 'a marker of this server'; Mutate = { param($o) $o.Origin = 'Local' } }
+            @{ Name = 'another folder'; Mutate = { param($o) $o.Path = 'C:\somewhere\else' } }
+            @{ Name = 'no kind'; Mutate = { param($o) $o.Selection.Remove('Kind') } }
+            @{ Name = 'a kind that is not one'; Mutate = { param($o) $o.Selection.Kind = 'Other' } }
+            @{ Name = 'a selection that is a list'; Mutate = { param($o) $o.Selection = @('USER2') } }
+            @{ Name = 'a selection that is text'; Mutate = { param($o) $o.Selection = 'USER2' } }
+            @{ Name = 'only the scope All'; Mutate = { param($o) $o.Selection.Identity = ''; $o.Selection.Scope = 'All' } }
+            @{ Name = 'nothing named'; Mutate = { param($o) $o.Selection.Identity = ''; $o.Selection.Scope = '' } })
         foreach ($mutation in $mutations) {
             $object = $good | ConvertFrom-Json -AsHashtable
-            & $mutation $object
+            & $mutation.Mutate $object
             [IO.File]::WriteAllText($markerPath, ($object | ConvertTo-Json -Depth 5))
-            Get-PraImportSelection -BackupFolder $backups -FolderPath $folder | Should -BeNullOrEmpty -Because $mutation.ToString()
-        }        [IO.File]::WriteAllText($markerPath, $good)
+            Get-PraImportSelection -BackupFolder $backups -FolderPath $folder | Should -BeNullOrEmpty -Because $mutation.Name
+        }
+        foreach ($partial in @(
+                @{ Name = 'an identity with a control character'; Mutate = { param($o) $o.Selection.Identity = 'USER2' + [char]1 }; Identity = ''; Scope = 'SharedOnly' }
+                @{ Name = 'a scope of a later version'; Mutate = { param($o) $o.Selection.Scope = 'Everything' }; Identity = 'USER2'; Scope = '' }
+                @{ Name = 'an identity of 1025 characters'; Mutate = { param($o) $o.Selection.Identity = ('a' * 1025) }; Identity = ''; Scope = 'SharedOnly' })) {
+            $object = $good | ConvertFrom-Json -AsHashtable
+            & $partial.Mutate $object
+            [IO.File]::WriteAllText($markerPath, ($object | ConvertTo-Json -Depth 5))
+            $read = Get-PraImportSelection -BackupFolder $backups -FolderPath $folder
+            $read.Identity | Should -BeExactly $partial.Identity -Because $partial.Name
+            $read.Scope | Should -BeExactly $partial.Scope -Because $partial.Name
+        }
+        [IO.File]::WriteAllText($markerPath, $good)
         (Get-PraImportSelection -BackupFolder $backups -FolderPath $folder).Identity | Should -BeExactly 'USER2'
-        Write-PraVerifiedMarker -BackupFolder $backups -FolderPath $folder -Origin Package -Sha256 'x' -Auth Valid
-        Get-PraImportSelection -BackupFolder $backups -FolderPath $folder | Should -BeNullOrEmpty -Because 'a marker written without a selection names none'
+    }
+    It 'a Valid verdict that is kept keeps its record, and its selection is replaced by the one of the new import or removed; a weaker verdict never becomes a Valid one' {
+        $backups = Join-Path $script:G330Pkg ('marker-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $id = [guid]::NewGuid().ToString('N')
+        $folder = Join-Path $backups ('Batch-' + $id)
+        $null = New-Item -ItemType Directory -Path $folder -Force
+        [IO.File]::WriteAllText((Join-Path $folder 'Recover-LAB.json'), '{}')
+        Write-PraVerifiedMarker -BackupFolder $backups -FolderPath $folder -Origin Package -Sha256 'first' -Auth Valid -Selection ([pscustomobject]@{ Identity = 'USER2'; Scope = ''; Kind = 'Recover' })
+        Write-PraVerifiedMarker -BackupFolder $backups -FolderPath $folder -Origin Package -Sha256 'second' -Auth Absent -Selection ([pscustomobject]@{ Identity = ''; Scope = 'SharedOnly'; Kind = 'Recover' })
+        $markerPath = Get-PraVerifiedMarkerPath -BackupFolder $backups -Id $id
+        $record = [IO.File]::ReadAllText($markerPath) | ConvertFrom-Json -AsHashtable
+        $record.Auth | Should -BeExactly 'Valid'
+        $record.Sha256 | Should -BeExactly 'first' -Because 'the verdict and its package are kept'
+        (Get-PraImportSelection -BackupFolder $backups -FolderPath $folder).Scope | Should -BeExactly 'SharedOnly'
+        Write-PraVerifiedMarker -BackupFolder $backups -FolderPath $folder -Origin Package -Sha256 'third' -Auth Absent
+        $record = [IO.File]::ReadAllText($markerPath) | ConvertFrom-Json -AsHashtable
+        $record.Auth | Should -BeExactly 'Valid'
+        $record.ContainsKey('Selection') | Should -BeFalse -Because 'an import that names nothing leaves no selection behind'
+        Get-PraImportSelection -BackupFolder $backups -FolderPath $folder | Should -BeNullOrEmpty
     }
 }
