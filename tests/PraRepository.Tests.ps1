@@ -131,11 +131,11 @@ Describe 'Release 3.3.0 - the CI runs on PowerShell 7.6, the only supported line
         $ci = Read-RepoText '.github\workflows\ci.yml'
         $ci | Should -Match "(?m)^    name: Validate \(\$\{\{ matrix\.engine \}\}\)$"
         $ci | Should -Not -Match 'continue-on-error'
-        $ci | Should -Match "(?s)- engine: PowerShell 7\n\s+line: '7\.6'\n"
+        $ci | Should -Match 'include: \[\{"engine":"PowerShell 7","line":"7\.6","package":true\}\]'
         $ci | Should -Not -Match '7\.5'
         $ci | Should -Match "Install-PowerShell\.ps1 -Line '\$\{\{ matrix\.line \}\}'"
         $ci | Should -Match 'name: ci-powershell-\$\{\{ matrix\.line \}\}'
-        @([regex]::Matches($ci, '(?m)^\s+- engine:')).Count | Should -Be 1
+        @([regex]::Matches($ci, '"engine":')).Count | Should -Be 1
     }
     It 'every runtime file, the manifest and the pin name the same PowerShell line' {
         $line = [string]((Get-PinData).powerShell | Where-Object role -eq 'primary').line
