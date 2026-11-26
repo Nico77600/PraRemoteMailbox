@@ -3026,6 +3026,85 @@ function Import-PraTransferPackage {
     }
 }
 
+function Get-PraImportMarkerPath {
+    <# The files that a verified import writes outside the batch folders: Imported\<batch id>.txt and the verified marker of each extracted folder. #>
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param([Parameter(Mandatory)][string]$BackupFolder, [Parameter(Mandatory)][string]$BatchId, [string[]]$FolderPath = @())
+    $paths = New-Object 'Collections.Generic.List[string]'
+    $paths.Add((Join-Path (Join-Path $BackupFolder 'Imported') ($BatchId.ToLowerInvariant() + '.txt')))
+    foreach ($folder in $FolderPath) {
+        $id = ([IO.Path]::GetFileName(([IO.Path]::GetFullPath($folder)).TrimEnd('\'))) -replace '(?i)\A(Finalize|Batch)-', ''
+        $paths.Add((Get-PraVerifiedMarkerPath -BackupFolder $BackupFolder -Id $id))
+    }
+    return [string[]]$paths.ToArray()
+}
+
+function New-PraImportUndo {
+    <#
+    .SYNOPSIS
+        Records what an import leaves behind (the folders it created and the state of the marker files it is about to write), so that Undo-PraImport can take back exactly that.
+    #>
+    [CmdletBinding()]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Only builds an object in memory.')]
+    param([Parameter(Mandatory)][string]$BackupFolder, [string[]]$CreatedFolder = @(), [string[]]$MarkerPath = @())
+    $root = [IO.Path]::GetFullPath($BackupFolder).TrimEnd('\')
+    $files = New-Object 'Collections.Generic.List[object]'
+    foreach ($path in $MarkerPath) {
+        $full = [IO.Path]::GetFullPath($path)
+        $existed = [IO.File]::Exists($full); $bytes = $null; $unreadable = $false
+        if ($existed) { try { $bytes = [IO.File]::ReadAllBytes($full) } catch { $unreadable = $true } }
+        $files.Add([pscustomobject]@{ Path = $full; Existed = $existed; Bytes = $bytes; Unreadable = $unreadable })
+    }
+    return [pscustomobject]@{
+        Root = $root; Folders = [string[]]@($CreatedFolder | Where-Object { $_ } | ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd('\') })
+        Files = $files.ToArray(); MarkerFolderExisted = [IO.Directory]::Exists((Join-Path $root 'Imported'))
+    }
+}
+
+function Undo-PraImport {
+    <#
+    .SYNOPSIS
+        Takes back an import: deletes the Batch-* and Finalize-* folders that it created under the backup folder (never one that was there before), puts each marker file back as it was (or deletes it when it was not there),
+        and removes the Imported folder when the import made it and it is empty. Returns Removed and Failed (paths); it never throws.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Undo)
+    $removed = New-Object 'Collections.Generic.List[string]'; $failed = New-Object 'Collections.Generic.List[string]'
+    $prefix = [string]$Undo.Root + '\'
+    foreach ($folder in @($Undo.Folders)) {
+        try {
+            if (-not ([string]$folder).StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -or [IO.Path]::GetFileName([string]$folder) -notmatch '\A(Batch|Finalize)-[0-9A-Fa-f]{8,32}\z') { $failed.Add([string]$folder); continue }
+            if (-not [IO.Directory]::Exists([string]$folder)) { continue }
+            $redirect = ([IO.File]::GetAttributes([string]$folder) -band [IO.FileAttributes]::ReparsePoint) -ne 0
+            [IO.Directory]::Delete([string]$folder, (-not $redirect))
+            $removed.Add([string]$folder)
+        }
+        catch { $failed.Add([string]$folder) }
+    }
+    foreach ($file in @($Undo.Files)) {
+        try {
+            if ($file.Unreadable) { continue }
+            if ($file.Existed) {
+                $current = if ([IO.File]::Exists($file.Path)) { [IO.File]::ReadAllBytes($file.Path) } else { $null }
+                if ($null -ne $current -and [Linq.Enumerable]::SequenceEqual([byte[]]$current, [byte[]]$file.Bytes)) { continue }
+                $temporary = $file.Path + '.' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.tmp'
+                [IO.File]::WriteAllBytes($temporary, [byte[]]$file.Bytes)
+                [IO.File]::Move($temporary, $file.Path, $true)
+                $removed.Add($file.Path)
+            }
+            elseif ([IO.File]::Exists($file.Path)) { [IO.File]::Delete($file.Path); $removed.Add($file.Path) }
+        }
+        catch { $failed.Add([string]$file.Path) }
+    }
+    try {
+        $markerFolder = Join-Path ([string]$Undo.Root) 'Imported'
+        if (-not [bool]$Undo.MarkerFolderExisted -and [IO.Directory]::Exists($markerFolder) -and -not [IO.Directory]::GetFileSystemEntries($markerFolder).Length) { [IO.Directory]::Delete($markerFolder) }
+    }
+    catch { $null = $_ }
+    return [pscustomobject]@{ Removed = [string[]]$removed.ToArray(); Failed = [string[]]$failed.ToArray() }
+}
+
 function New-PraTransferPackage {
     <#
     .SYNOPSIS
@@ -4490,6 +4569,12 @@ function Get-PraCleanupBatch {
         $operation = [regex]::Match($head, '"Operation":\s*"(?<o>Convert|Recover|Finalize)"').Groups['o'].Value
         $headId = [regex]::Match($head, '"BatchId":\s*"(?<i>[0-9a-fA-F]{32})"').Groups['i'].Value
         $headEnvironment = [regex]::Match($head, '"Environment":\s*"(?<e>[^"]*)"').Groups['e'].Value
+        if (-not $head -and (Test-PraProtectedFile -Path $files[0])) {
+            $protectedWhy = ''
+            try { $null = Read-PraFileHead -Path $files[0] -Length 8192 } catch { $protectedWhy = (ConvertTo-PraSafeText ([string]$_.Exception.Message)) }
+            & $keep $directory ('a protected backup (Storage.Protect) that this run cannot read without its key, so it is kept untouched{0}. To clean it up, set the key of the run that protected it in the configuration (Storage.KeyFile or Storage.CertificateThumbprint; a passphrase: give -ProtectPassphrase or type it at a console), then run the Cleanup again' -f $(if ($protectedWhy) { ' (' + $protectedWhy.TrimEnd('.') + ')' } else { '' }))
+            continue
+        }
         if (-not $operation -or -not (Test-PraOrdinalIgnoreCaseEqual $headId $id)) { & $keep $directory 'the backup file does not say that it belongs to this folder (or it cannot be read)'; continue }
         if ($headEnvironment -and -not (Test-PraOrdinalIgnoreCaseEqual $headEnvironment $Environment)) { & $keep $directory 'a batch of another Environment'; continue }
         $statePath = Join-Path $directory ('State-' + $id + '.json')
@@ -6067,14 +6152,14 @@ function Write-PraRuntimeReport {
 }
 
 function Write-PraRunWarning {
-    <# The warnings of how this run was started: -Verbose or -Debug (the transcript records the output of the Microsoft modules) and an unattended run as SYSTEM. #>
+    <# The warnings of how this run was started: -Verbose or -Debug (the transcript records the output of the Microsoft modules) and an unattended run as SYSTEM, which concerns only a run that signs in to Exchange Online with a certificate (-CertificateSignIn). #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][hashtable]$Context, [bool]$DiagnosticOutput, [string]$AccountSid)
+    param([Parameter(Mandatory)][hashtable]$Context, [bool]$DiagnosticOutput, [string]$AccountSid, [bool]$CertificateSignIn = $true)
     if (-not $PSBoundParameters.ContainsKey('AccountSid')) { $AccountSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
     if ($DiagnosticOutput) {
         Write-PraItem -Context $Context -Status Warn -Text '-Verbose or -Debug is on: the output of the Microsoft modules is recorded in the transcript and the log of this run. Do not share them without reading them first. Start the tool without -Verbose and -Debug to keep that output out.'
     }
-    if (Test-PraOrdinalIgnoreCaseEqual $AccountSid 'S-1-5-18') {
+    if ($CertificateSignIn -and (Test-PraOrdinalIgnoreCaseEqual $AccountSid 'S-1-5-18')) {
         Write-PraItem -Context $Context -Status Warn -Text 'This run is started as SYSTEM (an unattended run): the certificate sign-in reads the CurrentUser\My store of SYSTEM, not the store of an administrator, and the token cache is not the one of your own sessions. Prefer a dedicated account with the least rights for a scheduled run, and check it first with a Preview started as that account.'
     }
 }
@@ -6191,7 +6276,10 @@ function Format-PraEventText {
     $lines.Add('Run=' + [string](Get-PraValue $Context 'RunId' ''))
     $lines.Add('Action=' + [string](Get-PraValue $Context 'Action' ''))
     $lines.Add('Phase=' + [string](Get-PraValue $Context 'Phase' ''))
-    $lines.Add('Batch=' + [string](Get-PraValue $Context 'BatchId' ''))
+    $eventBatch = [string](Get-PraValue $Context 'BatchId' '')
+    if (-not $eventBatch) { $eventBatch = [string](Get-PraValue $Context 'CreatedBatchId' '') }
+    if (-not $eventBatch) { $eventBatch = [string](Get-PraValue (Get-PraValue (Get-PraValue $Context 'Source' $null) 'Data' $null) 'BatchId' ''); if ($eventBatch.Length -gt 8) { $eventBatch = $eventBatch.Substring(0, 8) } }
+    $lines.Add('Batch=' + $eventBatch)
     $lines.Add('Account=' + (Get-PraAccountSid))
     $lines.Add('Version=' + [string](Get-PraValue $Context 'Version' ''))
     if ($null -ne $Field) { foreach ($key in $Field.Keys) { $lines.Add(('{0}={1}' -f $key, ([string]([Convert]::ToString($Field[$key], $invariant))))) } }
@@ -6690,7 +6778,7 @@ function Write-PraCertificateWarning {
 #endregion
 
 Export-ModuleMember -Function Register-PraObjectName, Get-PraList, ConvertTo-PraImmutableId, Get-PraSourceAnchor, Register-PraObjectBackup, Save-PraPhaseData, Copy-PraPhaseData, Copy-PraPhaseFile, Read-PraPhaseData, New-PraPhaseRecord, Get-PraGlobalModel, Write-PraGlobalReport, Write-PraGlobalReportHtml, Write-PraGlobalReportCsv, Write-PraGlobalEventsCsv, Write-PraGlobalIssuesCsv, Get-PraGlobalJourney, Test-PraBatchSideFile, Write-PraRetentionProof, Get-PraRetentionProof, Test-PraRetentionCheckRecord, Test-PraCloudMailboxKept, Get-PraBatchApplyState, Get-PraConvertCloudDone, Test-PraGlobalReportWanted, Limit-PraText, Get-PraEventObjectName, Test-PraOrdinalEqual, Test-PraOrdinalIgnoreCaseEqual, Test-PraOrdinalIn, Test-PraOrdinalIgnoreCaseIn, Get-PraOrdinalSorted, Get-PraOrdinalUnique, New-PraRecordIndex, Get-PraRecordIndex, Find-PraRecord, Compare-PraX500Address, ConvertFrom-PraJson, Get-PraNativeProcessApi, Read-PraCsvText, Get-PraToolVersion, Get-PraCloudModuleReport, New-PraPrivateDirectorySecurity, Initialize-PraPrivateFolder, ConvertTo-PraCsvCell, Get-PraValue, Format-PraDuration, Add-PraIssue, Write-PraLog, Write-PraItem, Write-PraBanner, Write-PraStep,
-    Write-PraSummary, Write-PraHost, Resolve-PraPath, Import-PraConfiguration, Test-PraScopeConfiguration, Initialize-PraAudit, Get-PraOutcome, Complete-PraRun, Write-PraEvent, Get-PraWin32ErrorText, Test-PraOwnEntryProcess, Get-PraTargetOverride, Read-PraTargetCsv, Write-PraProgress, Get-PraTransferPackageName, Get-PraTransferPackage, Import-PraTransferPackage, New-PraTransferPackage, New-PraEffectiveConfiguration, Get-PraConfigurationDifference, Get-PraPhysicalPath, Write-PraRuntimeReport, Write-PraRunWarning, Add-PraOverride, Initialize-PraWindowsEvent, Write-PraApplyStarted, Get-PraFolderExposure, Write-PraFolderExposure, Format-PraExposureRefusal, Initialize-PraInboxFolder, Write-PraRunSetting, Write-PraCertificateWarning, Format-PraFingerprint, Test-PraFingerprintMatch, Test-PraPackageOrigin, Get-PraRunIdentity, Get-PraIdentityDifference, New-PraAuthKeyFile, Write-PraAuthSidecar, Test-PraAuthSidecar, Test-PraAuthPassphraseEqual, Get-PraAuthVerdict, Get-PraKeyFileExposure, Get-PraVerifiedMarkerPath, Write-PraVerifiedMarker, Test-PraVerifiedMarker, Get-PraFinalizeOriginalComparison, Get-PraOriginalFinding, ConvertTo-PraSafeText, New-PraProtection, Enable-PraProtection, Disable-PraProtection, Get-PraProtection, Test-PraProtectionOn, Get-PraProtectionLabel, Test-PraProtectionKey, Write-PraProtectedFile, Test-PraProtectedFile, Open-PraContentStream, Read-PraFileText, Read-PraFileHead, Get-PraCleanupCandidate, Invoke-PraCleanup, Format-PraCleanupSize
+    Write-PraSummary, Write-PraHost, Resolve-PraPath, Import-PraConfiguration, Test-PraScopeConfiguration, Initialize-PraAudit, Get-PraOutcome, Complete-PraRun, Write-PraEvent, Get-PraWin32ErrorText, Test-PraOwnEntryProcess, Get-PraTargetOverride, Read-PraTargetCsv, Write-PraProgress, Get-PraTransferPackageName, Get-PraTransferPackage, Import-PraTransferPackage, New-PraTransferPackage, New-PraEffectiveConfiguration, Get-PraConfigurationDifference, Get-PraPhysicalPath, Write-PraRuntimeReport, Write-PraRunWarning, Add-PraOverride, Initialize-PraWindowsEvent, Write-PraApplyStarted, Get-PraFolderExposure, Write-PraFolderExposure, Format-PraExposureRefusal, Initialize-PraInboxFolder, Write-PraRunSetting, Write-PraCertificateWarning, Format-PraFingerprint, Test-PraFingerprintMatch, Test-PraPackageOrigin, Get-PraRunIdentity, Get-PraIdentityDifference, New-PraAuthKeyFile, Write-PraAuthSidecar, Test-PraAuthSidecar, Test-PraAuthPassphraseEqual, Get-PraAuthVerdict, Get-PraKeyFileExposure, Get-PraVerifiedMarkerPath, Write-PraVerifiedMarker, Test-PraVerifiedMarker, Get-PraFinalizeOriginalComparison, Get-PraOriginalFinding, ConvertTo-PraSafeText, New-PraProtection, Enable-PraProtection, Disable-PraProtection, Get-PraProtection, Test-PraProtectionOn, Get-PraProtectionLabel, Test-PraProtectionKey, Write-PraProtectedFile, Test-PraProtectedFile, Open-PraContentStream, Read-PraFileText, Read-PraFileHead, Get-PraCleanupCandidate, Invoke-PraCleanup, Format-PraCleanupSize, Get-PraImportMarkerPath, New-PraImportUndo, Undo-PraImport
 
 # SIG # Begin signature block
 # MIImKgYJKoZIhvcNAQcCoIImGzCCJhcCAQExDzANBglghkgBZQMEAgEFADB5Bgor

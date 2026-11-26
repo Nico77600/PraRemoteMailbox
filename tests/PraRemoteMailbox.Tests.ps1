@@ -7912,7 +7912,9 @@ Describe 'Release 3.1.2 - cloud module versions, hand-over exit code, refused wr
         # EntraConnect.Sync = $false in this configuration: the sync is the first of the numbered steps, then the copy of the package.
         $steps[0] | Should -Match '^Run a delta sync on \S+ \(Start-ADSyncSyncCycle -PolicyType Delta\) or wait for the next automatic cycle \(about 30 minutes\)\.$'
         $steps[1] | Should -Match '^Copy these two files, together in the same folder, to the cloud server \(anywhere\): .*for-Cloud\.zip and .*for-Cloud\.zip\.sha256\.'
-        $steps.Count | Should -Be 3
+        $steps.Count | Should -Be 5 -Because 'the copy, its command, the fingerprint and the command with -ExpectedFingerprint follow the sync'
+        $steps[3] | Should -Match '^The fingerprint of this package is ([0-9A-F]{4}-){4}[0-9A-F]{4}\. Read it to the operator of the cloud server by another channel'
+        $steps[4] | Should -Match ' -ExpectedFingerprint ([0-9A-F]{4}-){4}[0-9A-F]{4}$'
         # Preview: nothing is pending, nothing to do on the other server yet.
         $preview = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Preview';ConfigPath=$runtime.ConfigPath} -TimeoutSeconds 120
         $preview.ExitCode | Should -Be 0
@@ -13896,6 +13898,7 @@ Describe 'Release 3.2.0 - the retention check before a Recover in the entry scri
     }
     AfterAll { Remove-Item -LiteralPath 'Function:\Set-E320Converted', 'Function:\Save-E320State' -ErrorAction SilentlyContinue }
     It 'a Preview with every mailbox held says so, reads the mailboxes once, signs out (this Preview needs nothing more of the cloud) and writes nothing' {
+        Set-E320Converted $runtime $bundles; Save-E320State $runtime
         $run = Invoke-GateProcess $runtime -Certificate @{Action='Recover';Mode='Preview';Phase='AD';ConfigPath=$runtime.ConfigPath;Batch=$bundles.Source}
         $run.ExitCode | Should -Be 0
         $run.Output | Should -Match 'Retention: the retention policy holds the 2 mailbox\(es\) that carry the retention tag'
@@ -13906,7 +13909,7 @@ Describe 'Release 3.2.0 - the retention check before a Recover in the entry scri
         @(Get-GateWrites $runtime).Count | Should -Be 0
     }
     It 'a Preview with a mailbox that is not held warns, names the mailbox, and puts the Apply refusal and the commands in the Next steps; it does not fail' {
-        $runtime.State.Case = 'RetentionNotCovered'; Save-E320State $runtime
+        $runtime.State.Case = 'RetentionNotCovered'; Set-E320Converted $runtime $bundles; Save-E320State $runtime
         $run = Invoke-GateProcess $runtime -Certificate @{Action='Recover';Mode='Preview';Phase='AD';ConfigPath=$runtime.ConfigPath;Batch=$bundles.Source}
         $run.ExitCode | Should -Be 0
         $run.Output | Should -Match 'user1@gate\.invalid: the retention policy does not hold this mailbox'
@@ -13991,6 +13994,7 @@ Describe 'Release 3.2.0 - the retention check before a Recover in the entry scri
         $untagged.Config.Retention.Enabled = $false
         $untaggedBundles = New-GateSourceBundles $untagged
         Remove-Item -LiteralPath $plain.EventPath -Force -ErrorAction SilentlyContinue
+        Set-E320Converted $plain $untaggedBundles; Save-E320State $plain
         $run = Invoke-GateProcess $plain -Certificate @{Action='Recover';Mode='Preview';Phase='AD';ConfigPath=$plain.ConfigPath;Batch=$untaggedBundles.Source}
         $run.ExitCode | Should -Be 0
         $run.Output | Should -Match 'Retention: none of the 2 object\(s\) carries the retention tag'
@@ -20462,5 +20466,521 @@ Describe 'Release 3.3.0 - the entry script: -Action Cleanup lists in a Preview a
         $cloud.Output | Should -BeLike '*Storage.KeyFile cannot be used*Nothing was written*'
         @($cloud.Events | Where-Object Operation -EQ 'CloudPhase-SyntheticBarrier').Count | Should -Be 0 -Because 'the key is checked before the cloud part starts'
         @(Get-GateWrites $runtime).Count | Should -Be $before
+    }
+}
+
+Describe 'Release 3.3.0 - an import that stops before the package is loaded is taken back: the folders it created and the markers it wrote, never what was there before (production Common module, synthetic folders)' -Tag 'Release330G' {
+    BeforeAll {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        $script:G330Root = Join-Path $global:PraGate.Root ('undo-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $null = New-Item -ItemType Directory -Path $script:G330Root -Force
+        function script:New-G330Backups {
+            $backups = Join-Path $script:G330Root ([guid]::NewGuid().ToString('N').Substring(0, 6))
+            $null = New-Item -ItemType Directory -Path $backups -Force
+            $backups
+        }
+        function script:New-G330Folder([string]$Backups, [string]$Name, [string]$Text = 'content') {
+            $folder = Join-Path $Backups $Name
+            $null = New-Item -ItemType Directory -Path $folder -Force
+            [IO.File]::WriteAllText((Join-Path $folder 'file.json'), $Text)
+            $folder
+        }
+    }
+    It 'names the marker files of an import: the batch id in lower case as Imported\ name.txt and one verified marker per folder, whatever the letter case of the folder name' {
+        $backups = New-G330Backups
+        $id = 'A1B2C3D4E5F60718293A4B5C6D7E8F90'
+        $paths = @(Get-PraImportMarkerPath -BackupFolder $backups -BatchId $id -FolderPath @((Join-Path $backups ('FINALIZE-' + $id)), (Join-Path $backups ('batch-' + ('0' * 32)))))
+        $paths.Count | Should -Be 3
+        $paths[0] | Should -BeExactly (Join-Path (Join-Path $backups 'Imported') ($id.ToLowerInvariant() + '.txt'))
+        $paths[1] | Should -BeExactly (Get-PraVerifiedMarkerPath -BackupFolder $backups -Id $id)
+        $paths[2] | Should -BeExactly (Get-PraVerifiedMarkerPath -BackupFolder $backups -Id ('0' * 32))
+    }
+    It 'deletes the folders that the import created and the markers it wrote, puts back the marker that was there, and leaves the folder that was already there (the Imported folder goes only when the import made it)' -ForEach @(@{ ImportedBefore = $false }, @{ ImportedBefore = $true }) {
+        $backups = New-G330Backups
+        $idOld = 'a' * 32; $idNew = 'b' * 32
+        $before = New-G330Folder $backups ('Batch-' + $idOld) 'older batch'
+        $created = New-G330Folder $backups ('Finalize-' + $idNew) 'extracted now'
+        $markers = @(Get-PraImportMarkerPath -BackupFolder $backups -BatchId $idNew -FolderPath @($created, $before))
+        if ($ImportedBefore) {
+            $null = New-Item -ItemType Directory -Path (Split-Path $markers[0] -Parent) -Force
+            [IO.File]::WriteAllText($markers[2], 'marker of the older batch')
+        }
+        $undo = New-PraImportUndo -BackupFolder $backups -CreatedFolder @($created) -MarkerPath $markers
+        $null = New-Item -ItemType Directory -Path (Split-Path $markers[0] -Parent) -Force
+        foreach ($marker in $markers) { [IO.File]::WriteAllText($marker, 'written by the import') }
+        $result = Undo-PraImport -Undo $undo
+        @($result.Failed).Count | Should -Be 0
+        Test-Path -LiteralPath $created | Should -BeFalse -Because 'the folder was created by the import'
+        Test-Path -LiteralPath (Join-Path $before 'file.json') | Should -BeTrue -Because 'a folder that was there before is not in the list and is never deleted'
+        [IO.File]::ReadAllText((Join-Path $before 'file.json')) | Should -BeExactly 'older batch'
+        Test-Path -LiteralPath $markers[0] | Should -BeFalse
+        Test-Path -LiteralPath $markers[1] | Should -BeFalse
+        if ($ImportedBefore) {
+            [IO.File]::ReadAllText($markers[2]) | Should -BeExactly 'marker of the older batch' -Because 'a marker that was there is put back as it was'
+            Test-Path -LiteralPath (Join-Path $backups 'Imported') | Should -BeTrue
+        }
+        else {
+            Test-Path -LiteralPath $markers[2] | Should -BeFalse
+            Test-Path -LiteralPath (Join-Path $backups 'Imported') | Should -BeFalse -Because 'the import made the Imported folder and nothing else is in it'
+        }
+    }
+    It 'refuses to delete a folder that is outside the backup folder or is not named like a batch, and says which' {
+        $backups = New-G330Backups
+        $outside = New-G330Folder $script:G330Root ('Batch-' + ('c' * 32))
+        $other = New-G330Folder $backups 'Inbox'
+        $undo = New-PraImportUndo -BackupFolder $backups -CreatedFolder @($outside, $other)
+        $result = Undo-PraImport -Undo $undo
+        @($result.Failed).Count | Should -Be 2
+        Test-Path -LiteralPath (Join-Path $outside 'file.json') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $other 'file.json') | Should -BeTrue
+    }
+    It 'removes a link that stands where a created folder was, not what the link points to' {
+        $backups = New-G330Backups
+        $target = New-G330Folder $script:G330Root ('target-' + [guid]::NewGuid().ToString('N').Substring(0, 6)) 'precious'
+        $link = Join-Path $backups ('Batch-' + ('d' * 32))
+        try { $null = New-Item -ItemType Junction -Path $link -Target $target -ErrorAction Stop } catch { Set-ItResult -Skipped -Because 'a junction cannot be made here'; return }
+        $undo = New-PraImportUndo -BackupFolder $backups -CreatedFolder @($link)
+        $result = Undo-PraImport -Undo $undo
+        @($result.Failed).Count | Should -Be 0
+        Test-Path -LiteralPath $link | Should -BeFalse
+        [IO.File]::ReadAllText((Join-Path $target 'file.json')) | Should -BeExactly 'precious'
+    }
+    It 'never throws, even when a folder is held open: the folder that cannot be removed is reported' {
+        $backups = New-G330Backups
+        $created = New-G330Folder $backups ('Batch-' + ('e' * 32))
+        $undo = New-PraImportUndo -BackupFolder $backups -CreatedFolder @($created)
+        $held = [IO.File]::Open((Join-Path $created 'file.json'), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+        try {
+            $result = $null
+            try { $result = Undo-PraImport -Undo $undo } catch { $null = $_ }
+            $result | Should -Not -BeNullOrEmpty -Because "the function does not throw"
+            @($result.Failed) | Should -Contain $created
+        }
+        finally { $held.Dispose() }
+    }
+}
+
+
+Describe 'Release 3.3.0 - the entry script: a package that is refused at its loading leaves nothing in the backup folder, and a leftover folder of the same batch says where it is and what to run (real main, production Directory module, synthetic AD and cloud barrier)' -Tag 'Release330G' {
+    BeforeAll {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        function script:Get-G330Why($Run) { (@(([string]$Run.Output + [string]$Run.Error) -split '\r?\n' | Where-Object { $_ -match 'Stopped at step|refused|Nothing was|cannot|failed|Error' } | Select-Object -First 8) -join ' | ') }
+        function script:Get-G330Flat($Run) { [regex]::Replace([string]$Run.Output, '\s+', ' ') }
+        # The Finalize package of the cloud server, made from a folder of the files of the Recover batch; -Tamper changes the Convert backup in it and writes its checksum file again, so that every checksum of the package is right.
+        function script:New-G330Package {
+            param($Runtime, $Bundles, [string]$Id, [string]$Out, [switch]$Tamper, [string]$Prefix = 'Finalize-')
+            $stage = Join-Path (Join-Path $Runtime.Root ('stage-' + [guid]::NewGuid().ToString('N').Substring(0, 6))) ($Prefix + $Id)
+            $null = New-Item -ItemType Directory -Path $stage -Force
+            foreach ($file in @(Get-ChildItem -LiteralPath (Split-Path $Bundles.Recover -Parent) -File | Where-Object { $_.Name -notlike 'Journal-*' })) { Copy-Item -LiteralPath $file.FullName -Destination $stage }
+            if ($Tamper) {
+                $backup = @(Get-ChildItem -LiteralPath $stage -File -Filter 'Convert-*.json')[0].FullName
+                [IO.File]::AppendAllText($backup, ' ')
+                [IO.File]::WriteAllText($backup + '.sha256', (Get-FileHash -LiteralPath $backup -Algorithm SHA256).Hash.ToLowerInvariant())
+            }
+            (New-PraTransferPackage -Kind Finalize -Environment SYNTHETIC_GATE -BatchId $Id -Folders @($stage) -OutboxFolder $Out).Path
+        }
+    }
+    BeforeEach {
+        $runtime = New-GateRuntime -Name 'refused-330g'
+        $env:PRA_GATE_STATE = $runtime.StatePath
+        $env:PSModulePath = $runtime.Modules + ';' + (Join-Path $PSHOME 'Modules')
+        Remove-Module PRA.Directory -Force -ErrorAction SilentlyContinue
+        Get-Module ActiveDirectory -All | Remove-Module -Force -ErrorAction Stop
+        Import-Module (Join-Path $runtime.Modules 'ActiveDirectory\ActiveDirectory.psm1') -Force -Global
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Directory.psm1') -Force -Global
+        $context = New-GateContext $runtime
+        $bundles = New-GateSourceBundles $context
+        Remove-Item -LiteralPath $runtime.EventPath -Force -ErrorAction SilentlyContinue
+        $id = [guid]::NewGuid().ToString('N')
+        $good = New-G330Package $runtime $bundles $id (Join-Path $runtime.Root 'good')
+        $bad = New-G330Package $runtime $bundles $id (Join-Path $runtime.Root 'bad') -Tamper
+        $backups = $runtime.State.BackupFolder
+        $arguments = { param($zip, $mode) @{Action='Finalize';Mode=$mode;Force=$true;ConfigPath=$runtime.ConfigPath;Batch=$zip} }
+    }
+    AfterAll { Remove-Item -LiteralPath 'Function:\Get-G330Why', 'Function:\Get-G330Flat', 'Function:\New-G330Package' -ErrorAction SilentlyContinue }
+    It 'refuses an altered Convert backup with re-computed checksums at the loading, says that the proof does not match this backup, and leaves no folder and no marker; the genuine package is then imported' {
+        $refused = Invoke-GateProcess $runtime (& $arguments $bad 'Apply')
+        $refused.ExitCode | Should -Be 1 -Because (Get-G330Why $refused)
+        (Get-G330Flat $refused) | Should -Match "Stopped at step 'Loading the Finalize package'"
+        ($refused.MainResult.Issues.Message -join ' ') | Should -Match 'The AD proof does not match this Convert backup: the backup was changed after the proof was made, or the proof belongs to another Convert batch\. Do not use these files: copy the batch or the transfer package again'
+        ($refused.MainResult.Issues.Message -join ' ') | Should -Not -Match 'built from another Convert batch'
+        (Get-G330Flat $refused) | Should -Match 'The package was taken back: the run stopped before it loaded it'
+        Test-Path -LiteralPath (Join-Path $backups ('Finalize-' + $id)) | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $backups 'Imported') | Should -BeFalse
+        @(Get-GateWrites $runtime).Count | Should -Be 0
+        $accepted = Invoke-GateProcess $runtime (& $arguments $good 'Apply')
+        (Get-G330Flat $accepted) | Should -Match 'verified \(checksums, Environment, names\): 1 folder\(s\) extracted, 0 already present and identical' -Because (Get-G330Why $accepted)
+        (Get-G330Flat $accepted) | Should -Not -Match 'already exists and is different'
+        Test-Path -LiteralPath (Join-Path $backups ('Finalize-' + $id)) -PathType Container | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path (Join-Path $backups 'Imported') ($id + '.txt')) | Should -BeTrue
+    }
+    It 'leaves what was there before the refused run as it was: a marker of an earlier import is put back byte for byte' {
+        $null = New-Item -ItemType Directory -Path (Join-Path $backups 'Imported') -Force
+        $marker = Join-Path (Join-Path $backups 'Imported') ($id + '.txt')
+        [IO.File]::WriteAllText($marker, 'an earlier import')
+        $refused = Invoke-GateProcess $runtime (& $arguments $bad 'Apply')
+        $refused.ExitCode | Should -Be 1 -Because (Get-G330Why $refused)
+        [IO.File]::ReadAllText($marker) | Should -BeExactly 'an earlier import'
+        Test-Path -LiteralPath (Join-Path $backups ('Finalize-' + $id)) | Should -BeFalse
+        Test-Path -LiteralPath (Get-PraVerifiedMarkerPath -BackupFolder $backups -Id $id) | Should -BeFalse
+    }
+    It 'a Preview of the altered package is refused the same way and writes nothing to the backup folder' {
+        $refused = Invoke-GateProcess $runtime (& $arguments $bad 'Preview')
+        $refused.ExitCode | Should -Be 1 -Because (Get-G330Why $refused)
+        ($refused.MainResult.Issues.Message -join ' ') | Should -Match 'The AD proof does not match this Convert backup'
+        Test-Path -LiteralPath (Join-Path $backups ('Finalize-' + $id)) | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $backups 'Imported') | Should -BeFalse
+    }
+    It 'a folder of the same batch that is not the package is refused with its name, a command that moves it aside, and the command to run again; it is never deleted or changed' {
+        $leftover = Join-Path $backups ('Finalize-' + $id)
+        $null = New-Item -ItemType Directory -Path $leftover -Force
+        [IO.File]::WriteAllText((Join-Path $leftover 'from-a-refused-import.json'), 'x')
+        $refused = Invoke-GateProcess $runtime (& $arguments $good 'Apply')
+        $refused.ExitCode | Should -Be 1 -Because (Get-G330Why $refused)
+        ($refused.MainResult.Issues.Message -join ' ') | Should -Match 'already exists and is different from the package: refused \(nothing was changed\)'
+        $next = @($refused.MainResult.NextSteps)
+        $next[0] | Should -BeLike ('The folder ' + $leftover + ' is already in the backup folder and is not the package you gave*Nothing was changed.')
+        $next[1] | Should -BeLike 'Look at it first. If you did not put it there on purpose, move it aside (nothing is deleted*'
+        $next[2] | Should -Match ('^Move-Item -LiteralPath ''' + [regex]::Escape($leftover) + ''' -Destination ''' + [regex]::Escape((Join-Path $backups ('Refused-Finalize-' + $id + '-'))) + '\d{14}''$')
+        $next[3] | Should -Match ('^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Finalize -Mode Apply -Batch ''' + [regex]::Escape($good) + '''')
+        [IO.File]::ReadAllText((Join-Path $leftover 'from-a-refused-import.json')) | Should -BeExactly 'x'
+        Invoke-Expression $next[2]
+        Test-Path -LiteralPath $leftover | Should -BeFalse
+        @(Get-ChildItem -LiteralPath $backups -Directory -Filter 'Refused-*').Count | Should -Be 1
+        $again = Invoke-GateProcess $runtime (& $arguments $good 'Apply')
+        (Get-G330Flat $again) | Should -Match 'verified \(checksums, Environment, names\): 1 folder\(s\) extracted' -Because (Get-G330Why $again)
+    }
+    It 'names the leftover folder whatever the letter case of the folder in the package (the operator types and carries names in any case)' {
+        $upper = New-G330Package $runtime $bundles $id (Join-Path $runtime.Root 'upper') -Prefix 'FINALIZE-'
+        $leftover = Join-Path $backups ('Finalize-' + $id)
+        $null = New-Item -ItemType Directory -Path $leftover -Force
+        [IO.File]::WriteAllText((Join-Path $leftover 'other.json'), 'x')
+        $refused = Invoke-GateProcess $runtime (& $arguments $upper 'Apply')
+        $refused.ExitCode | Should -Be 1 -Because (Get-G330Why $refused)
+        $next = @($refused.MainResult.NextSteps)
+        $next[0] | Should -BeLike ('The folder ' + (Join-Path $backups ('FINALIZE-' + $id)) + ' is already in the backup folder*')
+        $next[2] | Should -BeLike ('Move-Item -LiteralPath ''' + (Join-Path $backups ('FINALIZE-' + $id)) + '''*')
+        Invoke-Expression $next[2]
+        Test-Path -LiteralPath (Join-Path $leftover 'other.json') | Should -BeFalse
+    }
+}
+
+
+Describe 'Release 3.3.0 - the entry script: the cloud server takes back an altered Convert package that it refused, and the fingerprint is in the next steps of the AD server (real main, production Directory module, synthetic AD and cloud barrier)' -Tag 'Release330G' {
+    BeforeAll {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        function script:Get-G330Why($Run) { (@(([string]$Run.Output + [string]$Run.Error) -split '\r?\n' | Where-Object { $_ -match 'Stopped at step|refused|Nothing was|cannot|failed|Error' } | Select-Object -First 8) -join ' | ') }
+        function script:Get-G330Flat($Run) { [regex]::Replace([string]$Run.Output, '\s+', ' ') }
+        # The Convert package of the AD server, unpacked, its Convert backup changed with its checksum file written again, and packed again: every checksum of the package is right.
+        function script:New-G330ConvertPackage {
+            param($Runtime, [string]$Zip, [string]$Out)
+            $info = Get-PraTransferPackage -Path $Zip -Environment SYNTHETIC_GATE
+            $work = Join-Path $Runtime.Root ('unpack-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+            [IO.Compression.ZipFile]::ExtractToDirectory($Zip, $work)
+            $folder = @(Get-ChildItem -LiteralPath $work -Directory -Filter 'Batch-*')[0].FullName
+            $backup = @(Get-ChildItem -LiteralPath $folder -File -Filter 'Convert-*.json')[0].FullName
+            [IO.File]::AppendAllText($backup, ' ')
+            [IO.File]::WriteAllText($backup + '.sha256', (Get-FileHash -LiteralPath $backup -Algorithm SHA256).Hash.ToLowerInvariant())
+            (New-PraTransferPackage -Kind Convert -Environment SYNTHETIC_GATE -BatchId $info.BatchId -Folders @($folder) -OutboxFolder $Out).Path
+        }
+    }
+    BeforeEach {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $runtime = New-GateRuntime -Name 'cloud-330g'
+        $env:PRA_GATE_STATE = $runtime.StatePath
+        $env:PSModulePath = $runtime.Modules + ';' + (Join-Path $PSHOME 'Modules')
+        Remove-Module PRA.Directory -Force -ErrorAction SilentlyContinue
+        Get-Module ActiveDirectory -All | Remove-Module -Force -ErrorAction Stop
+        Import-Module (Join-Path $runtime.Modules 'ActiveDirectory\ActiveDirectory.psm1') -Force -Global
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Directory.psm1') -Force -Global
+        $made = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath} -TimeoutSeconds 120
+        $made.ExitCode | Should -Be 2 -Because (Get-G330Why $made)
+        $zip = [string]$made.MainResult.TransferPackage
+        $cloud = New-GateRuntime -Name 'cloud-side-330g'
+    }
+    AfterAll { Remove-Item -LiteralPath 'Function:\Get-G330Why', 'Function:\Get-G330Flat', 'Function:\New-G330ConvertPackage' -ErrorAction SilentlyContinue }
+    It 'writes the fingerprint of the package and the command with -ExpectedFingerprint in the next steps of the AD server, and that command is accepted on the other server' {
+        $info = Get-PraTransferPackage -Path $zip -Environment SYNTHETIC_GATE
+        $all = @($made.MainResult.NextSteps)
+        $next = @($all | Select-Object -Last 4)
+        $all.Count | Should -BeIn @(4, 5) -Because ($all -join " || ")
+        $next[0] | Should -BeLike 'Copy these two files, together in the same folder, to the cloud server (anywhere): *.zip and *.zip.sha256. Then run there:'
+        $next[1] | Should -Match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase Cloud -Mode Apply -Batch ''[^'']+\.zip''$'
+        $next[2] | Should -BeExactly ('The fingerprint of this package is {0}. Read it to the operator of the cloud server by another channel than the one the package travels on; there, add -ExpectedFingerprint so that the import refuses any other package:' -f $info.Fingerprint)
+        $next[3] | Should -BeExactly ($next[1] + ' -ExpectedFingerprint ' + $info.Fingerprint)
+        $drop = Join-Path $cloud.Root 'drop'; $null = New-Item -ItemType Directory -Path $drop -Force
+        Copy-Item -LiteralPath $zip, ($zip + '.sha256') -Destination $drop
+        $fingerprint = [regex]::Match($next[3], '-ExpectedFingerprint (\S+)$').Groups[1].Value
+        $accepted = Invoke-GateProcess $cloud @{Action='Convert';Phase='Cloud';Mode='Preview';ConfigPath=$cloud.ConfigPath;Batch=(Join-Path $drop ([IO.Path]::GetFileName($zip)));ExpectedFingerprint=$fingerprint} -TimeoutSeconds 120
+        $accepted.ExitCode | Should -Be 0 -Because (Get-G330Why $accepted)
+        (Get-G330Flat $accepted) | Should -Match 'is the one given with -ExpectedFingerprint'
+    }
+    It 'refuses a Convert package whose backup was altered (checksums written again) at the loading of the cloud phase, with the new message, and leaves nothing in its backup folder' {
+        $altered = New-G330ConvertPackage $runtime $zip (Join-Path $cloud.Root 'drop')
+        $before = @(Get-GateWrites $cloud).Count
+        $refused = Invoke-GateProcess $cloud @{Action='Convert';Phase='Cloud';Mode='Apply';Force=$true;ConfigPath=$cloud.ConfigPath;Batch=$altered} -TimeoutSeconds 120
+        $refused.ExitCode | Should -Be 1 -Because (Get-G330Why $refused)
+        ($refused.MainResult.Issues.Message -join ' ') | Should -Match 'The AD proof does not match its backup: the backup was changed after the proof was made, or the proof belongs to another batch. Do not use these files'
+        (Get-G330Flat $refused) | Should -Match 'The package was taken back: the run stopped before it loaded it'
+        @(Get-ChildItem -LiteralPath $cloud.State.BackupFolder -Directory -ErrorAction SilentlyContinue | Where-Object Name -Like 'Batch-*').Count | Should -Be 0
+        Test-Path -LiteralPath (Join-Path $cloud.State.BackupFolder 'Imported') | Should -BeFalse
+        @(Get-GateWrites $cloud).Count | Should -Be $before
+    }
+}
+
+
+Describe 'Release 3.3.0 - the retention check of a Recover is not asked for a run that changes nothing in Active Directory, and is asked in full as soon as one object is not yet rolled back (real main, production Directory module, synthetic AD and cloud barrier)' -Tag 'Release330G' {
+    BeforeAll {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        function script:Get-G330Flat($Run) { [regex]::Replace([string]$Run.Output, '\s+', ' ') }
+        function script:Get-G330Why($Run) { (@(([string]$Run.Output + [string]$Run.Error) -split '\r?\n' | Where-Object { $_ -match 'Stopped at step|refused|Nothing was|cannot|failed|Error' } | Select-Object -First 8) -join ' | ') }
+        # The directory as a Convert leaves it, for the objects of the batch listed in -Index (the others stay as they were).
+        function script:Set-G330Converted {
+            param($Runtime, $Bundles, [int[]]$Index)
+            $module = Get-Module PRA.Directory
+            $members = New-Object Collections.Generic.List[string]
+            foreach ($member in @($Runtime.State.Group.member)) { if ($member) { $members.Add([string]$member) } }
+            foreach ($position in $Index) {
+                $plan = $Bundles.Plans[$position]
+                $user = @($Runtime.State.Users | Where-Object ObjectGUID -eq $plan.Record.ObjectGuid)[0]
+                foreach ($key in $plan.Kinds.Keys) { $user.$key = & $module { param($state) ConvertFrom-PraStoredValue $state } $plan.Desired[$key] }
+                $user.uSNChanged = [long]101
+                if (-not $members.Contains([string]$user.DistinguishedName)) { $members.Add([string]$user.DistinguishedName) }
+            }
+            $Runtime.State.Group.member = @($members.ToArray())
+            [IO.File]::WriteAllText($Runtime.StatePath, [Management.Automation.PSSerializer]::Serialize($Runtime.State, 35))
+        }
+    }
+    BeforeEach {
+        $runtime = New-GateRuntime -Name 'rolled-330g'
+        $env:PRA_GATE_STATE = $runtime.StatePath
+        $env:PSModulePath = $runtime.Modules + ';' + (Join-Path $PSHOME 'Modules')
+        Remove-Module PRA.Directory -Force -ErrorAction SilentlyContinue
+        Get-Module ActiveDirectory -All | Remove-Module -Force -ErrorAction Stop
+        Import-Module (Join-Path $runtime.Modules 'ActiveDirectory\ActiveDirectory.psm1') -Force -Global
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Directory.psm1') -Force -Global
+        $context = New-GateContext $runtime
+        $bundles = New-GateSourceBundles $context
+        Remove-Item -LiteralPath $runtime.EventPath -Force -ErrorAction SilentlyContinue
+        $runtime.State.Case = 'RetentionUnverified'
+        $arguments = @{Action='Recover';Phase='AD';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=$bundles.Source}
+    }
+    AfterAll { Remove-Item -LiteralPath 'Function:\Get-G330Flat', 'Function:\Get-G330Why', 'Function:\Set-G330Converted' -ErrorAction SilentlyContinue }
+    It 'a batch whose objects are all back in the state of the backup is not held by the retention check: the Preview proposes the Apply, and the Apply goes on without -AcceptRetentionRisk' {
+        Set-G330Converted $runtime $bundles -Index @()
+        $preview = Invoke-GateProcess $runtime ($arguments + @{Mode='Preview'})
+        $preview.ExitCode | Should -Be 0 -Because (Get-G330Why $preview)
+        (Get-G330Flat $preview) | Should -Match 'Retention: this Recover changes nothing in Active Directory \(the 2 object\(s\) are already in the state of the backup\), so it removes no mailbox from Exchange Online and there is no retention to check\. A rollback that is only partly done is checked in full\.'
+        ($preview.MainResult.NextSteps -join "`n") | Should -Not -Match 'would be refused'
+        $apply = Invoke-GateProcess $runtime ($arguments + @{Mode='Apply'})
+        $apply.ExitCode | Should -BeIn @(0, 2) -Because (Get-G330Why $apply)
+        (Get-G330Flat $apply) | Should -Not -Match 'Recover stopped before any change'
+        @($apply.MainResult.ConfigOverrides | Where-Object { $_ -match 'AcceptRetentionRisk' }).Count | Should -Be 0
+    }
+    It 'a batch with one object still converted is checked in full: the Preview says that the Apply would be refused, the Apply stops before any change' {
+        Set-G330Converted $runtime $bundles -Index @(0)
+        $preview = Invoke-GateProcess $runtime ($arguments + @{Mode='Preview'})
+        $preview.ExitCode | Should -Be 0 -Because (Get-G330Why $preview)
+        (Get-G330Flat $preview) | Should -Not -Match 'this Recover changes nothing in Active Directory'
+        ($preview.MainResult.NextSteps -join "`n") | Should -Match 'The Apply would be refused as things stand'
+        $writes = @(Get-GateWrites $runtime).Count
+        $apply = Invoke-GateProcess $runtime ($arguments + @{Mode='Apply'})
+        $apply.ExitCode | Should -Be 1
+        ($apply.MainResult.Issues.Message -join ' ') | Should -Match 'Recover stopped before any change'
+        @(Get-GateWrites $runtime).Count | Should -Be $writes
+    }
+    It 'a batch whose objects are all still converted is checked in full, as before' {
+        Set-G330Converted $runtime $bundles -Index @(0, 1)
+        $apply = Invoke-GateProcess $runtime ($arguments + @{Mode='Apply'})
+        $apply.ExitCode | Should -Be 1
+        ($apply.MainResult.Issues.Message -join ' ') | Should -Match 'Recover stopped before any change'
+        (Get-G330Flat $apply) | Should -Not -Match 'this Recover changes nothing in Active Directory'
+    }
+    It 'tells a plan that changes something from one that does not: an attribute that differs, or a licence group membership that changes' {
+        $plans = @($bundles.Plans)
+        $module = Get-Module PRA.Directory
+        $recoverPlans = @(foreach ($record in (Get-Content -LiteralPath $bundles.Source -Raw | ConvertFrom-Json).Records) { New-PraPlan $context $record.ObjectGuid 'Recover' $record })
+        Test-PraPlanChange -Plan $recoverPlans[0] | Should -BeFalse
+        Test-PraPlanChange -Plan $plans[0] | Should -BeTrue -Because 'a Convert plan changes the object'
+        $recoverPlans[0].Record.Licensing.Enabled = $true; $recoverPlans[0].Record.Licensing.WasMember = $true; $recoverPlans[0].Record.Licensing.DesiredMember = $false
+        Test-PraPlanChange -Plan $recoverPlans[0] | Should -BeTrue
+        $recoverPlans[0].Record.Licensing.DesiredMember = $true
+        Test-PraPlanChange -Plan $recoverPlans[0] | Should -BeFalse
+    }
+}
+
+Describe 'Release 3.3.0 - the Windows event of a failed Apply carries the batch the run made, the Exchange Online child says how it started, and a Cleanup says why it keeps a protected batch (production Common, Directory and Cloud functions, synthetic data)' -Tag 'Release330G' {
+    BeforeAll {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        Register-PraTestProxy PRA.Common 'Write-PraApplyEnded', 'Get-PraCleanupBatch'
+        $global:PraGate.L330GSink = New-Object 'Collections.Generic.List[object]'
+        $script:NewEventContext = {
+            @{ StepIndex = 0; StepTotal = 4; Issues = (New-Object 'Collections.Generic.List[object]'); Warnings = 0; LogFile = ''; Action = 'Convert'; Phase = 'AD'; CurrentPhase = ''; RunId = '20261124_101500-0123456789abcdef'
+                Version = '9.9.9'; BatchId = ''; AllowMutation = $true; ExitCode = 1; ApplyEventStarted = $true; Config = @{ Logging = @{ WindowsEvents = 'Auto' } }; WindowsEventState = 'Ready'
+                WindowsEventSink = { param($Id, $Type, $Text) $global:PraGate.L330GSink.Add([pscustomobject]@{ Id = [int]$Id; Type = [string]$Type; Text = [string]$Text }) } }
+        }
+        $cloudAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $global:PraGate.Package 'module\PRA.Cloud.psm1'), [ref]$null, [ref]$null)
+        $script:ExoFunctions = (@('Test-PraExoChildFallback', 'Remove-PraExoChildFolder', 'Invoke-PraExoChild', 'Invoke-PraExoSubprocess') | ForEach-Object {
+                $name = $_
+                $function = $cloudAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true)
+                if ($null -eq $function) { throw ('function not found: ' + $name) }
+                $function.Extent.Text
+            }) -join "`n"
+        $global:PraGate.L330GModes = New-Object 'Collections.Generic.List[string]'
+        $script:NewExoContext = {
+            param([string]$Start = 'Auto')
+            $log = Join-Path $global:PraGate.Root ('exo-start-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.log')
+            @{ Config = @{ Cloud = @{ TenantId = ''; AppId = ''; CertificateThumbprint = ''; Organization = '' }; Exo = @{ DisableWAM = $false; ChildStart = $Start } }; TimeoutMinutes = 1; StepIndex = 0; StepTotal = 1; Issues = (New-Object 'Collections.Generic.List[object]'); Warnings = 0; LogFile = $log; Action = 'Recover'; CurrentPhase = 'Test' }
+        }
+        $script:Tree = Join-Path $global:PraGate.Root ('g330-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $null = New-Item -ItemType Directory -Path $script:Tree -Force
+    }
+    BeforeEach { $global:PraGate.L330GSink.Clear(); $global:PraGate.L330GModes.Clear() }
+    AfterAll { Disable-PraProtection; $global:PraGate.Remove('L330GSink'); $global:PraGate.Remove('L330GModes') }
+    It 'event 4102 names the batch that the run made when the run has no batch of its own to report, and keeps the batch it reports when it has one' {
+        $none = [pscustomobject]@{ Status = 'Failed'; ExitCode = 1; SuccessCount = 0; ErrorCount = 1; PendingCount = 0; SkippedCount = 0; WarningCount = 1; Issues = @([pscustomobject]@{ Source = 'Execution' }) }
+        $context = & $script:NewEventContext
+        $context.CreatedBatchId = '4153c5a8'
+        Write-PraApplyEnded -Context $context -Result $none
+        $global:PraGate.L330GSink[0].Id | Should -Be 4102
+        $global:PraGate.L330GSink[0].Text | Should -BeLike "*`nBatch=4153c5a8`nAccount=*"
+        $global:PraGate.L330GSink.Clear()
+        $context = & $script:NewEventContext
+        $context.BatchId = '0a1b2c3d'; $context.CreatedBatchId = '4153c5a8'
+        Write-PraApplyEnded -Context $context -Result $none
+        $global:PraGate.L330GSink[0].Text | Should -BeLike "*`nBatch=0a1b2c3d`nAccount=*"
+        $global:PraGate.L330GSink.Clear()
+        $context = & $script:NewEventContext
+        $context.Source = [pscustomobject]@{ Data = [pscustomobject]@{ BatchId = '99887766554433221100aabbccddeeff' } }
+        Write-PraApplyEnded -Context $context -Result $none
+        $global:PraGate.L330GSink[0].Text | Should -BeLike "*`nBatch=99887766`nAccount=*" -Because 'the batch that the run reads is named by its short id'
+        $global:PraGate.L330GSink.Clear()
+        $context = & $script:NewEventContext
+        Write-PraApplyEnded -Context $context -Result $none
+        $global:PraGate.L330GSink[0].Text | Should -BeLike "*`nBatch=`nAccount=*" -Because 'a run that knows no batch says so'
+    }
+    It 'the backup of a batch records its short id in the run, whether or not the run reports that batch' {
+        $runtime = New-GateRuntime -Name 'created-330g'
+        $env:PRA_GATE_STATE = $runtime.StatePath
+        $env:PSModulePath = $runtime.Modules + ';' + (Join-Path $PSHOME 'Modules')
+        Remove-Module PRA.Directory -Force -ErrorAction SilentlyContinue
+        Get-Module ActiveDirectory -All | Remove-Module -Force -ErrorAction Stop
+        Import-Module (Join-Path $runtime.Modules 'ActiveDirectory\ActiveDirectory.psm1') -Force -Global
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Directory.psm1') -Force -Global
+        $context = New-GateContext $runtime
+        $bundles = New-GateSourceBundles $context
+        $recoverId = [string](Get-Content -LiteralPath $bundles.Recover -Raw | ConvertFrom-Json).BatchId
+        $context.CreatedBatchId | Should -BeExactly $recoverId.Substring(0, 8)
+        $context.BatchId | Should -BeExactly $recoverId.Substring(0, 8)
+        $context.BatchId = ''
+        $context.CreatedBatchId | Should -BeExactly $recoverId.Substring(0, 8) -Because 'the batch of an event does not depend on the batch the run reports at its end'
+    }
+    It 'logs once, as a detail, that the Exchange Online child started from its standard input, and again only when the way it starts changes' {
+        . ([scriptblock]::Create($script:ExoFunctions))
+        $script:PraExoWorker = { 'worker' }
+        Mock Invoke-PraExoChild {
+            $global:PraGate.L330GModes.Add($Mode)
+            [pscustomobject]@{ Out = ('{"Protocol":1,"Id":"' + $Id + '","Ok":true,"Data":{"Probe":"ok"},"Error":""}'); Err = ''; ExitCode = 0; TimedOut = $false }
+        }
+        $context = & $script:NewExoContext 'Auto'
+        foreach ($call in 1..3) { (Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null).Probe | Should -BeExactly 'ok' }
+        ($global:PraGate.L330GModes -join ',') | Should -BeExactly 'Stdin,Stdin,Stdin'
+        $lines = @([IO.File]::ReadAllLines($context.LogFile) | Where-Object { $_ -match 'Exchange Online child process started from' })
+        $lines.Count | Should -Be 1
+        $lines[0] | Should -Match '\[DETAIL\] Exchange Online child process started from its standard input \(no script file\)\.$'
+        $context.Warnings | Should -Be 0
+    }
+    It 'logs that the child started from the temporary script file when the first start did not run (with the warning), and when Exo.ChildStart asks for the file (<Start>)' -ForEach @(
+        @{ Start = 'Auto'; Warnings = 1 }
+        @{ Start = 'FILE'; Warnings = 0 }
+        @{ Start = 'file'; Warnings = 0 }
+    ) {
+        . ([scriptblock]::Create($script:ExoFunctions))
+        $script:PraExoWorker = { 'worker' }
+        Mock Invoke-PraExoChild {
+            $global:PraGate.L330GModes.Add($Mode)
+            if ($Mode -ceq 'Stdin') { return [pscustomobject]@{ Out = ''; Err = 'cannot run'; ExitCode = 1; TimedOut = $false } }
+            [pscustomobject]@{ Out = ('{"Protocol":1,"Id":"' + $Id + '","Ok":true,"Data":{"Probe":"ok"},"Error":""}'); Err = ''; ExitCode = 0; TimedOut = $false }
+        }
+        $context = & $script:NewExoContext $Start
+        (Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null).Probe | Should -BeExactly 'ok'
+        $lines = @([IO.File]::ReadAllLines($context.LogFile) | Where-Object { $_ -match 'Exchange Online child process started from' })
+        $lines.Count | Should -Be 1 -Because (($lines + $global:PraGate.L330GModes) -join ' | ')
+        $lines[0] | Should -Match '\[DETAIL\] Exchange Online child process started from a temporary script file in a private folder\.$'
+        $context.Warnings | Should -Be $Warnings
+    }
+    It 'logs nothing about the start of a child that did not run to the end' {
+        . ([scriptblock]::Create($script:ExoFunctions))
+        $script:PraExoWorker = { 'worker' }
+        Mock Invoke-PraExoChild { $global:PraGate.L330GModes.Add($Mode); [pscustomobject]@{ Out = ''; Err = 'failed'; ExitCode = 1; TimedOut = $false } }
+        $context = & $script:NewExoContext 'Stdin'
+        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*child process code=1*'
+        $text = if ([IO.File]::Exists($context.LogFile)) { [IO.File]::ReadAllText($context.LogFile) } else { '' }
+        $text | Should -Not -Match 'child process started from'
+    }
+    It 'a Cleanup keeps a protected batch that it cannot read and says why and what to do, in the log and the table; with the key it reads the batch like any other' {
+        $key = Join-Path $script:Tree 'protect.key'; $null = New-PraAuthKeyFile -Path $key
+        $backups = Join-Path $script:Tree 'Backups'
+        $id = 'a1b2c3d4e5f60718293a4b5c6d7e8f90'
+        $folder = Join-Path $backups ('Batch-' + $id)
+        $null = New-Item -ItemType Directory -Path $folder -Force
+        Enable-PraProtection (New-PraProtection -Mode Passphrase -KeyFile $key)
+        $json = '{"SchemaVersion":3,"Operation":"Convert","BatchId":"' + $id + '","Environment":"LAB","Records":[]}'
+        Write-PraProtectedFile -Path (Join-Path $folder ('Convert-LAB-20260101_000000-' + $id.Substring(0, 8) + '.json')) -Content ([Text.Encoding]::UTF8.GetBytes($json))
+        [IO.File]::WriteAllText((Join-Path $folder ('Journal-' + $id + '.jsonl')), '{"Operation":"Backup","Status":"Verified","Target":"*"}')
+        $old = [datetime]::UtcNow.AddDays(-100)
+        foreach ($file in [IO.Directory]::GetFiles($folder)) { [IO.File]::SetLastWriteTimeUtc($file, $old) }
+        [IO.Directory]::SetLastWriteTimeUtc($folder, $old)
+        Enable-PraProtection (New-PraProtection -Mode Off)
+        $without = Get-PraCleanupBatch -Root $backups -Environment 'LAB' -Now ([datetime]::UtcNow) -Days 30
+        $reason = [string]@($without.Kept | Where-Object { $_.Path -eq $folder })[0].Reason
+        $reason | Should -BeLike 'a protected backup (Storage.Protect) that this run cannot read without its key, so it is kept untouched*Storage.KeyFile is not set*To clean it up, set the key of the run that protected it in the configuration (Storage.KeyFile or Storage.CertificateThumbprint; a passphrase: give -ProtectPassphrase or type it at a console), then run the Cleanup again'
+        $reason | Should -Not -BeLike '*does not say that it belongs*'
+        Enable-PraProtection (New-PraProtection -Mode Off -KeyFile $key)
+        $with = Get-PraCleanupBatch -Root $backups -Environment 'LAB' -Now ([datetime]::UtcNow) -Days 30
+        [string]@($with.Kept | Where-Object { $_.Path -eq $folder })[0].Reason | Should -Not -BeLike 'a protected backup*' -Because 'with the key the backup is read: the verdict is the one of any batch'
+        Enable-PraProtection (New-PraProtection -Mode Off)
+        $other = Join-Path $script:Tree 'other.key'; $null = New-PraAuthKeyFile -Path $other
+        Enable-PraProtection (New-PraProtection -Mode Off -KeyFile $other)
+        $wrong = Get-PraCleanupBatch -Root $backups -Environment 'LAB' -Now ([datetime]::UtcNow) -Days 30
+        [string]@($wrong.Kept | Where-Object { $_.Path -eq $folder })[0].Reason | Should -BeLike 'a protected backup (Storage.Protect) that this run cannot read without its key*'
+    }
+}
+
+Describe 'Release 3.3.0 - the warning about SYSTEM concerns a run that signs in to Exchange Online with a certificate, and only that one (production Common module, real main)' -Tag 'Release330G' {
+    BeforeAll {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        $script:NewRunContext = { @{ StepIndex = 0; StepTotal = 4; Issues = (New-Object 'Collections.Generic.List[object]'); Warnings = 0; LogFile = ''; Action = 'Convert'; CurrentPhase = '' } }
+    }
+    It 'warns for SYSTEM with a certificate sign-in, in any letter case of the SID, and does not warn for SYSTEM without one, nor for another account (certificate: <Certificate>, account: <Sid>)' -ForEach @(
+        @{ Certificate = $true; Sid = 'S-1-5-18'; Expect = 1 }
+        @{ Certificate = $true; Sid = 's-1-5-18'; Expect = 1 }
+        @{ Certificate = $false; Sid = 'S-1-5-18'; Expect = 0 }
+        @{ Certificate = $false; Sid = 's-1-5-18'; Expect = 0 }
+        @{ Certificate = $true; Sid = 'S-1-5-21-1-2-3-1001'; Expect = 0 }
+    ) {
+        $context = & $script:NewRunContext
+        Write-PraRunWarning -Context $context -DiagnosticOutput $false -AccountSid $Sid -CertificateSignIn $Certificate 6>$null
+        $context.Warnings | Should -Be $Expect
+        if ($Expect) { $context.WarningList[0].Message | Should -BeLike '*started as SYSTEM*CurrentUser\My store of SYSTEM*' }
+        $context.Issues.Count | Should -Be 0
+    }
+    It 'keeps the warning for SYSTEM when the caller says nothing about the certificate, and still warns once about -Verbose or -Debug without a certificate' {
+        $context = & $script:NewRunContext
+        Write-PraRunWarning -Context $context -DiagnosticOutput $false -AccountSid 'S-1-5-18' 6>$null
+        $context.Warnings | Should -Be 1
+        $context = & $script:NewRunContext
+        Write-PraRunWarning -Context $context -DiagnosticOutput $true -AccountSid 'S-1-5-18' -CertificateSignIn $false 6>$null
+        $context.Warnings | Should -Be 1
+        $context.WarningList[0].Message | Should -BeLike '*do not share*'
+    }
+    It 'the entry script passes a certificate sign-in only when the run has an Exchange Online part and the configuration has the application and its certificate' {
+        $entry = [Management.Automation.Language.Parser]::ParseFile((Join-Path $global:PraGate.Package 'Invoke-PraRemoteMailbox.ps1'), [ref]$null, [ref]$null)
+        $call = $entry.Find({ param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Write-PraRunWarning' }, $true)
+        $call | Should -Not -BeNullOrEmpty
+        $argument = $call.Extent.Text
+        $argument | Should -Match '-CertificateSignIn \(\[bool\]\(\$cloudStep -and \$config\.Cloud\.AppId -and \$config\.Cloud\.CertificateThumbprint\)\)'
+        $definition = $entry.Find({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -ceq '$cloudStep' }, $true)
+        $definition.Right.Extent.Text | Should -Match "Both','Cloud'.*-not \(Test-PraOrdinalIgnoreCaseEqual \`$Action 'Finalize'\)"
     }
 }

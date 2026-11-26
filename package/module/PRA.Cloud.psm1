@@ -1337,7 +1337,7 @@ if ($failure) { exit 1 }; exit 0
     try {
         $startFailure = $null
         for ($attempt = 0; $attempt -lt $attempts.Count; $attempt++) {
-            $run = $null; $failure = ''
+            $run = $null; $failure = ''; $usedMode = [string]$attempts[$attempt]
             try { $run = Invoke-PraExoChild -Mode $attempts[$attempt] -Child $child -Id $id -TimeoutMilliseconds $timeout -ProgressPath $progressPath -OnProgress $OnProgress -Context $Context }
             catch { $startFailure = $_; $failure = $_.Exception.GetType().Name }
             if ($null -ne $run) {
@@ -1354,6 +1354,10 @@ if ($failure) { exit 1 }; exit 0
             }
         }
         if ($null -eq $run) { if ($null -ne $startFailure) { throw $startFailure }; throw 'The Exchange Online child process cannot start.' }
+        if (-not $run.TimedOut -and $run.ExitCode -eq 0 -and -not $run.Err -and -not (Test-PraOrdinalEqual ([string](Get-PraValue $Context 'ExoChildStartLogged' '')) $usedMode)) {
+            $Context['ExoChildStartLogged'] = $usedMode
+            Write-PraLog -Context $Context -Level Detail -Message ('Exchange Online child process started from {0}.' -f $(if (Test-PraOrdinalEqual $usedMode 'Stdin') { 'its standard input (no script file)' } else { 'a temporary script file in a private folder' }))
+        }
         $out = $run.Out; $err = $run.Err
         if ($run.TimedOut) { throw "Exchange Online timeout; write state unknown. stderr=[$err], stdout=[$out]" }
         if ($run.ExitCode -ne 0 -or $err) { throw "Exchange Online child process code=$($run.ExitCode), stderr=[$err], stdout=[$out]" }

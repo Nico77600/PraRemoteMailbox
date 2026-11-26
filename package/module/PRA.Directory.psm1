@@ -1573,6 +1573,17 @@ function Format-PraShortValue {
     }
 }
 
+function Test-PraPlanChange {
+    <# True when the plan changes something in Active Directory: a managed attribute whose planned value is not the captured one, or a licence group membership that changes. #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)]$Plan)
+    foreach ($name in $Plan.Kinds.Keys) { if (-not (Test-PraStateEqual -Left $Plan.Record.Attributes[$name] -Right $Plan.Desired[$name])) { return $true } }
+    $group = Get-PraValue $Plan.Record 'Licensing' $null
+    if ($null -ne $group -and [bool](Get-PraValue $group 'Enabled' $false) -and -not (Test-PraOrdinalIgnoreCaseEqual ([string](Get-PraValue $group 'WasMember' $false)) ([string](Get-PraValue $group 'DesiredMember' $false)))) { return $true }
+    return $false
+}
+
 function Write-PraAdDelta {
     <#
     .SYNOPSIS
@@ -2818,6 +2829,7 @@ function Save-PraBatch {
     }
     $Context.BackupFiles.Add($path)
     $Context.ChangesStarted = $true
+    $Context.CreatedBatchId = $id.Substring(0, 8)
     if ((Test-PraOrdinalIn $Operation @('Convert', 'Recover'))) { $Context.BatchId = $id.Substring(0, 8) }
     $Context.JournalPath = Join-Path $directory ('Journal-' + $id + '.jsonl')
     Write-PraImmutableFile $Context.JournalPath ''
@@ -3140,7 +3152,7 @@ function Import-PraProof {
     if ($data.SchemaVersion -ne 2 -or -not (Test-PraOrdinalEqual $data.Kind 'ADVerified') -or -not (Test-PraOrdinalIgnoreCaseEqual $data.Environment $Context.Config.Environment) -or -not (Test-PraOrdinalEqual $data.Operation $Operation)) { throw "AD proof (State file) does not match: operation $($data.Operation) instead of $Operation, or another Environment." }
     if (-not (Test-PraOrdinalEqual ([IO.Path]::GetFileName($data.BackupFile)) $data.BackupFile)) { throw 'AD proof: invalid backup path.' }
     $receipt = Import-PraBackup $Context (Join-Path (Split-Path $Path -Parent) $data.BackupFile)
-    if (-not (Test-PraOrdinalIgnoreCaseEqual $receipt.Hash $data.BackupHash) -or -not (Test-PraOrdinalEqual $receipt.Data.Operation $Operation) -or -not (Test-PraOrdinalEqual $receipt.Data.RunId $data.RunId) -or -not (Test-PraOrdinalIgnoreCaseEqual $receipt.Data.SourceBackupHash $data.SourceBackupHash)) { throw 'AD proof does not match its backup, operation or source.' }
+    if (-not (Test-PraOrdinalIgnoreCaseEqual $receipt.Hash $data.BackupHash) -or -not (Test-PraOrdinalEqual $receipt.Data.Operation $Operation) -or -not (Test-PraOrdinalEqual $receipt.Data.RunId $data.RunId) -or -not (Test-PraOrdinalIgnoreCaseEqual $receipt.Data.SourceBackupHash $data.SourceBackupHash)) { throw 'The AD proof does not match its backup: the backup was changed after the proof was made, or the proof belongs to another batch. Do not use these files: copy the batch or the transfer package again from the server that wrote it and compare its fingerprint with the one that server printed (-ExpectedFingerprint).' }
     $partialField = Get-PraValue $data 'Partial' $false
     if ($partialField -isnot [bool]) { throw 'AD proof: invalid Partial marker.' }
     $planned = @($receipt.Data.Records).Count
@@ -3151,7 +3163,7 @@ function Import-PraProof {
     }
     elseif (@($data.Records).Count -ne $planned) { throw 'AD proof incomplete compared with its backup.' }
     $expectedSource = if ((Test-PraOrdinalIgnoreCaseEqual $Operation 'Convert')) { $data.BackupHash } else { $data.SourceBackupHash }
-    if (-not (Test-PraOrdinalIgnoreCaseEqual $expectedSource $Source.Hash)) { throw 'AD proof built from another Convert batch.' }
+    if (-not (Test-PraOrdinalIgnoreCaseEqual $expectedSource $Source.Hash)) { throw 'The AD proof does not match this Convert backup: the backup was changed after the proof was made, or the proof belongs to another Convert batch. Do not use these files: copy the batch or the transfer package again from the server that wrote it and compare its fingerprint with the one that server printed (-ExpectedFingerprint).' }
     $seen = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $sourceIndex = Get-PraRecordIndex $Source.Data.Records
     $backupIndex = Get-PraRecordIndex $receipt.Data.Records
@@ -3660,7 +3672,7 @@ function Invoke-PraSync {
 
 Export-ModuleMember -Function Test-PraBatchOrigin, Get-PraBatchServerFinding, Test-PraServerInDomain, ConvertTo-PraLdapValue, Get-PraHash, Write-PraImmutableFile, New-PraPrivateDirectory, Write-PraJournal,
     Initialize-PraDirectory, Get-PraUser, Resolve-PraGroup, Get-PraGroupMember, Get-PraExpectedX500, Get-PraTarget, Find-PraRecoverOfBatch, Get-PraJournalTouchedObject, Assert-PraJournalChain, New-PraRow, New-PraPlan, Import-PraBackup, Invoke-PraAdPreview, Invoke-PraAdBatch,
-    Import-PraProof, Invoke-PraSync, Test-PraSyncServer, Start-PraSyncProbe, Invoke-PraAdReplication, Assert-PraReceipt, Assert-PraCloudProofObject, Test-PraStateEqual, Assert-PraFollowupState, Initialize-PraPermissionCache
+    Import-PraProof, Invoke-PraSync, Test-PraSyncServer, Start-PraSyncProbe, Invoke-PraAdReplication, Assert-PraReceipt, Assert-PraCloudProofObject, Test-PraStateEqual, Assert-PraFollowupState, Initialize-PraPermissionCache, Test-PraPlanChange
 
 # SIG # Begin signature block
 # MIImKQYJKoZIhvcNAQcCoIImGjCCJhYCAQExDzANBglghkgBZQMEAgEFADB5Bgor

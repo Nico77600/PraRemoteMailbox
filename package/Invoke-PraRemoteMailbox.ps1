@@ -1133,7 +1133,8 @@ function Publish-PraTransferPackage {
         $authFile = Write-PraAuthFile -Path $package.Path -FileKind ('Package:' + $Kind) -BatchId ([string]$package.BatchId) -CreatedUtc ([string]$package.CreatedUtc) -Sha256 ([string]$package.Sha256) -What 'transfer package'
         $copyText = if ($authFile) { 'Copy these three files, together in the same folder, to the {0} server (anywhere): {1}, {2} and {3}. Then run there:' -f $targetName, $package.Path, $package.Sidecar, $authFile }
             else { 'Copy these two files, together in the same folder, to the {0} server (anywhere): {1} and {2}. Then run there:' -f $targetName, $package.Path, $package.Sidecar }
-        $context.NextSteps = @($copyText, $command)
+        $verifyText = 'The fingerprint of this package is {0}. Read it to the operator of the {1} server by another channel than the one the package travels on; there, add -ExpectedFingerprint so that the import refuses any other package:' -f $package.Fingerprint, $targetName
+        $context.NextSteps = @($copyText, $command, $verifyText, ($command + ' -ExpectedFingerprint ' + $package.Fingerprint))
     }
     catch {
         Write-PraLog -Context $context -Message ('The transfer package could not be created ({0}). The folders are complete: copy them by hand as indicated below.' -f $_.Exception.Message) -Level Warning
@@ -1154,6 +1155,30 @@ function Resolve-PraTransferPackagePath {
         if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
     }
     throw "Transfer package $Value not found in $(Join-Path $context.BackupFolder 'Inbox'), in the Outbox folder or in the current folder: give its full path."
+}
+
+function Get-PraLeftoverFolderStep {
+    <# The next steps of an import refused because a folder of the same batch is already in the backup folder and is not the package: the folder, what it may be, and the command that moves it aside and runs the step again. #>
+    param([Parameter(Mandatory)][string]$Root, [Parameter(Mandatory)][string]$Name, [string]$Mode, [string]$Phase)
+    $folder = Join-Path $Root $Name
+    $aside = Join-Path $Root ('Refused-{0}-{1}' -f $Name, [DateTime]::UtcNow.ToString('yyyyMMddHHmmss', [Globalization.CultureInfo]::InvariantCulture))
+    return @(('The folder {0} is already in the backup folder and is not the package you gave: it comes from an earlier import that was refused or stopped, from another package of the same batch, or from a copy made by hand. Nothing was changed.' -f $folder),
+        'Look at it first. If you did not put it there on purpose, move it aside (nothing is deleted: keep it as evidence), then run the same command again:',
+        ('Move-Item -LiteralPath {0} -Destination {1}' -f (ConvertTo-PraLiteral $folder), (ConvertTo-PraLiteral $aside)),
+        (Get-PraCommandLine -ActionName $Action -PhaseName $(if ($Phase) { $Phase } else { '' }) -ModeName $Mode -BatchId $script:PackageArgument -KeepFilters))
+}
+
+function Undo-PraRunImport {
+    <# A package that this run extracted is taken back when the run stops before it has loaded it (checks of the proof, the originals, the backup): the folders it created and the markers it wrote are removed, and nothing that is in the backup folder before the run is touched. #>
+    if ($null -eq $script:ImportUndo) { return }
+    $undo = $script:ImportUndo; $script:ImportUndo = $null
+    try {
+        $result = Undo-PraImport -Undo $undo
+        $script:ImportedFolders = @()
+        if (@($result.Removed).Count) { Write-PraItem -Context $context -Status Info -Icon Batch -Text ('The package was taken back: the run stopped before it loaded it, so what this run extracted ({0}) was removed and nothing of it stays in the backup folder.' -f (@($result.Removed | Where-Object { [IO.Path]::GetFileName($_) -match '\A(Batch|Finalize)-' } | ForEach-Object { [IO.Path]::GetFileName($_) }) -join ', ')) }
+        if (@($result.Failed).Count) { Write-PraItem -Context $context -Status Warn -Icon Batch -Text ('These files or folders of the refused package could not be removed: {0}. Move them aside by hand before you import the package again.' -f ((@($result.Failed) | ForEach-Object { ConvertTo-PraSafeText $_ }) -join '; ')) }
+    }
+    catch { $null = $_ }
 }
 
 function Test-PraSyncAvailable {
@@ -1306,6 +1331,10 @@ function Invoke-PraRetentionGate {
         return
     }
     $context.CurrentOperation = 'Check-Retention'; $context.CurrentIdentity = ''
+    if ($Plans.Count -and -not @($Plans | Where-Object { Test-PraPlanChange -Plan $_ }).Count) {
+        Write-PraItem -Context $context -Status Info -Icon Cloud -Text ('Retention: this Recover changes nothing in Active Directory (the {0} object(s) are already in the state of the backup), so it removes no mailbox from Exchange Online and there is no retention to check. A rollback that is only partly done is checked in full.' -f $Plans.Count)
+        return
+    }
     $rows = New-Object 'Collections.Generic.List[object]'
     foreach ($plan in $Plans) {
         if (Test-PraOrdinalEqual $plan.Operation 'AlreadyRecovered') { continue }
@@ -1867,6 +1896,7 @@ $script:FromWindow = -not [string]::IsNullOrEmpty($env:PRA_EVENT_FILE)
 $script:PreviewPackage = ''
 $script:PackageArgument = ''
 $script:ImportedFolders = @()
+$script:ImportUndo = $null
 $script:ConfirmBound = $PSBoundParameters.ContainsKey('Confirm')
 $script:ProtectiveKeys = @('Security.RequireProtectedFolders', 'Transfer.RequireLocalOriginal', 'Transfer.RequireConfigMatch', 'Transfer.RequireSameDomain', 'Transfer.Authenticate', 'Transfer.RequireAuthentication', 'Retention.RequireLiveCheck', 'Retention.CheckBeforeRecover', 'Logging.JournalChain', 'Logging.RequireJournalChain')
 $script:RunSettingSource = @{}
@@ -1990,7 +2020,7 @@ try {
     $verboseOn = if ($PSBoundParameters.ContainsKey('Verbose')) { [bool]$PSBoundParameters['Verbose'] } else { Test-PraOrdinalIgnoreCaseEqual $VerbosePreference 'Continue' }
     $debugOn = if ($PSBoundParameters.ContainsKey('Debug')) { [bool]$PSBoundParameters['Debug'] } else { Test-PraOrdinalIn $DebugPreference @('Continue','Inquire','Stop') -IgnoreCase }
     $diagnosticOutput = ($verboseOn -or $debugOn)
-    Write-PraRunWarning -Context $context -DiagnosticOutput $diagnosticOutput
+    Write-PraRunWarning -Context $context -DiagnosticOutput $diagnosticOutput -CertificateSignIn ([bool]($cloudStep -and $config.Cloud.AppId -and $config.Cloud.CertificateThumbprint))
     Initialize-PraWindowsEvent -Context $context
     foreach ($shapeWarning in @(Get-PraList $config '_ShapeWarnings')) { Write-PraItem -Context $context -Status Warn -Text ([string]$shapeWarning) }
     if ($cloudStep -and $config.Cloud.AppId -and $config.Cloud.CertificateThumbprint) { Write-PraCertificateWarning -Context $context -Thumbprint ([string]$config.Cloud.CertificateThumbprint) }
@@ -2116,12 +2146,19 @@ try {
             if ($authVerdict.Refuse) { $refusals += ($authVerdict.Warn + ' Nothing was imported.') }
             if ($refusals.Count) { $context.NoChangeMade = $true; throw ($refusals -join ' ') }
         }
-        $imported = Import-PraTransferPackage -Path $packagePath -BackupFolder $importRoot -Environment $config.Environment -ExpectedKind $expectedKind -BeforeExtract $originCheck
+        try { $imported = Import-PraTransferPackage -Path $packagePath -BackupFolder $importRoot -Environment $config.Environment -ExpectedKind $expectedKind -BeforeExtract $originCheck }
+        catch {
+            $leftover = [regex]::Match([string]$_.Exception.Message, '(?i)the folder (?<name>(?:Batch|Finalize)-[0-9A-Fa-f]{8,32}) already exists and is different from the package')
+            if ($leftover.Success) { $context.NextSteps = @(Get-PraLeftoverFolderStep -Root $importRoot -Name $leftover.Groups['name'].Value -Mode $effectiveMode -Phase $Phase); $context.NextOnFailure = $true; $context.NoChangeMade = $true }
+            throw
+        }
         Write-PraItem -Context $context -Status Ok -Icon Batch -Text ('Transfer package {0} verified (checksums, Environment, names): {1} folder(s) extracted, {2} already present and identical' -f $imported.Name, $imported.Created.Count, $imported.Existing.Count)
         if ((-not (Test-PraOrdinalIgnoreCaseEqual $effectiveMode 'Apply'))) { Write-PraItem -Context $context -Status Info -Text ('Preview: the package was verified and read from a private temporary folder, deleted at the end. Nothing was written to the backup folder' + $(if ((Test-PraOrdinalIgnoreCaseEqual $Action 'Check') -and (Test-PraOrdinalIgnoreCaseEqual $Expect 'Retained')) { ' except the retention proof, which is written to the Outbox folder of the backup folder.' } else { '.' })) }
         $script:ImportedFolders = @($imported.Created)
         if ((Test-PraOrdinalIgnoreCaseEqual $effectiveMode 'Apply')) {
             # The console tells an imported batch from one converted here by this file (outside the batch folder, which travels with the package).
+            # What this import leaves behind is taken back when the run stops before it has loaded the package (see Undo-PraRunImport).
+            $script:ImportUndo = New-PraImportUndo -BackupFolder $importRoot -CreatedFolder @($imported.Created) -MarkerPath @(Get-PraImportMarkerPath -BackupFolder $importRoot -BatchId ([string]$imported.BatchId) -FolderPath @($imported.Folders))
             $markerFolder = Join-Path $importRoot 'Imported'
             Initialize-PraPrivateFolder -Path $markerFolder
             [IO.File]::WriteAllText((Join-Path $markerFolder (([string]$imported.BatchId).ToLowerInvariant() + '.txt')), ('{0} {1}' -f $imported.Name, [DateTime]::UtcNow.ToString('o')), (New-Object Text.UTF8Encoding($false)))
@@ -2146,6 +2183,7 @@ try {
         Send-PraPlanCount $finalizeEntries.Count
         $context.SourceBackupHash = $context.Source.Hash
         Write-PraItem -Context $context -Status Ok -Text ("Package {0}: {1} object(s) confirmed by Exchange Online, proofs verified" -f $context.BatchId, $finalizeEntries.Count)
+        $script:ImportUndo = $null
         if (-not $context.Server) { $context.Server = Resolve-PraBatchServer ([string]$context.Proof.Receipt.Data.Server) }
         Write-PraStep -Context $context -Title 'Active Directory connection' -Icon Directory
         Initialize-PraDirectory $context
@@ -2226,6 +2264,7 @@ try {
         $convertedCount = $context.Rows.Count - $script:NotConverted.Count
         Send-PraPlanCount $convertedCount
         Write-PraItem -Context $context -Status Ok -Text ("Batch {0}: {1} object(s), AD changes already made and verified (they are not changed again), backup and proof checked" -f $context.BatchId, $convertedCount)
+        $script:ImportUndo = $null
         if ($script:NotConverted.Count) {
             $script:PartialContinuation = New-PraPartialContinuation -Side 'AD' -Verified $convertedCount
             $leftOut = $script:NotConverted.Count - $script:MayBeChanged.Count
@@ -2367,6 +2406,7 @@ try {
         }
         Send-PraPlanCount $records.Count
         Write-PraItem -Context $context -Status Ok -Text ("Convert batch {0}: {1} object(s) selected, backup and SHA-256 verified" -f (Get-PraShortId ([string]$context.Source.Data.BatchId)), $records.Count)
+        $script:ImportUndo = $null
         Write-PraStep -Context $context -Title 'Active Directory connection' -Icon Directory
         Initialize-PraDirectory $context
         Write-PraBatchOrigin -Source $context.Source
@@ -2528,6 +2568,7 @@ try {
             $convertedCount = $context.Rows.Count - $script:NotConverted.Count
             Send-PraPlanCount $convertedCount
             Write-PraItem -Context $context -Status Ok -Text ("Batch {0}: {1} object(s){2}" -f $context.BatchId, $convertedCount, $(if ($null -ne $context.Proof) { ', AD proof verified' } else { '' }))
+            $script:ImportUndo = $null
             if ($script:NotConverted.Count -and (Test-PraOrdinalIgnoreCaseEqual $Action 'Convert')) {
                 $script:PartialContinuation = New-PraPartialContinuation -Side 'Cloud' -Verified $convertedCount
                 $leftOut = $script:NotConverted.Count - $script:MayBeChanged.Count
@@ -2744,6 +2785,7 @@ try {
 
     # The objects of a partial batch that this run leaves out: how to convert them, or how to undo the batch.
     if ($null -ne $script:PartialContinuation) { $context.NextSteps = @(Get-PraList $context 'NextSteps') + @(Get-PraPartialRestStep $script:PartialContinuation) }
+    $script:ImportUndo = $null
     $context.RunReachedEnd = $true
 }
 catch {
@@ -2770,6 +2812,7 @@ catch {
     }
     catch { $context.Issues.Add([pscustomobject]@{ Message = $failure.Exception.Message; Source = 'Execution' }) }
     $context.ExitCode = 1
+    Undo-PraRunImport
     # The domain controller refused the account before the first write: the summary says what is left on this server and how to run the step correctly.
     $notAppliedFolder = [string](Get-PraValue $context 'NotAppliedFolder' '')
     if ($notAppliedFolder) {
@@ -2807,6 +2850,7 @@ finally {
         } catch { $null = $_ }
         $context.ExitCode = 1
     }
+    Undo-PraRunImport
     Initialize-PraPermissionCache -Context $context
     if ([string](Get-PraValue $context 'PreviewStaging' '')) {
         try { [IO.Directory]::Delete($context.PreviewStaging, $true) } catch { try { Write-PraLog -Context $context -Message ('The temporary Preview folder could not be deleted: {0}' -f $_.Exception.Message) -Level Detail } catch { $null = $_ } }
