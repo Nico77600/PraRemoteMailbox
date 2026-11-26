@@ -2025,6 +2025,31 @@ function Get-PraGuiCommandPreview {
     } catch { return 'Not ready: ' + $_.Exception.Message }
 }
 
+function Get-PraGuiPackageSelection {
+    <# The objects that the imported package of a batch row is for (Identity and Scope), read from the verified marker that the import left; $null when the row has none. #>
+    param($Row)
+    $g=$script:Gui
+    if (-not $Row -or -not $g.State -or -not $g.State.Config -or -not [string]$Row.Path) { return $null }
+    try { return (Get-PraImportSelection -BackupFolder ([string]$g.State.Config.Storage.BackupFolder) -FolderPath (Split-Path ([string]$Row.Path) -Parent)) } catch { return $null }
+}
+
+function Get-PraGuiSelectionText {
+    <# What a selection says in words: the account, or the scope. #>
+    param($Selection)
+    if ([string]$Selection.Identity) { return ('only {0}' -f [string]$Selection.Identity) }
+    if (Test-GuiOrdinal ([string]$Selection.Scope) 'UsersOnly' -IgnoreCase) { return 'the users of the batch only' }
+    if (Test-GuiOrdinal ([string]$Selection.Scope) 'SharedOnly' -IgnoreCase) { return 'the shared mailboxes of the batch only' }
+    return 'the whole batch'
+}
+
+function Update-PraGuiSelectionInfo {
+    <# The line under the batch list that says which objects the picked package is for: the run uses them, and they cannot be changed here. #>
+    $g=$script:Gui
+    if (-not $g.Controls.ContainsKey('SelectionInfo')) { return }
+    $selection=if ($g.SelectedBatch) { Get-PraGuiPackageSelection $g.SelectedBatch } else { $null }
+    $g.Controls.SelectionInfo.Text=$(if ($selection) { 'This package was made for ' + (Get-PraGuiSelectionText $selection) + ': the run uses exactly these objects, and they are not changed here.' } else { '' })
+}
+
 function Get-PraGuiWindowRequest {
     param([string]$Mode='Preview')
     $g=$script:Gui
@@ -2043,6 +2068,12 @@ function Get-PraGuiWindowRequest {
         $batch=[string]$row.Path
     }
     $identity=''; $ou=''; $csv=''; $group=''
+    $scope=Get-PraGuiField 'Scope'
+    # The objects that the package of the picked batch is for: they are the ones of the run, and the window's scope does not apply to them.
+    $readsBatch=(Test-GuiOrdinalIn $action @('Recover','Finalize') -IgnoreCase) -or ((Test-GuiOrdinal $action 'Convert' -IgnoreCase) -and (Test-GuiOrdinal $phase 'Cloud' -IgnoreCase))
+    $fromPackage=$null
+    if ($row -and $readsBatch -and -not $finish) { $fromPackage=Get-PraGuiPackageSelection $row }
+    if ($fromPackage) { $identity=[string]$fromPackage.Identity; $scope=$(if ($fromPackage.Scope) { [string]$fromPackage.Scope } else { 'All' }) }
     if ((Test-GuiOrdinal $action 'Check' -IgnoreCase)) { $identity=Get-PraGuiField 'CheckUpn' }
     elseif ((Test-GuiOrdinal $action 'Convert' -IgnoreCase) -and (Test-GuiOrdinalIn $phase @('AD','Both') -IgnoreCase) -and -not $finish) {
         switch (Get-PraGuiField 'Source') {
@@ -2055,7 +2086,7 @@ function Get-PraGuiWindowRequest {
     $once=[bool](Get-PraGuiField 'ExpOnce') -and ((Test-GuiOrdinal $action 'Check' -IgnoreCase) -or ((Test-GuiOrdinalIn $action @('Convert','Recover') -IgnoreCase) -and (-not (Test-GuiOrdinal $phase 'AD' -IgnoreCase))))
     $pass=if ((Test-GuiOrdinal $action 'Finalize' -IgnoreCase)) { 'AD' } else { $phase }
     $acceptRetention=$g.Controls.ContainsKey('F_AcceptRetention') -and [bool]$g.Controls['F_AcceptRetention'].IsChecked
-    return New-PraGuiRequest -Action $action -Mode $Mode -Phase $pass -Batch $batch -Identity $identity -SearchBase $ou -CsvPath $csv -Group $group -Scope (Get-PraGuiField 'Scope') -MaxObjects $limit -Expect (Get-PraGuiField 'ExpExpect') -Once $once -Finish $finish -AcceptRetentionRisk $acceptRetention
+    return New-PraGuiRequest -Action $action -Mode $Mode -Phase $pass -Batch $batch -Identity $identity -SearchBase $ou -CsvPath $csv -Group $group -Scope $scope -MaxObjects $limit -Expect (Get-PraGuiField 'ExpExpect') -Once $once -Finish $finish -AcceptRetentionRisk $acceptRetention
 }
 
 function Test-PraGuiTaskReady {
@@ -2087,6 +2118,7 @@ function Update-PraGuiEnvLock {
     }
     elseif ($null -ne $g.EnvSaved) { Set-PraGuiField 'Env' $g.EnvSaved; $g.EnvSaved=$null; $g.EnvLock=$null }
     else { $g.EnvLock=$null }
+    Update-PraGuiSelectionInfo
 }
 
 function Get-PraGuiBatchFilter {
@@ -2123,6 +2155,7 @@ function Update-PraGuiBatchList {
         $c.BatchFilterBar.Visibility=Get-PraGuiVisibility ($entries.Count -gt 0)
         Update-PraGuiEnvLock
     } finally { $g.Updating-- }
+    Update-PraGuiSelectionInfo
     $folder=if ($g.State.Config) { [string]$g.State.Config.Storage.BackupFolder } else { '' }
     $c.BatchEmpty.Text=$(
         if ($entries.Count -eq 0) { 'Nothing found in {0}. Import a transfer package, or copy a batch folder there and click Reload.' -f $folder }
@@ -2215,14 +2248,15 @@ function Update-PraGuiVerifyView {
     $c.ConfirmBox.IsEnabled=($null -ne $g.Pending) -and -not $g.Run
     $c.ConfirmText.Text=$(if ($word) { "To start, type $word in the box (capitals or not). This avoids a run started by a stray click." } else { '' })
     $c.ConfirmTick.Visibility=$(if ($g.Pending -and $word -and (Test-PraGuiConfirmed)) { 'Visible' } else { 'Hidden' })
-    $source=if ($g.SelectedBatch) { ('Batch ' + [string]$g.SelectedBatch.BatchId) } elseif ((Test-GuiOrdinal $action 'Check' -IgnoreCase)) { Get-PraGuiField 'CheckUpn' } elseif ((Test-GuiOrdinal $action 'Convert' -IgnoreCase)) { Get-PraGuiSourceSummary } else { '' }
+    $packageSelection=if ($g.SelectedBatch) { Get-PraGuiPackageSelection $g.SelectedBatch } else { $null }
+    $source=if ($g.SelectedBatch) { ('Batch ' + [string]$g.SelectedBatch.BatchId + $(if ($packageSelection) { ', ' + (Get-PraGuiSelectionText $packageSelection) } else { '' })) } elseif ((Test-GuiOrdinal $action 'Check' -IgnoreCase)) { Get-PraGuiField 'CheckUpn' } elseif ((Test-GuiOrdinal $action 'Convert' -IgnoreCase)) { Get-PraGuiSourceSummary } else { '' }
     $changed=@($script:GuiSettingKeys | Where-Object { -not ((Test-GuiOrdinal $_ 'Env' -IgnoreCase) -and $g.EnvLock) -and -not ((Test-GuiOrdinalIn $_ @('AppId','Thumb') -IgnoreCase) -and (-not (Test-GuiOrdinal (Get-PraGuiField 'Signin') 'Cert' -IgnoreCase))) -and (Test-PraGuiModified $_) }).Count
     $replicationLine=if ((Test-GuiOrdinalIn $action @('Convert','Recover','Finalize') -IgnoreCase) -and [bool](Get-PraGuiField 'Repl')) { "`nActive Directory replication before the sync: on" } else { '' }
     if ((Test-GuiOrdinalIn $action @('Convert','Recover','Finalize') -IgnoreCase) -and [bool](Get-PraGuiField 'Req')) { $replicationLine+="`nProtected folders required: on (an Apply stops before it writes if a folder is exposed)" }
     if ((Test-GuiOrdinalIn $action @('Recover','Finalize') -IgnoreCase) -and $g.Controls.ContainsKey('F_ReqOrig')) {
         foreach ($checkKey in $script:GuiTransferKeys.Keys) { if ([bool](Get-PraGuiField $checkKey)) { $replicationLine+=("`n{0} required: on" -f ([string]@{ ReqOrig='Original kept here'; ReqMatch='Configuration match'; ReqDomain='Same domain and tenant'; ReqLive='Live retention check'; ReqAuth='Shared secret required' }[$checkKey])) } }
     }
-    $c.UsedText.Text="Environment: $(Get-PraGuiField 'Env')`nDomain controller: $(if (Get-PraGuiField 'Dc') { Get-PraGuiField 'Dc' } else { 'chosen automatically' })`nObjects: $source`nMailbox scope: $(Get-PraGuiField 'Scope')`nSign-in: $(if ((Test-GuiOrdinal (Get-PraGuiField 'Signin') 'Cert' -IgnoreCase)) { 'Certificate' } else { 'Interactive (WAM)' })$replicationLine" +
+    $c.UsedText.Text="Environment: $(Get-PraGuiField 'Env')`nDomain controller: $(if (Get-PraGuiField 'Dc') { Get-PraGuiField 'Dc' } else { 'chosen automatically' })`nObjects: $source`nMailbox scope: $(if ($packageSelection) { if ($packageSelection.Scope) { [string]$packageSelection.Scope } else { 'All' } } else { Get-PraGuiField 'Scope' })`nSign-in: $(if ((Test-GuiOrdinal (Get-PraGuiField 'Signin') 'Cert' -IgnoreCase)) { 'Certificate' } else { 'Interactive (WAM)' })$replicationLine" +
         $(if ($changed) { "`n`n" + (ConvertTo-PraGuiPlural $changed 'value differs' 'values differ') + ' from the configuration file, for this run only.' } else { '' })
     $phase=Get-PraGuiPhase
     if (-not ($g.Run -and (Test-GuiOrdinal $g.Run.Request.Mode 'Preview' -IgnoreCase))) {
@@ -3213,6 +3247,8 @@ function Complete-PraGuiImport {
     }
     foreach ($line in @(Get-PraGuiValue $Result 'Lines' @())) { Add-PraGuiLine ([string](Get-PraGuiValue $line 'Text' '')) $(if (Test-GuiOrdinal ([string](Get-PraGuiValue $line 'Status' 'Info')) 'Warn') { 'Warn' } else { 'Info' }) }
     Add-PraGuiLine ('Package {0} imported: {1} folder(s) verified in {2}' -f (Split-Path $Job.Path -Leaf),$folders.Count,$folder) 'Ok'
+    $importedSelection=Get-PraGuiValue $Result 'Selection' $null
+    if ($importedSelection -and ([string](Get-PraGuiValue $importedSelection 'Identity' '') -or [string](Get-PraGuiValue $importedSelection 'Scope' ''))) { Add-PraGuiLine ('The package was made for {0}: the run uses exactly these objects.' -f (Get-PraGuiSelectionText ([pscustomobject]@{ Identity=[string](Get-PraGuiValue $importedSelection 'Identity' ''); Scope=[string](Get-PraGuiValue $importedSelection 'Scope' '') }))) 'Info' }
     Reset-PraGuiPreview
     Update-PraGuiView
     if ($Job.Then) { & $Job.Then ($null -ne $g.SelectedBatch) }
@@ -3320,6 +3356,11 @@ function Update-PraGuiNext {
         }
         $stepNumber=0
         foreach ($line in $syncLines) { $stepNumber++; Add-PraGuiNextStep $stepNumber ([string]$line) }
+        $sentIdentity=[string](Get-PraGuiValue $r 'transferPackageIdentity' ''); $sentScope=[string](Get-PraGuiValue $r 'transferPackageScope' '')
+        if ($sentIdentity -or $sentScope) {
+            $stepNumber++
+            Add-PraGuiNextStep $stepNumber ('This package was made for {0}. The console of the {1} server reads that from the package when you import it and uses exactly these objects; on the command line, give the same option (the command above carries it).' -f (Get-PraGuiSelectionText ([pscustomobject]@{ Identity=$sentIdentity; Scope=$sentScope })), $target)
+        }
         Add-PraGuiNextStep ($stepNumber+1) "Copy the two files $packageLeaf and $packageLeaf.sha256 to the $target server, both into the same folder, anywhere you like. The .zip carries everything the next part needs; the .sha256 file lets the tool check it. Do not rename them."
         Add-PraGuiNextStep ($stepNumber+2) "On the $target server, open this console (Invoke-PraRemoteMailbox.ps1 -Gui)."
         Add-PraGuiNextStep ($stepNumber+3) "Choose $taskName, $continue. Or drop both files in $inbox : the package is listed by itself."

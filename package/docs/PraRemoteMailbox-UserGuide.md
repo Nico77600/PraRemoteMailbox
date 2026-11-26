@@ -563,7 +563,7 @@ On two servers, a rollback has three parts. Each part gives a file to the next o
 
 The **Next steps** page of the directory server told you to choose *Continue an existing batch*. On the cloud server, this choice is called **Continue a rollback (cloud part)**.
 
-**Do:** press **Import package…** and pick the Recover package. You can also put the file in the folder `Backups\Inbox` of this server. Then it is already in the list. The package shows **Checksums verified**. Click its line.
+**Do:** press **Import package…** and pick the Recover package. You can also put the file in the folder `Backups\Inbox` of this server. Then it is already in the list. The package shows **Checksums verified**. Click its line. If the first server rolled back only some of the mailboxes (one account, or only the shared mailboxes), the package says so: a line under the list names them, and the console uses exactly these objects for the run. You do not type them again, and you cannot change them here.
 
 ![The list with the Recover package selected. Number 1: the line of the package. Number 2: the pink pill Phase: Cloud. Number 3: the button to continue](images/console-task-rollback-package-light.png)
 

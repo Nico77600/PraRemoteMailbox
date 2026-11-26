@@ -3153,3 +3153,89 @@ try {
         finally { $process.Dispose() }
     }
 }
+
+
+Describe 'Release 3.3.0 - the console fills and fixes the objects of an imported package, and its next step names them (synthetic folders, window probe)' -Tag 'Release330G' {
+    It 'passes the identity and the scope that the package of the picked rollback was made for, shows them under the list, and leaves a batch without them as it was' {
+        $runtime = New-GuiTestRoot
+        $backups = Join-Path $runtime.Root 'Backups'
+        $byIdentity = New-GuiTestBatch -Runtime $runtime -Operation 'Recover'
+        Write-PraVerifiedMarker -BackupFolder $backups -FolderPath $byIdentity.Folder -Origin Package -Sha256 'x' -Auth Valid -Selection ([pscustomobject]@{ Identity = "O$([char]0x2019)Brien"; Scope = '' })
+        $byScope = New-GuiTestBatch -Runtime $runtime -Operation 'Recover'
+        Write-PraVerifiedMarker -BackupFolder $backups -FolderPath $byScope.Folder -Origin Package -Sha256 'x' -Auth Valid -Selection ([pscustomobject]@{ Identity = ''; Scope = 'SharedOnly' })
+        $plain = New-GuiTestBatch -Runtime $runtime -Operation 'Recover'
+        Write-PraVerifiedMarker -BackupFolder $backups -FolderPath $plain.Folder -Origin Package -Sha256 'x' -Auth Valid
+        $probe = Join-Path $runtime.Root 'wpf-probe-selection.ps1'
+        Write-GuiTestFile $probe @'
+param($Common,$Gui,$Root,$Config,$IdentityId,$ScopeId,$PlainId)
+$ErrorActionPreference='Stop'
+Import-Module $Common -Force
+Import-Module $Gui -Force
+function Pump([int]$Milliseconds=60){
+ $frame=New-Object Windows.Threading.DispatcherFrame
+ $pump=New-Object Windows.Threading.DispatcherTimer
+ $pump.Interval=[timespan]::FromMilliseconds($Milliseconds);$pump.Tag=$frame
+ $pump.Add_Tick({param($s)$s.Tag.Continue=$false;$s.Stop()})
+ $pump.Start();[Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+function Click($Window,[string]$Name){ $Window.Controls[$Name].RaiseEvent((New-Object Windows.RoutedEventArgs ([Windows.Controls.Button]::ClickEvent))) }
+function RowOf($Window,[string]$Id){ return ,@($Window.BatchRows | Where-Object { $_.BatchId -ceq $Id })[0] }
+$detect={ param($Request) [pscustomobject]@{ Lights=@([ordered]@{Name='RSAT ActiveDirectory';Status='Ok';Detail='synthetic'}); AD=$true; Cloud=$true; Role='Both' } }
+$g=New-PraGuiWindow -Root $Root -ConfigPath $Config -Version 'Synthetic' -PrerequisiteProbe $detect
+$g.Form.Show()
+try {
+ $c=$g.Controls
+ Click $g 'BtnNext'
+ $c.T_Recover.IsChecked=$true; Pump 80
+ $c.Mode_Continue.IsChecked=$true; Pump 80
+ Click $g 'BtnReload'; Pump 80
+ $g.BatchFilter='All'; & (Get-Module PRA.Gui) { Update-PraGuiBatchList }; Pump 80
+ $rowIdentity=RowOf $g $IdentityId; $rowScope=RowOf $g $ScopeId; $rowPlain=RowOf $g $PlainId
+ if(-not $rowIdentity -or -not $rowScope -or -not $rowPlain -or -not $rowIdentity.Selectable){throw ('Rows: '+$g.BatchRows.Count)}
+ # a package made for one object: the identity is the object, the scope is All, and the text under the list says so
+ $c.BatchList.SelectedItem=$rowIdentity; Pump 80
+ $request=& (Get-Module PRA.Gui) { Get-PraGuiWindowRequest 'Preview' }
+ $apostrophe="O$([char]0x2019)Brien"
+ if($request.Action -cne 'Recover' -or $request.Phase -cne 'Cloud' -or $request.Identity -cne $apostrophe -or $request.Scope -cne 'All'){throw ('Identity request: '+($request | ConvertTo-Json -Compress))}
+ if($c.SelectionInfo.Text -cne ('This package was made for only '+$apostrophe+': the run uses exactly these objects, and they are not changed here.')){throw ('Info: '+$c.SelectionInfo.Text)}
+ if($c.CmdLine.Text -cnotmatch "'-Identity' 'O.{1,2}Brien'" -or $c.CmdLine.Text -cnotmatch "'-Scope' 'All'"){throw ('Command: '+$c.CmdLine.Text)}
+ & (Get-Module PRA.Gui) { Update-PraGuiVerifyView }
+ if($c.UsedText.Text -cnotmatch ('only '+[regex]::Escape($apostrophe)) -or $c.UsedText.Text -cnotmatch 'Mailbox scope: All'){throw ('Used: '+$c.UsedText.Text)}
+ # a package made for a scope: the scope is the one of the package, whatever the window says, and no identity
+ $c.BatchList.SelectedItem=$rowScope; Pump 80
+ $request=& (Get-Module PRA.Gui) { Get-PraGuiWindowRequest 'Preview' }
+ if($request.Identity -or $request.Scope -cne 'SharedOnly'){throw ('Scope request: '+($request | ConvertTo-Json -Compress))}
+ if($c.SelectionInfo.Text -cnotmatch 'the shared mailboxes of the batch only'){throw ('Scope info: '+$c.SelectionInfo.Text)}
+ # a batch whose package named nothing: the window decides, as before
+ $c.BatchList.SelectedItem=$rowPlain; Pump 80
+ $request=& (Get-Module PRA.Gui) { Get-PraGuiWindowRequest 'Preview' }
+ if($request.Identity -or $request.Scope -cne (& (Get-Module PRA.Gui) { Get-PraGuiField 'Scope' })){throw ('Plain request: '+($request | ConvertTo-Json -Compress))}
+ if($c.SelectionInfo.Text){throw ('Plain info: '+$c.SelectionInfo.Text)}
+ # the next step of the console that wrote the package names the objects
+ $package='C:\Synthetic\PRA-GuiSynthetic-Recover-490cc62e-for-Cloud.zip'
+ $result=[pscustomobject]@{ kind='result'; status='Pending'; exitCode=2; action='Recover'; mode='Apply'; phase='AD'; success=0; error=0; pending=1; skipped=0; planned=0; total=1; issues=@(); batchId='490cc62e'
+   nextSteps=@('Copy these two files ...',('.\Invoke-PraRemoteMailbox.ps1 -Action Recover -Phase Cloud -Mode Apply -Batch ''PRA-GuiSynthetic-Recover-490cc62e-for-Cloud.zip'' -Identity '''+$apostrophe.Replace([string][char]0x2019,[string][char]0x2019+[char]0x2019)+'''')); transferPackage=$package; transferPackageKind='Recover'; transferPackageIdentity=$apostrophe; transferPackageScope=''; logFile=''; htmlReport=''; globalReport='' }
+ $g.LastResult=$result
+ $g.LastRun=[pscustomobject]@{ Result=$result; Request=[ordered]@{Action='Recover';Phase='AD'}; StartedAt=[datetime]::Now; Valid=$true; Issue=''; ExitCode=2; Base='' }
+ & (Get-Module PRA.Gui) { Update-PraGuiNext }
+ $texts=@($g.NextRows | ForEach-Object Text)
+ if(@($texts | Where-Object { $_ -ceq ('This package was made for only '+$apostrophe+'. The console of the cloud server reads that from the package when you import it and uses exactly these objects; on the command line, give the same option (the command above carries it).') }).Count -ne 1){throw ('Next steps: '+($texts -join ' || '))}
+ $result.transferPackageIdentity=''; $result.transferPackageScope=''
+ & (Get-Module PRA.Gui) { Update-PraGuiNext }
+ if(@($g.NextRows | Where-Object { $_.Text -cmatch 'This package was made for' }).Count){throw 'A package that names no object has no such step'}
+} finally { $g.Form.Close() }
+[Console]::WriteLine('SELECTION-PASS')
+'@
+        $tokens = @('-NoProfile', '-NonInteractive', '-STA', '-File', $probe, '-Common', $script:GuiCommon, '-Gui', $script:GuiModule, '-Root', $runtime.Root, '-Config', $runtime.Config, '-IdentityId', $byIdentity.Id, '-ScopeId', $byScope.Id, '-PlainId', $plain.Id)
+        $info = New-Object Diagnostics.ProcessStartInfo
+        $info.FileName = (Join-Path $PSHOME 'pwsh.exe'); $info.Arguments = (@($tokens | ForEach-Object { ConvertTo-PraGuiNativeArgument $_ }) -join ' ')
+        $info.UseShellExecute = $false; $info.CreateNoWindow = $true; $info.RedirectStandardOutput = $true; $info.RedirectStandardError = $true
+        $process = [Diagnostics.Process]::Start($info)
+        $out = $process.StandardOutput.ReadToEndAsync(); $err = $process.StandardError.ReadToEndAsync()
+        try {
+            $process.WaitForExit(300000) | Should -BeTrue
+            $process.ExitCode | Should -Be 0 -Because ($out.Result + $err.Result)
+            $out.Result | Should -Match 'SELECTION-PASS'
+        } finally { $process.Dispose() }
+    }
+}

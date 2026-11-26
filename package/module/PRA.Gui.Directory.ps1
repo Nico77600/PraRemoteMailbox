@@ -202,8 +202,8 @@ try {
                 $script:AuthStatus = ''
                 $imported = Import-PraTransferPackage -Path $PackagePath -BackupFolder $BackupFolder -Environment $Environment -BeforeExtract $originCheck
                 # What a verified import leaves for the folder of that id: the engine reads it to know that the folder arrived in a package that was checked (a folder copied by hand has none).
-                foreach ($importedFolder in @($imported.Folders)) { try { Write-PraVerifiedMarker -BackupFolder $BackupFolder -FolderPath $importedFolder -Origin 'Package' -Sha256 ([string]$imported.Sha256) -Auth ([string]$script:AuthStatus) } catch { $null = $_ } }
-                $answer = @{ Success = $true; Mode = 'Import'; Kind = $imported.Kind; BatchId = $imported.BatchId; Name = $imported.Name; Folders = @($imported.Folders); Created = @($imported.Created); Existing = @($imported.Existing); Lines = @($lines.ToArray()); Fingerprint = [string]$imported.Fingerprint }
+                foreach ($importedFolder in @($imported.Folders)) { try { Write-PraVerifiedMarker -BackupFolder $BackupFolder -FolderPath $importedFolder -Origin 'Package' -Sha256 ([string]$imported.Sha256) -Auth ([string]$script:AuthStatus) -Selection $imported.Selection } catch { $null = $_ } }
+                $answer = @{ Success = $true; Mode = 'Import'; Kind = $imported.Kind; BatchId = $imported.BatchId; Name = $imported.Name; Folders = @($imported.Folders); Created = @($imported.Created); Existing = @($imported.Existing); Selection = @{ Identity = [string](Get-PraValue $imported.Selection 'Identity' ''); Scope = [string](Get-PraValue $imported.Selection 'Scope' '') }; Lines = @($lines.ToArray()); Fingerprint = [string]$imported.Fingerprint }
             }
             else {
                 $info = Get-PraTransferPackage -Path $PackagePath -Environment $Environment
