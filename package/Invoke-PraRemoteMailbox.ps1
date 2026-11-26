@@ -1169,18 +1169,24 @@ function Get-PraLeftoverFolderStep {
 }
 
 function Undo-PraRunImport {
-    <# A package that this run extracted is taken back when the run stops before it has loaded it (checks of the proof, the originals, the backup): the folders it created and the markers it wrote are removed, and nothing that is in the backup folder before the run is touched. #>
+    <# A package that this run extracted is taken back when the run stops before it has loaded it (checks of the proof, the originals, the backup): the files it extracted and the markers it wrote are removed while they are still as it left them; a file that another run added or changed keeps its folder in place, with a warning. #>
     if ($null -eq $script:ImportUndo) { return }
     $undo = $script:ImportUndo; $script:ImportUndo = $null
     try {
         $result = Undo-PraImport -Undo $undo
-        $script:ImportedFolders = @()
-        if (@($result.Removed).Count) { Write-PraItem -Context $context -Status Info -Icon Batch -Text ('The package was taken back: the run stopped before it loaded it, so what this run extracted ({0}) was removed and nothing of it stays in the backup folder.' -f (@($result.Removed | Where-Object { [IO.Path]::GetFileName($_) -match '\A(Batch|Finalize)-' } | ForEach-Object { [IO.Path]::GetFileName($_) }) -join ', ')) }
+        $gone = @($result.RemovedFolder)
+        if ($gone.Count) {
+            $script:ImportedFolders = @($script:ImportedFolders | Where-Object { -not (Test-PraOrdinalIn $_ $gone -IgnoreCase) })
+            $inside = { param([string]$Path) foreach ($folder in $gone) { if ($Path -and (([IO.Path]::GetFullPath($Path).TrimEnd('\') + '\').StartsWith($folder.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase))) { return $true } }; return $false }
+            if (& $inside ([string](Get-PraValue $context 'PhaseWriteFolder' ''))) { $context.PhaseWriteFolder = '' }
+            $context.PhaseFolders = @(@(Get-PraList $context 'PhaseFolders') | Where-Object { -not (& $inside ([string]$_)) })
+            Write-PraItem -Context $context -Status Info -Icon Batch -Text ('The package was taken back: the run stopped before it loaded it, so what this run extracted ({0}) was removed and nothing of it stays in the backup folder.' -f ((@($gone | ForEach-Object { [IO.Path]::GetFileName($_) })) -join ', '))
+        }
+        if (@($result.Kept).Count) { Write-PraItem -Context $context -Status Warn -Icon Batch -Text ('The package was not taken back completely: something other than this import added or changed these files or folders since it ran (another run on this server may use them), so they are left in place: {0}. Look at them before you import the package again.' -f ((@($result.Kept) | ForEach-Object { ConvertTo-PraSafeText $_ }) -join '; ')) }
         if (@($result.Failed).Count) { Write-PraItem -Context $context -Status Warn -Icon Batch -Text ('These files or folders of the refused package could not be removed: {0}. Move them aside by hand before you import the package again.' -f ((@($result.Failed) | ForEach-Object { ConvertTo-PraSafeText $_ }) -join '; ')) }
     }
     catch { $null = $_ }
 }
-
 function Test-PraSyncAvailable {
     <#
     .SYNOPSIS
@@ -2020,7 +2026,7 @@ try {
     $verboseOn = if ($PSBoundParameters.ContainsKey('Verbose')) { [bool]$PSBoundParameters['Verbose'] } else { Test-PraOrdinalIgnoreCaseEqual $VerbosePreference 'Continue' }
     $debugOn = if ($PSBoundParameters.ContainsKey('Debug')) { [bool]$PSBoundParameters['Debug'] } else { Test-PraOrdinalIn $DebugPreference @('Continue','Inquire','Stop') -IgnoreCase }
     $diagnosticOutput = ($verboseOn -or $debugOn)
-    Write-PraRunWarning -Context $context -DiagnosticOutput $diagnosticOutput -CertificateSignIn ([bool]($cloudStep -and $config.Cloud.AppId -and $config.Cloud.CertificateThumbprint))
+    Write-PraRunWarning -Context $context -DiagnosticOutput $diagnosticOutput -CertificateSignIn (Test-PraCertificateSignIn -Action $Action -Phase $effectivePhase -Config $config)
     Initialize-PraWindowsEvent -Context $context
     foreach ($shapeWarning in @(Get-PraList $config '_ShapeWarnings')) { Write-PraItem -Context $context -Status Warn -Text ([string]$shapeWarning) }
     if ($cloudStep -and $config.Cloud.AppId -and $config.Cloud.CertificateThumbprint) { Write-PraCertificateWarning -Context $context -Thumbprint ([string]$config.Cloud.CertificateThumbprint) }
@@ -2119,6 +2125,7 @@ try {
         # existing proof and hash check runs unchanged on the extracted folders.
         $context.CurrentOperation = 'Import-TransferPackage'
         $script:PackageArgument = [string]$Batch
+        $context.ReadsPackage = $true
         $packagePath = Resolve-PraTransferPackagePath $Batch
         $expectedKind = switch ($Action) { 'Recover' { if ((Test-PraOrdinalIgnoreCaseEqual $effectivePhase 'Cloud')) { 'Recover' } else { 'Convert' } } 'Finalize' { 'Finalize' } default { 'Convert' } }
         $importRoot = $context.BackupFolder
@@ -2152,17 +2159,20 @@ try {
             if ($leftover.Success) { $context.NextSteps = @(Get-PraLeftoverFolderStep -Root $importRoot -Name $leftover.Groups['name'].Value -Mode $effectiveMode -Phase $Phase); $context.NextOnFailure = $true; $context.NoChangeMade = $true }
             throw
         }
+        # What this import leaves behind is taken back when the run stops before it has loaded the package (see Undo-PraRunImport).
+        if ((Test-PraOrdinalIgnoreCaseEqual $effectiveMode 'Apply')) { $script:ImportUndo = New-PraImportUndo -BackupFolder $importRoot -CreatedFolder @($imported.Created) -Entry @($imported.Entries) -MarkerPath @(Get-PraImportMarkerPath -BackupFolder $importRoot -BatchId ([string]$imported.BatchId) -FolderPath @($imported.Folders)) }
         Write-PraItem -Context $context -Status Ok -Icon Batch -Text ('Transfer package {0} verified (checksums, Environment, names): {1} folder(s) extracted, {2} already present and identical' -f $imported.Name, $imported.Created.Count, $imported.Existing.Count)
         if ((-not (Test-PraOrdinalIgnoreCaseEqual $effectiveMode 'Apply'))) { Write-PraItem -Context $context -Status Info -Text ('Preview: the package was verified and read from a private temporary folder, deleted at the end. Nothing was written to the backup folder' + $(if ((Test-PraOrdinalIgnoreCaseEqual $Action 'Check') -and (Test-PraOrdinalIgnoreCaseEqual $Expect 'Retained')) { ' except the retention proof, which is written to the Outbox folder of the backup folder.' } else { '.' })) }
         $script:ImportedFolders = @($imported.Created)
         if ((Test-PraOrdinalIgnoreCaseEqual $effectiveMode 'Apply')) {
             # The console tells an imported batch from one converted here by this file (outside the batch folder, which travels with the package).
-            # What this import leaves behind is taken back when the run stops before it has loaded the package (see Undo-PraRunImport).
-            $script:ImportUndo = New-PraImportUndo -BackupFolder $importRoot -CreatedFolder @($imported.Created) -MarkerPath @(Get-PraImportMarkerPath -BackupFolder $importRoot -BatchId ([string]$imported.BatchId) -FolderPath @($imported.Folders))
             $markerFolder = Join-Path $importRoot 'Imported'
+            try {
             Initialize-PraPrivateFolder -Path $markerFolder
             [IO.File]::WriteAllText((Join-Path $markerFolder (([string]$imported.BatchId).ToLowerInvariant() + '.txt')), ('{0} {1}' -f $imported.Name, [DateTime]::UtcNow.ToString('o')), (New-Object Text.UTF8Encoding($false)))
             foreach ($importedFolder in @($imported.Folders)) { try { Write-PraVerifiedMarker -BackupFolder $importRoot -FolderPath $importedFolder -Origin 'Package' -Sha256 ([string]$imported.Sha256) -Auth ([string]$script:ImportAuth) } catch { Write-PraLog -Context $context -Level Detail -Message ('The marker of a verified folder could not be written: ' + $_.Exception.Message) } }
+            }
+            finally { Register-PraImportMarker -Undo $script:ImportUndo }
         }
         $Batch = [string]$imported.BatchId
         if ($PSBoundParameters.ContainsKey('Batch')) { $PSBoundParameters['Batch'] = $Batch }

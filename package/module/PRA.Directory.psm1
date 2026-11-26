@@ -3135,6 +3135,15 @@ function Save-PraPartialProof {
     Write-PraLog -Context $Context -Message ('{0} AD PROOF | {1} of {2} object(s) | {3}' -f $(if ($complete) { 'STOPPED BATCH' } else { 'PARTIAL' }), $verified.Count, $Plans.Count, $statePath) -Level Detail
 }
 
+function Get-PraProofMismatchText {
+    <# The refusal of a proof that does not match its backup: the reason, then what to do. A run that reads a transfer package says to copy the package again and compare its fingerprint; any other run says to restore the batch folder from a copy that can be trusted. #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([hashtable]$Context, [Parameter(Mandatory)][string]$Reason)
+    if ($null -ne $Context -and [bool](Get-PraValue $Context 'ReadsPackage' $false)) { return ($Reason + ' Do not use these files: copy the transfer package again from the server that wrote it and compare its fingerprint with the one that server printed (-ExpectedFingerprint).') }
+    return ($Reason + ' Do not use these files: restore the batch folder from a copy that you trust.')
+}
+
 function Import-PraProof {
     <#
     .SYNOPSIS
@@ -3152,7 +3161,7 @@ function Import-PraProof {
     if ($data.SchemaVersion -ne 2 -or -not (Test-PraOrdinalEqual $data.Kind 'ADVerified') -or -not (Test-PraOrdinalIgnoreCaseEqual $data.Environment $Context.Config.Environment) -or -not (Test-PraOrdinalEqual $data.Operation $Operation)) { throw "AD proof (State file) does not match: operation $($data.Operation) instead of $Operation, or another Environment." }
     if (-not (Test-PraOrdinalEqual ([IO.Path]::GetFileName($data.BackupFile)) $data.BackupFile)) { throw 'AD proof: invalid backup path.' }
     $receipt = Import-PraBackup $Context (Join-Path (Split-Path $Path -Parent) $data.BackupFile)
-    if (-not (Test-PraOrdinalIgnoreCaseEqual $receipt.Hash $data.BackupHash) -or -not (Test-PraOrdinalEqual $receipt.Data.Operation $Operation) -or -not (Test-PraOrdinalEqual $receipt.Data.RunId $data.RunId) -or -not (Test-PraOrdinalIgnoreCaseEqual $receipt.Data.SourceBackupHash $data.SourceBackupHash)) { throw 'The AD proof does not match its backup: the backup was changed after the proof was made, or the proof belongs to another batch. Do not use these files: copy the batch or the transfer package again from the server that wrote it and compare its fingerprint with the one that server printed (-ExpectedFingerprint).' }
+    if (-not (Test-PraOrdinalIgnoreCaseEqual $receipt.Hash $data.BackupHash) -or -not (Test-PraOrdinalEqual $receipt.Data.Operation $Operation) -or -not (Test-PraOrdinalEqual $receipt.Data.RunId $data.RunId) -or -not (Test-PraOrdinalIgnoreCaseEqual $receipt.Data.SourceBackupHash $data.SourceBackupHash)) { throw (Get-PraProofMismatchText -Context $Context -Reason 'The AD proof does not match its backup: the backup was changed or does not belong to this proof.') }
     $partialField = Get-PraValue $data 'Partial' $false
     if ($partialField -isnot [bool]) { throw 'AD proof: invalid Partial marker.' }
     $planned = @($receipt.Data.Records).Count
@@ -3163,7 +3172,7 @@ function Import-PraProof {
     }
     elseif (@($data.Records).Count -ne $planned) { throw 'AD proof incomplete compared with its backup.' }
     $expectedSource = if ((Test-PraOrdinalIgnoreCaseEqual $Operation 'Convert')) { $data.BackupHash } else { $data.SourceBackupHash }
-    if (-not (Test-PraOrdinalIgnoreCaseEqual $expectedSource $Source.Hash)) { throw 'The AD proof does not match this Convert backup: the backup was changed after the proof was made, or the proof belongs to another Convert batch. Do not use these files: copy the batch or the transfer package again from the server that wrote it and compare its fingerprint with the one that server printed (-ExpectedFingerprint).' }
+    if (-not (Test-PraOrdinalIgnoreCaseEqual $expectedSource $Source.Hash)) { throw (Get-PraProofMismatchText -Context $Context -Reason 'The AD proof does not match this Convert backup: the backup was changed after the proof was made, or the proof belongs to another Convert batch.') }
     $seen = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $sourceIndex = Get-PraRecordIndex $Source.Data.Records
     $backupIndex = Get-PraRecordIndex $receipt.Data.Records
