@@ -2044,9 +2044,9 @@ try {
     if ($configDifferences.Count) { $banner['Overrides'] = @('Config', ('{0} run setting(s) differ from {1}' -f $configDifferences.Count, (Split-Path $baseConfig._Path -Leaf))) }
     $banner['Log'] = @('Log', $context.LogFile)
     Write-PraBanner -Context $context -Title 'PRA Remote Mailbox' -Subtitle "Hybrid Exchange disaster recovery $dot on-premises $([char]0x2192) Exchange Online" -Details $banner
-    # The integrity check ran before the log existed and only printed its warning: the run keeps it in its log, its summary and its report too.
+    # The integrity check ran before the log existed and only printed its warning: the run keeps it in its log, its summary and its report too (the console showed it already).
     if ($null -ne [AppDomain]::CurrentDomain.GetData('PRA.ChainOnlyWarned')) {
-        Write-PraLog -Context $context -Level Warning -Message 'Package integrity: the certificate chain of the publisher cannot be built on this computer (no trusted root certificate or no revocation list, as on an isolated server). The signature is valid, the publisher is the expected one, the file is intact and the signature is timestamped, so the package started. Install the publisher root certificate on this computer to remove this warning.'
+        Write-PraLog -Context $context -Level Warning -NoConsole -Message 'Package integrity: the certificate chain of the publisher cannot be built on this computer (no trusted root certificate or no revocation list, as on an isolated server). The signature is valid, the publisher is the expected one, the file is intact and the signature is timestamped, so the package started. Install the publisher root certificate on this computer to remove this warning.'
     }
     foreach ($difference in $configDifferences) {
         Write-PraItem -Context $context -Status Info -Icon Config -Text ('Run setting: {0} {1} (configuration file: {2})' -f $difference.Key, $(if ($difference.Effective) { $difference.Effective } else { '(empty)' }), $(if ($difference.Base) { $difference.Base } else { '(empty)' }))
@@ -2914,6 +2914,8 @@ catch {
     }
 }
 finally {
+    # The warning of the integrity check belongs to this run: the next run in the same console is checked and warned again.
+    try { [AppDomain]::CurrentDomain.SetData('PRA.ChainOnlyWarned', $null) } catch { $null = $_ }
     # A run that ends without reaching the end of the main block and without an error (Ctrl+C, a closed window, a stop of the host) is never a success.
     $interrupted = $false
     if (-not [bool](Get-PraValue $context 'RunReachedEnd' $false) -and [int]$context.ExitCode -ne 1) {

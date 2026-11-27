@@ -1,4 +1,4 @@
-#
+﻿#
 #  PRA Remote Mailbox - configuration file
 #  --------------------------------------------------------------------------
 #  Author  : Nicolas Fabert

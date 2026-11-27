@@ -836,12 +836,14 @@ function Write-PraLog {
         Several Detail lines written to the log in one write (the lines of one object, for example). Detail only.
     .PARAMETER ForegroundColor
         Console colour of the text (presentation only: it never changes the level or the counters).
+    .PARAMETER NoConsole
+        Writes the line to the log and counts it as the level says (a warning is counted and reported), without printing it: for a fact that the console already showed.
     #>
     [CmdletBinding(DefaultParameterSetName = 'One')]
     param([Parameter(Mandatory, Position = 0)][hashtable]$Context, [Parameter(Mandatory, Position = 1, ParameterSetName = 'One')][AllowEmptyString()][string]$Message,
         [Parameter(Mandatory, ParameterSetName = 'Block')][AllowEmptyString()][string[]]$Lines,
         [Parameter(Position = 2)][ValidateSet('Info','Sub','Success','Warning','Error','Debug','Step','Detail')][string]$Level = 'Info',
-        [ConsoleColor]$ForegroundColor)
+        [ConsoleColor]$ForegroundColor, [switch]$NoConsole)
     if ([string]::Equals($PSCmdlet.ParameterSetName, 'Block', [StringComparison]::Ordinal)) {
         if (-not (Test-PraOrdinalIgnoreCaseEqual $Level 'Detail')) { throw 'Write-PraLog -Lines is for the Detail level only.' }
         Write-PraLogFile -Context $Context -Level 'DETAIL' -Lines $Lines
@@ -869,7 +871,7 @@ function Write-PraLog {
             $iconColor = @{ Info=$script:Theme.Info; Ok=$script:Theme.Ok; Warn=$script:Theme.Warn; Fail=$script:Theme.Fail }[$status]
             $textColor = if ($PSBoundParameters.ContainsKey('ForegroundColor')) { [string]$ForegroundColor }
                 elseif ((Test-PraOrdinalIn $status @('Warn','Fail') -IgnoreCase)) { $iconColor } else { '' }
-            Write-PraHost @('      ', (Get-PraIcon $status), $text) -Color $textColor
+            if (-not $NoConsole) { Write-PraHost @('      ', (Get-PraIcon $status), $text) -Color $textColor }
         }
     }
     if ((Test-PraOrdinalIn $Level @('Info','Sub','Success','Warning','Error') -IgnoreCase)) {
@@ -4557,7 +4559,7 @@ function Test-PraProtectionKey {
 # in the temporary folder of the account), it is old enough, and no reparse point that redirects is on the way. A batch is listed only when it is finished.
 
 $script:PraCleanupWord = 'CLEANUP'
-$script:PraCleanupTempPattern = '\Apraexo_[0-9a-f]{32}(\.applied\.json|\.progress\.jsonl|\.connected|\.started)?\z'
+$script:PraCleanupTempPattern = '\Apraexo_[0-9a-f]{32}(\.applied\.json|\.progress\.jsonl|\.connected|\.started|\.policy)?\z'
 
 function Format-PraCleanupSize {
     <#
@@ -4902,6 +4904,7 @@ function Get-PraCleanupCandidate {
             $text = Read-PraCleanupHead -Path $entry -Length 4096
             $marker = if ($leaf.EndsWith('.connected', [StringComparison]::OrdinalIgnoreCase) -or $leaf.EndsWith('.started', [StringComparison]::OrdinalIgnoreCase)) { Test-PraOrdinalEqual $text.Trim() '1' }
                 elseif ($leaf.EndsWith('.progress.jsonl', [StringComparison]::OrdinalIgnoreCase)) { (-not $text.Trim()) -or $text.TrimStart().StartsWith('{', [StringComparison]::Ordinal) }
+                elseif ($leaf.EndsWith('.policy', [StringComparison]::OrdinalIgnoreCase)) { $text.Trim() -match '\A[A-Za-z0-9_.+]+\|[^\x00-\x1f]{0,400}\z' }
                 else { $text.TrimStart().StartsWith('{', [StringComparison]::Ordinal) }
             if (-not $marker) { continue }
             & $add $entry 'ExoTemp' 'file of the Exchange Online child process, left behind (older than 24 hours)' $temp 1

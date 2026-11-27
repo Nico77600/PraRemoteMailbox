@@ -809,6 +809,7 @@ if ((Get-Command Get-ADUser).Module.Path -notlike '$($Runtime.Modules.Replace("'
 `$global:LASTEXITCODE=99
 `$summary=@(& '$((Join-Path $Runtime.Package 'Invoke-PraRemoteMailbox.ps1').Replace("'","''"))' $argumentText -PassThru)
 `$code=`$LASTEXITCODE
+[IO.File]::WriteAllText('$(Join-Path $Runtime.Root 'chain-flag.txt')',[string](`$null -eq [AppDomain]::CurrentDomain.GetData('PRA.ChainOnlyWarned')))
 if (`$summary.Count -ne 1 -or `$null -eq `$summary[0].PSObject.Properties['ExitCode'] -or [int]`$summary[0].ExitCode -ne `$code) { throw 'Main did not return one coherent result and exit code.' }
 [IO.File]::WriteAllText('$(Join-Path $Runtime.Root 'main-result.json')',(`$summary[0] | ConvertTo-Json -Depth 15),(New-Object Text.UTF8Encoding(`$true)))
 `$summary[0]
@@ -18983,7 +18984,7 @@ Describe 'Release 3.3.0 - the Exchange Online child starts from its standard inp
     BeforeAll {
         Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
         $cloudAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $global:PraGate.Package 'module\PRA.Cloud.psm1'), [ref]$null, [ref]$null)
-        $script:ExoFunctions = (@('Get-PraExecutionPolicyState', 'Test-PraExoSecurityError', 'Get-PraExoPolicyRefusal', 'Test-PraExoChildFallback', 'Remove-PraExoChildFolder', 'Invoke-PraExoChild', 'Invoke-PraExoSubprocess') | ForEach-Object {
+        $script:ExoFunctions = (@('Get-PraExecutionPolicyState', 'Test-PraExoSecurityError', 'Get-PraExoPolicyRefusal', 'Get-PraExoErrorDetail', 'Test-PraExoPolicyRefusal', 'Read-PraExoRefusalDetail', 'Get-PraFileSignatureFact', 'Test-PraExoModuleSignature', 'Get-PraExoModuleCandidate', 'Get-PraExoVerifiedModule', 'Get-PraExoChildFolderPath', 'Test-PraExoChildFallback', 'Remove-PraExoChildFolder', 'Invoke-PraExoChild', 'Invoke-PraExoSubprocess') | ForEach-Object {
                 $name = $_
                 $function = $cloudAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true)
                 if ($null -eq $function) { throw ('function not found: ' + $name) }
@@ -19066,16 +19067,19 @@ exit 3
         $info = $run.Out | ConvertFrom-Json -DateKind String
         $info.Ok | Should -BeTrue
         $info.Script | Should -BeLike '*\child.ps1'
-        $info.Folder | Should -BeExactly ('praexo_' + $id)
+        $info.Folder | Should -Match '^praexo_[0-9a-f]{32}$'
+        $info.Folder | Should -Not -BeLike ('*' + $id + '*') -Because 'the name of the folder is not the id that the markers of the temporary folder show'
         $info.Protected | Should -BeTrue
         foreach ($sid in 'S-1-1-0', 'S-1-5-11', 'S-1-5-32-545') { @($info.Sids) | Should -Not -Contain $sid }
-        Test-Path -LiteralPath (Join-Path ([IO.Path]::GetTempPath()) ('praexo_' + $id)) | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path ([IO.Path]::GetTempPath()) $info.Folder) | Should -BeFalse
     }
     It 'refuses a folder of that name that already exists, uses nothing in it and deletes nothing in it, and a file of that name is refused too' {
         . ([scriptblock]::Create($script:ExoFunctions))
         Mock Get-PraExecutionPolicyState { [pscustomobject]@{ Effective = 'RemoteSigned'; Source = 'LocalMachine'; Enforced = $false } }
         $id = [guid]::NewGuid().ToString('N')
-        $existing = Join-Path ([IO.Path]::GetTempPath()) ('praexo_' + $id)
+        $existing = Join-Path ([IO.Path]::GetTempPath()) ('praexo_' + [guid]::NewGuid().ToString('N'))
+        $global:PraGate.L330SFolder = $existing
+        Mock Get-PraExoChildFolderPath { $global:PraGate.L330SFolder }
         $null = New-Item -ItemType Directory -Path $existing -Force
         [IO.File]::WriteAllText((Join-Path $existing 'planted.txt'), 'x')
         $acl = Get-Acl -LiteralPath $existing
@@ -19085,12 +19089,13 @@ exit 3
             Test-Path -LiteralPath (Join-Path $existing 'child.ps1') | Should -BeFalse -Because 'no script is written into it'
             (Get-Acl -LiteralPath $existing).AreAccessRulesProtected | Should -Be $acl.AreAccessRulesProtected -Because 'its ACL is not changed'
             Remove-Item -LiteralPath $existing -Recurse -Force
-            $asFile = Join-Path ([IO.Path]::GetTempPath()) ('praexo_' + ($id.Substring(1) + 'a'))
+            $asFile = Join-Path ([IO.Path]::GetTempPath()) ('praexo_' + [guid]::NewGuid().ToString('N'))
+            $global:PraGate.L330SFolder = $asFile
             [IO.File]::WriteAllText($asFile, 'x')
             try { { Invoke-PraExoChild -Mode File -Child 'exit 0' -Id ($id.Substring(1) + 'a') -TimeoutMilliseconds 120000 -ProgressPath '' } | Should -Throw '*already exists*' }
             finally { Remove-Item -LiteralPath $asFile -Force -ErrorAction SilentlyContinue }
         }
-        finally { Remove-Item -LiteralPath $existing -Recurse -Force -ErrorAction SilentlyContinue }
+        finally { Remove-Item -LiteralPath $existing -Recurse -Force -ErrorAction SilentlyContinue; $global:PraGate.Remove('L330SFolder') }
     }
     It 'writes one Detail line, and nothing else, when the folder of the script file cannot be deleted: no error, no warning, no issue' {
         . ([scriptblock]::Create($script:ExoFunctions))
@@ -20378,6 +20383,8 @@ Describe 'Release 3.3.0 - the cleanup helper: what it lists, what it never lists
         $connected = New-E334File (Join-Path $tree.Temp ('praexo_' + $id + '.connected')) '1' 0 30
         $applied = New-E334File (Join-Path $tree.Temp ('praexo_' + $id + '.applied.json')) '{"Receipts":[]}' 0 30
         $progress = New-E334File (Join-Path $tree.Temp ('praexo_' + $id + '.progress.jsonl')) '{"Step":1}' 0 30
+        $policyMarker = New-E334File (Join-Path $tree.Temp ('praexo_' + $id + '.policy')) 'System.Management.Automation.PSSecurityException|UnauthorizedAccess,Microsoft.PowerShell.Commands.ImportModuleCommand' 0 30
+        $policyForeign = New-E334File (Join-Path $tree.Temp ('praexo_' + ('78' * 16) + '.policy')) 'someone else' 0 30
         $freshOne = New-E334File (Join-Path $tree.Temp ('praexo_' + ('cd' * 16) + '.started')) '1' 0 2
         $wrongContent = New-E334File (Join-Path $tree.Temp ('praexo_' + ('ef' * 16) + '.started')) 'someone else' 0 30
         $badName = New-E334File (Join-Path $tree.Temp 'praexo_notahexid.started') '1' 0 30
@@ -20387,11 +20394,11 @@ Describe 'Release 3.3.0 - the cleanup helper: what it lists, what it never lists
         $foreignFolder = Join-Path $tree.Temp ('praexo_' + ('56' * 16)); $null = New-Item -ItemType Directory -Path $foreignFolder -Force
         $null = New-E334File (Join-Path $foreignFolder 'child.ps1') 'Write-Host hello' 0 30; Set-E334Age $foreignFolder 0 30
         $found = Get-PraCleanupCandidate -Config $tree.Config -TempFolder $tree.Temp
-        @($found.Items | Where-Object Kind -EQ 'ExoTemp' | ForEach-Object Path | Sort-Object) | Should -Be @(@($started, $connected, $applied, $progress, $folder) | Sort-Object)
+        @($found.Items | Where-Object Kind -EQ 'ExoTemp' | ForEach-Object Path | Sort-Object) | Should -Be @(@($started, $connected, $applied, $progress, $policyMarker, $folder) | Sort-Object)
         foreach ($item in $found.Items) { $item.Root | Should -BeExactly ([IO.Path]::GetFullPath($tree.Temp).TrimEnd('\')) }
         $done = Invoke-PraCleanup -Config $tree.Config -Item @($found.Items) -ConfirmationWord 'cleanup' -TempFolder $tree.Temp
-        @($done.Deleted).Count | Should -Be 5
-        foreach ($kept in $freshOne, $wrongContent, $badName, $notJson, $foreignFolder) { Test-Path -LiteralPath $kept | Should -BeTrue -Because $kept }
+        @($done.Deleted).Count | Should -Be 6
+        foreach ($kept in $freshOne, $wrongContent, $badName, $notJson, $foreignFolder, $policyForeign) { Test-Path -LiteralPath $kept | Should -BeTrue -Because $kept }
     }
 }
 
@@ -21013,7 +21020,7 @@ Describe 'Release 3.3.0 - the Windows event of a failed Apply carries the batch 
                 WindowsEventSink = { param($Id, $Type, $Text) $global:PraGate.L330GSink.Add([pscustomobject]@{ Id = [int]$Id; Type = [string]$Type; Text = [string]$Text }) } }
         }
         $cloudAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $global:PraGate.Package 'module\PRA.Cloud.psm1'), [ref]$null, [ref]$null)
-        $script:ExoFunctions = (@('Get-PraExecutionPolicyState', 'Test-PraExoSecurityError', 'Get-PraExoPolicyRefusal', 'Test-PraExoChildFallback', 'Remove-PraExoChildFolder', 'Invoke-PraExoChild', 'Invoke-PraExoSubprocess') | ForEach-Object {
+        $script:ExoFunctions = (@('Get-PraExecutionPolicyState', 'Test-PraExoSecurityError', 'Get-PraExoPolicyRefusal', 'Get-PraExoErrorDetail', 'Test-PraExoPolicyRefusal', 'Read-PraExoRefusalDetail', 'Get-PraFileSignatureFact', 'Test-PraExoModuleSignature', 'Get-PraExoModuleCandidate', 'Get-PraExoVerifiedModule', 'Get-PraExoChildFolderPath', 'Test-PraExoChildFallback', 'Remove-PraExoChildFolder', 'Invoke-PraExoChild', 'Invoke-PraExoSubprocess') | ForEach-Object {
                 $name = $_
                 $function = $cloudAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true)
                 if ($null -eq $function) { throw ('function not found: ' + $name) }
@@ -21901,7 +21908,7 @@ Describe 'Release 3.3.0 - Exchange Online under the execution policy AllSigned: 
     BeforeAll {
         Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
         $cloudAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $global:PraGate.Package 'module\PRA.Cloud.psm1'), [ref]$null, [ref]$null)
-        $script:PolicyFunctions = (@('Get-PraExecutionPolicyState', 'Test-PraExoSecurityError', 'Get-PraExoPolicyRefusal', 'Test-PraExoChildFallback', 'Remove-PraExoChildFolder', 'Invoke-PraExoChild', 'Invoke-PraExoSubprocess') | ForEach-Object {
+        $script:PolicyFunctions = (@('Get-PraExecutionPolicyState', 'Test-PraExoSecurityError', 'Get-PraExoPolicyRefusal', 'Get-PraExoErrorDetail', 'Test-PraExoPolicyRefusal', 'Read-PraExoRefusalDetail', 'Get-PraFileSignatureFact', 'Test-PraExoModuleSignature', 'Get-PraExoModuleCandidate', 'Get-PraExoVerifiedModule', 'Get-PraExoChildFolderPath', 'Test-PraExoChildFallback', 'Remove-PraExoChildFolder', 'Invoke-PraExoChild', 'Invoke-PraExoSubprocess') | ForEach-Object {
                 $name = $_
                 $function = $cloudAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true)
                 if ($null -eq $function) { throw ('function not found: ' + $name) }
@@ -21928,21 +21935,27 @@ Describe 'Release 3.3.0 - Exchange Online under the execution policy AllSigned: 
             try { $thread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($Name); $thread.CurrentUICulture = [Globalization.CultureInfo]::GetCultureInfo($Name); & $Body }
             finally { $thread.CurrentCulture = $before[0]; $thread.CurrentUICulture = $before[1] }
         }
+        $script:RefusalDetail = 'System.Management.Automation.PSSecurityException|UnauthorizedAccess,Microsoft.PowerShell.Commands.ImportModuleCommand'
+        $script:FormatDetail = 'System.Management.Automation.RuntimeException|FormatXmlUpdateException,Microsoft.PowerShell.Commands.ImportModuleCommand'
+        $script:Verified = [pscustomobject]@{ ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; Version = '3.10.1'; MinimumVersion = '3.10.1' }
+        # What the child process leaves in the temporary folder: the start marker, the marker of the refusal by the policy (with the original error) and the marker of the connection.
+        function global:Set-L330SMarker { param([string]$Id, [string[]]$Kind, [string]$Detail = '') foreach ($name in $Kind) { [IO.File]::WriteAllText((Join-Path ([IO.Path]::GetTempPath()) ('praexo_' + $Id + '.' + $name)), $(if ($name -ceq 'policy') { $Detail } else { '1' })) } }
+        function global:Get-L330SRequest { param([string]$Child) $match = [regex]::Match($Child, "FromBase64String\('([A-Za-z0-9+/=]+)'\)"); [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($match.Groups[1].Value)) | ConvertFrom-Json }
         $script:Tree = Join-Path $global:PraGate.Root ('g330s-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
         $null = New-Item -ItemType Directory -Path $script:Tree -Force
         $script:FakeModules = Join-Path $script:Tree 'fake'
         $null = New-Item -ItemType Directory -Path (Join-Path $script:FakeModules 'ExchangeOnlineManagement') -Force
         [IO.File]::WriteAllText((Join-Path $script:FakeModules 'ExchangeOnlineManagement\ExchangeOnlineManagement.psm1'), @'
 function Get-ConnectionInformation { [CmdletBinding()] param() @() }
-function Connect-ExchangeOnline { [CmdletBinding()] param($AppId, $CertificateThumbprint, $Organization, [switch]$ShowBanner, [switch]$DisableWAM) $null }
+function Connect-ExchangeOnline { [CmdletBinding()] param($AppId, $CertificateThumbprint, $Organization, [switch]$ShowBanner, [switch]$DisableWAM) if ([string]$env:PRA_FAKE_EXO_CONNECT -ceq 'refuse') { throw [System.Management.Automation.PSSecurityException]::new('SYNTHETIC refusal') } }
 function Disconnect-ExchangeOnline { [CmdletBinding()] param($ConnectionId, [switch]$Confirm) }
 Export-ModuleMember -Function *
 '@)
         # A version above any installed one, so that the stand-in is the module that a child process finds first.
         [IO.File]::WriteAllText((Join-Path $script:FakeModules 'ExchangeOnlineManagement\ExchangeOnlineManagement.psd1'), "@{ RootModule = 'ExchangeOnlineManagement.psm1'; ModuleVersion = '99.0.0'; GUID = '5b0c9f3e-6a54-4a52-9a7b-1f7a5a6c9d01'; FunctionsToExport = '*' }")
     }
-    BeforeEach { $global:PraGate.L330SModes.Clear(); $global:PraGate.L330SRefuse = @(); & $script:SetPolicy 'RemoteSigned' 'LocalMachine' }
-    AfterAll { foreach ($key in 'L330SModes', 'L330SRefuse', 'L330SPolicy', 'L330SChild') { $global:PraGate.Remove($key) } }
+    BeforeEach { $global:PraGate.L330SModes.Clear(); $global:PraGate.L330SRefuse = @(); & $script:SetPolicy 'RemoteSigned' 'LocalMachine'; $global:PraGate.L330SVerified = $script:Verified; $global:PraGate.L330SDetail = $script:RefusalDetail }
+    AfterAll { foreach ($key in 'L330SModes', 'L330SRefuse', 'L330SPolicy', 'L330SChild', 'L330SVerified', 'L330SDetail') { $global:PraGate.Remove($key) }; Remove-Item -LiteralPath 'Function:\Set-L330SMarker', 'Function:\Get-L330SRequest' -ErrorAction SilentlyContinue }
     It 'reads the policy that applies from the scope that defines it first, and says when it is a Group Policy (<Name>)' -ForEach @(
         @{ Name = 'machine policy'; Levels = @('AllSigned', 'Undefined', 'Undefined', 'RemoteSigned', 'Restricted'); Effective = 'AllSigned'; Source = 'MachinePolicy'; Enforced = $true }
         @{ Name = 'user policy over the others'; Levels = @('Undefined', 'AllSigned', 'Bypass', 'RemoteSigned', 'Restricted'); Effective = 'AllSigned'; Source = 'UserPolicy'; Enforced = $true }
@@ -22003,7 +22016,7 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
         $before = @($env:PSExecutionPolicyPreference, $env:PSModulePath)
         try {
             $env:PSExecutionPolicyPreference = 'AllSigned'
-            $env:PSModulePath = $script:FakeModules + ';' + $before[1]
+            $env:PSModulePath = $script:FakeModules + ';' + (Join-Path $PSHOME 'Modules')
             $info = New-Object Diagnostics.ProcessStartInfo
             $info.FileName = Join-Path $PSHOME 'pwsh.exe'
             $info.Arguments = '-NoLogo -NoProfile -NonInteractive -Command -'
@@ -22036,51 +22049,211 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
         . ([scriptblock]::Create($script:PolicyFunctions))
         Test-PraExoChildFallback -Mode $Mode -Attempt $Attempt -Attempts $Attempts -Started $Started -Connected $Connected -TimedOut $TimedOut -PolicyRefused $Policy | Should -Be $Expect
     }
-    It 'starts the child directly from the script file when the policy is AllSigned, and says why once in the log (scope <Source>)' -ForEach @(@{ Source = 'LocalMachine' }, @{ Source = 'CurrentUser' }, @{ Source = 'Process' }) {
+    It 'starts the child directly from the script file when the policy is AllSigned, with one visible warning per run that names the module it checked (scope <Source>)' -ForEach @(@{ Source = 'LocalMachine' }, @{ Source = 'CurrentUser' }, @{ Source = 'Process' }) {
         . ([scriptblock]::Create($script:PolicyFunctions))
         $script:PraExoWorker = { 'worker' }
         & $script:SetPolicy 'AllSigned' $Source
         Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
-        Mock Invoke-PraExoChild { $global:PraGate.L330SModes.Add($Mode); [pscustomobject]@{ Out = ('{"Protocol":1,"Id":"' + $Id + '","Ok":true,"Data":{"Probe":"ok"},"Error":""}'); Err = ''; ExitCode = 0; TimedOut = $false } }
+        Mock Get-PraExoVerifiedModule { $global:PraGate.L330SVerified }
+        Mock Invoke-PraExoChild { $global:PraGate.L330SModes.Add($Mode); $global:PraGate.L330SChild = $Child; [pscustomobject]@{ Out = ('{"Protocol":1,"Id":"' + $Id + '","Ok":true,"Data":{"Probe":"ok"},"Error":""}'); Err = ''; ExitCode = 0; TimedOut = $false } }
         $context = & $script:NewContext 'Auto'
         foreach ($call in 1..2) { (Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null).Probe | Should -BeExactly 'ok' }
         ($global:PraGate.L330SModes -join ',') | Should -BeExactly 'File,File'
         $log = [IO.File]::ReadAllText($context.LogFile)
-        ([regex]::Matches($log, 'The execution policy is AllSigned \(scope ' + $Source + '\)')).Count | Should -Be 1
-        $log | Should -Match '\[DETAIL\] The execution policy is AllSigned'
-        $log | Should -Match 'started from a temporary script file in a private folder'
-        $context.Warnings | Should -Be 0 -Because 'a start that the policy makes certain is no warning'
+        ([regex]::Matches($log, '\[WARN +\] The execution policy is AllSigned \(scope ' + $Source + '\)')).Count | Should -Be 1
+        $log | Should -Match 'checked that the files of ExchangeOnlineManagement 3\.10\.1 \(C:\\Modules\\ExchangeOnlineManagement\\3\.10\.1\\ExchangeOnlineManagement\.psd1\) have a valid Microsoft signature'
+        $context.Warnings | Should -Be 1 -Because 'the choice is a warning, once per run, whatever the number of calls'
+        $request = Get-L330SRequest $global:PraGate.L330SChild
+        $request.ExoManifest | Should -BeExactly $global:PraGate.L330SVerified.ManifestPath
+        $request.ExoMinVersion | Should -BeExactly '3.10.1'
     }
-    It 'keeps the standard input start when the policy is not AllSigned, and does not choose the file for Exo.ChildStart = Stdin or File under AllSigned (<Start>, <Effective>)' -ForEach @(
-        @{ Start = 'Auto'; Effective = 'RemoteSigned'; Modes = 'Stdin' }
-        @{ Start = 'Auto'; Effective = 'Unrestricted'; Modes = 'Stdin' }
-        @{ Start = 'Auto'; Effective = ''; Modes = 'Stdin' }
-        @{ Start = 'Stdin'; Effective = 'AllSigned'; Modes = 'Stdin' }
-        @{ Start = 'File'; Effective = 'AllSigned'; Modes = 'File' }
-        @{ Start = 'FILE'; Effective = 'RemoteSigned'; Modes = 'File' }
+    It 'checks the module and gives its path to the child only under AllSigned, and warns only when the child starts from the file (<Start>, <Effective>)' -ForEach @(
+        @{ Start = 'Auto'; Effective = 'RemoteSigned'; Modes = 'Stdin'; Warnings = 0; Checked = $false }
+        @{ Start = 'Auto'; Effective = 'Unrestricted'; Modes = 'Stdin'; Warnings = 0; Checked = $false }
+        @{ Start = 'Auto'; Effective = ''; Modes = 'Stdin'; Warnings = 0; Checked = $false }
+        @{ Start = 'Stdin'; Effective = 'AllSigned'; Modes = 'Stdin'; Warnings = 0; Checked = $true }
+        @{ Start = 'File'; Effective = 'AllSigned'; Modes = 'File'; Warnings = 1; Checked = $true }
+        @{ Start = 'FILE'; Effective = 'RemoteSigned'; Modes = 'File'; Warnings = 0; Checked = $false }
     ) {
         . ([scriptblock]::Create($script:PolicyFunctions))
         $script:PraExoWorker = { 'worker' }
         & $script:SetPolicy $Effective 'LocalMachine'
         Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
-        Mock Invoke-PraExoChild { $global:PraGate.L330SModes.Add($Mode); [pscustomobject]@{ Out = ('{"Protocol":1,"Id":"' + $Id + '","Ok":true,"Data":{"Probe":"ok"},"Error":""}'); Err = ''; ExitCode = 0; TimedOut = $false } }
+        Mock Get-PraExoVerifiedModule { $global:PraGate.L330SVerified }
+        Mock Invoke-PraExoChild { $global:PraGate.L330SModes.Add($Mode); $global:PraGate.L330SChild = $Child; [pscustomobject]@{ Out = ('{"Protocol":1,"Id":"' + $Id + '","Ok":true,"Data":{"Probe":"ok"},"Error":""}'); Err = ''; ExitCode = 0; TimedOut = $false } }
         $context = & $script:NewContext $Start
         (Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null).Probe | Should -BeExactly 'ok'
         ($global:PraGate.L330SModes -join ',') | Should -BeExactly $Modes
-        $text = if ([IO.File]::Exists($context.LogFile)) { [IO.File]::ReadAllText($context.LogFile) } else { '' }
-        $text | Should -Not -Match 'The execution policy is AllSigned'
+        $context.Warnings | Should -Be $Warnings
+        $request = Get-L330SRequest $global:PraGate.L330SChild
+        if ($Checked) { $request.ExoManifest | Should -BeExactly $global:PraGate.L330SVerified.ManifestPath; Should -Invoke Get-PraExoVerifiedModule -Times 1 -Exactly }
+        else { $request.ExoManifest | Should -BeExactly ''; Should -Invoke Get-PraExoVerifiedModule -Times 0 -Exactly }
+    }
+    It 'stops before any child starts when ExchangeOnlineManagement is not validly signed or not installed, with the error and the Next steps, and does not check it under a Group Policy' {
+        . ([scriptblock]::Create($script:PolicyFunctions))
+        $script:PraExoWorker = { 'worker' }
+        Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
+        Mock Invoke-PraExoChild { $global:PraGate.L330SModes.Add($Mode); [pscustomobject]@{ Out = ''; Err = ''; ExitCode = 0; TimedOut = $false } }
+        Mock Get-PraExoModuleCandidate { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; Version = [version]'3.10.1'; Path = 'C:\Modules\EOM\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\EOM\3.10.1' } }
+        Mock Test-PraExoModuleSignature { [pscustomobject]@{ Ok = $false; Checked = 40; Problems = @('netCore\Tampered.dll: HashMismatch', 'ExchangeOnlineManagement.psm1: NotSigned'); ProblemCount = 2 } }
+        & $script:SetPolicy 'AllSigned' 'CurrentUser'
+        $context = & $script:NewContext 'Auto'
+        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*ExchangeOnlineManagement 3.10.1 (C:\Modules\EOM\3.10.1) is not validly signed by Microsoft: 2 problem(s) in 40 file(s), first: netCore\Tampered.dll: HashMismatch; ExchangeOnlineManagement.psm1: NotSigned*Nothing was started and nothing was sent to Exchange Online.'
+        $global:PraGate.L330SModes.Count | Should -Be 0
+        $context.NextOnFailure | Should -BeTrue
+        $context.NextSteps.Count | Should -Be 2
+        $context.NextSteps[0] | Should -BeLike 'Install the module again from the PowerShell Gallery and do not edit its files*'
+        Mock Get-PraExoModuleCandidate { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; Version = [version]'3.9.0'; Path = 'C:\Modules\EOM\3.9.0\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\EOM\3.9.0' } }
+        $context = & $script:NewContext 'Auto'
+        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*ExchangeOnlineManagement 3.10.1 or later is not installed*Nothing was sent to Exchange Online.'
+        $context.NextSteps[0] | Should -BeLike 'Install ExchangeOnlineManagement 3.10.1 or later from the PowerShell Gallery*'
+        $global:PraGate.L330SModes.Count | Should -Be 0
+        & $script:SetPolicy 'AllSigned' 'MachinePolicy'
+        $global:PraGate.L330SRefuse = @('Stdin')
+        $context = & $script:NewContext 'Auto'
+        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw -ExceptionType ([System.Management.Automation.RuntimeException])
+        Should -Invoke Test-PraExoModuleSignature -Times 1 -Exactly -Because 'only the two runs under a policy that the tool can work with checked the module'
+    }
+    It 'picks the highest installed version at the minimum or later, checks it once per run and does not take a lower one (<Case>)' -ForEach @(
+        @{ Case = 'three versions'; Versions = @('3.9.0', '3.11.0', '3.10.1'); Picked = '3.11.0' }
+        @{ Case = 'one at the minimum'; Versions = @('3.10.1'); Picked = '3.10.1' }
+    ) {
+        . ([scriptblock]::Create($script:PolicyFunctions))
+        $global:PraGate.L330SVersions = $Versions
+        Mock Get-PraExoModuleCandidate { foreach ($v in $global:PraGate.L330SVersions) { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; Version = [version]$v; Path = ('C:\M\' + $v + '\ExchangeOnlineManagement.psd1'); ModuleBase = ('C:\M\' + $v) } } }
+        Mock Test-PraExoModuleSignature { [pscustomobject]@{ Ok = $true; Checked = 10; Problems = @(); ProblemCount = 0 } }
+        try {
+            $context = & $script:NewContext 'Auto'
+            $first = Get-PraExoVerifiedModule -Context $context
+            $first.Version | Should -BeExactly $Picked
+            $first.ManifestPath | Should -BeExactly ('C:\M\' + $Picked + '\ExchangeOnlineManagement.psd1')
+            $first.MinimumVersion | Should -BeExactly '3.10.1'
+            $null = Get-PraExoVerifiedModule -Context $context
+            Should -Invoke Test-PraExoModuleSignature -Times 1 -Exactly
+        }
+        finally { $global:PraGate.Remove('L330SVersions') }
+    }
+    It 'checks the files of a module folder: valid Microsoft signatures only, outside the reference assemblies and the .NET Framework copies, Newtonsoft.Json.dll of the .NET Foundation the only other signer (<Name>)' -ForEach @(
+        @{ Name = 'every file signed by Microsoft'; Facts = @{}; Ok = $true; Problem = '' }
+        @{ Name = 'a script that is not signed'; Facts = @{ 'ExchangeOnlineManagement.psm1' = @('NotSigned', '', '') }; Ok = $false; Problem = 'ExchangeOnlineManagement.psm1: NotSigned' }
+        @{ Name = 'a manifest changed after it was signed'; Facts = @{ 'ExchangeOnlineManagement.psd1' = @('HashMismatch', 'Microsoft Corporation', '8F43288AD272F3103B6FB1428485EA3014C0BCFE') }; Ok = $false; Problem = 'ExchangeOnlineManagement.psd1: HashMismatch' }
+        @{ Name = 'a dll that is not signed'; Facts = @{ 'netCore\Azure.Core.dll' = @('NotSigned', '', '') }; Ok = $false; Problem = 'netCore\Azure.Core.dll: NotSigned' }
+        @{ Name = 'a valid signature of another publisher'; Facts = @{ 'netCore\Azure.Core.dll' = @('Valid', 'Someone Else', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA') }; Ok = $false; Problem = 'netCore\Azure.Core.dll: signed by a publisher that is not Microsoft' }
+        @{ Name = 'a signature whose chain ends elsewhere but whose name says Microsoft'; Facts = @{ 'ExchangeOnlineManagement.ps1xml' = @('Valid', 'Microsoft Corporation', 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB') }; Ok = $false; Problem = 'ExchangeOnlineManagement.ps1xml: signed by a publisher that is not Microsoft' }
+        @{ Name = 'Newtonsoft.Json.dll of the .NET Foundation'; Facts = @{ 'netCore\Newtonsoft.Json.dll' = @('Valid', 'Json.NET (.NET Foundation)', 'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC') }; Ok = $true; Problem = '' }
+        @{ Name = 'Newtonsoft.Json.dll of someone else'; Facts = @{ 'netCore\Newtonsoft.Json.dll' = @('Valid', 'Someone Else', 'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC') }; Ok = $false; Problem = 'netCore\Newtonsoft.Json.dll: signed by a publisher that is not Microsoft' }
+        @{ Name = 'another dll of the .NET Foundation'; Facts = @{ 'netCore\Azure.Core.dll' = @('Valid', 'Json.NET (.NET Foundation)', 'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC') }; Ok = $false; Problem = 'netCore\Azure.Core.dll: signed by a publisher that is not Microsoft' }
+        @{ Name = 'unsigned reference assemblies and framework copies'; Facts = @{ 'netCore\ref\Reference.dll' = @('NotSigned', '', ''); 'netFramework\Legacy.dll' = @('NotSigned', '', ''); 'netFramework\ref\Legacy.dll' = @('NotSigned', '', '') }; Ok = $true; Problem = '' }
+        @{ Name = 'the root written in lower case'; Facts = @{ 'netCore\Azure.Core.dll' = @('Valid', 'Microsoft Corporation', '06f1aa330b927b753a40e68cdf22e34bcbef3352') }; Ok = $true; Problem = '' }
+    ) {
+        . ([scriptblock]::Create($script:PolicyFunctions))
+        $base = Join-Path $script:Tree ('module-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        foreach ($relative in 'ExchangeOnlineManagement.psd1', 'ExchangeOnlineManagement.psm1', 'ExchangeOnlineManagement.ps1xml', 'netCore\Azure.Core.dll', 'netCore\Newtonsoft.Json.dll', 'netCore\ref\Reference.dll', 'netFramework\Legacy.dll', 'netFramework\ref\Legacy.dll', 'readme.txt', 'netCore\data.json') {
+            $path = Join-Path $base $relative
+            $null = New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force
+            [IO.File]::WriteAllText($path, 'x')
+        }
+        $global:PraGate.L330SFacts = $Facts
+        Mock Get-PraFileSignatureFact {
+            $relative = $Path.Substring($Path.IndexOf('module-')).Split('\', 2)[1]
+            $fact = $global:PraGate.L330SFacts[$relative]
+            if ($null -eq $fact) { $fact = @('Valid', 'Microsoft Corporation', '8F43288AD272F3103B6FB1428485EA3014C0BCFE') }
+            [pscustomobject]@{ Status = $fact[0]; Signer = $fact[1]; Root = $fact[2] }
+        }
+        try {
+            $result = Test-PraExoModuleSignature -ModuleBase $base
+            $result.Ok | Should -Be $Ok -Because (@($result.Problems) -join '; ')
+            if ($Problem) { @($result.Problems) | Should -Contain $Problem }
+            $result.Checked | Should -BeGreaterThan 0
+        }
+        finally { $global:PraGate.Remove('L330SFacts') }
+    }
+    It 'does not check a file that is not a script, a data file or a dll, and refuses an empty folder' {
+        . ([scriptblock]::Create($script:PolicyFunctions))
+        $base = Join-Path $script:Tree ('module-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $null = New-Item -ItemType Directory -Path $base -Force
+        [IO.File]::WriteAllText((Join-Path $base 'readme.txt'), 'x')
+        Mock Get-PraFileSignatureFact { throw 'no file is to be read' }
+        $result = Test-PraExoModuleSignature -ModuleBase $base
+        $result.Ok | Should -BeFalse -Because 'a folder without any file to check is not a module that was checked'
+        $result.Checked | Should -Be 0
+    }
+    It 'reads the real signatures of Microsoft files, and a changed copy is refused (real Authenticode, the module installed on this computer)' {
+        . ([scriptblock]::Create($script:PolicyFunctions))
+        $installed = $null
+        foreach ($root in @((Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'PowerShell\Modules'), (Join-Path $env:ProgramFiles 'PowerShell\Modules'), (Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules'))) {
+            $folder = Join-Path $root 'ExchangeOnlineManagement'
+            if (-not (Test-Path -LiteralPath $folder)) { continue }
+            foreach ($versionFolder in Get-ChildItem -LiteralPath $folder -Directory | Sort-Object { try { [version]$_.Name } catch { [version]'0.0' } } -Descending) {
+                if ((Test-Path -LiteralPath (Join-Path $versionFolder.FullName 'ExchangeOnlineManagement.psd1')) -and (Test-Path -LiteralPath (Join-Path $versionFolder.FullName 'netCore\ExchangeOnlineManagement.psm1'))) { $installed = $versionFolder.FullName; break }
+            }
+            if ($installed) { break }
+        }
+        if (-not $installed) { Set-ItResult -Skipped -Because 'ExchangeOnlineManagement is not installed on this computer'; return }
+        $copy = Join-Path $script:Tree ('real-module-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $null = New-Item -ItemType Directory -Path (Join-Path $copy 'netCore') -Force
+        Copy-Item -LiteralPath (Join-Path $installed 'ExchangeOnlineManagement.psd1') -Destination $copy
+        Copy-Item -LiteralPath (Join-Path $installed 'netCore\ExchangeOnlineManagement.psm1') -Destination (Join-Path $copy 'netCore')
+        $good = Test-PraExoModuleSignature -ModuleBase $copy
+        $good.Ok | Should -BeTrue -Because (@($good.Problems) -join '; ')
+        $good.Checked | Should -Be 2
+        $changed = Join-Path $copy 'netCore\ExchangeOnlineManagement.psm1'
+        [IO.File]::WriteAllText($changed, ("# changed`r`n" + [IO.File]::ReadAllText($changed)), (New-Object Text.UTF8Encoding($true)))
+        $bad = Test-PraExoModuleSignature -ModuleBase $copy
+        $bad.Ok | Should -BeFalse
+        @($bad.Problems)[0] | Should -BeExactly 'netCore\ExchangeOnlineManagement.psm1: HashMismatch'
+        $fact = Get-PraFileSignatureFact -Path (Join-Path $installed 'ExchangeOnlineManagement.psd1')
+        $fact.Status | Should -BeExactly 'Valid'
+        $fact.Root | Should -Match '^[0-9A-F]{40}$'
+        (Get-PraFileSignatureFact -Path (Join-Path $script:Tree 'no-such-file.psm1')).Status | Should -BeExactly 'Unreadable'
+    }
+    It 'tells the original type and error identifier, the security exception first when it is inside another exception' {
+        . ([scriptblock]::Create($script:PolicyFunctions))
+        $inner = [System.Management.Automation.PSSecurityException]::new('x')
+        $wrapped = [System.Management.Automation.ErrorRecord]::new([InvalidOperationException]::new('outer', $inner), 'UnauthorizedAccess,Microsoft.PowerShell.Commands.ImportModuleCommand', [System.Management.Automation.ErrorCategory]::SecurityError, $null)
+        Get-PraExoErrorDetail -ErrorRecord $wrapped | Should -BeExactly 'System.Management.Automation.PSSecurityException|UnauthorizedAccess,Microsoft.PowerShell.Commands.ImportModuleCommand'
+        $plain = [System.Management.Automation.ErrorRecord]::new([InvalidOperationException]::new('x'), 'FormatXmlUpdateException', [System.Management.Automation.ErrorCategory]::InvalidOperation, $null)
+        Get-PraExoErrorDetail -ErrorRecord $plain | Should -BeExactly 'System.InvalidOperationException|FormatXmlUpdateException'
+    }
+    It 'tells a refusal by the policy only for AllSigned, a security exception or UnauthorizedAccess (<Name>)' -ForEach @(
+        @{ Name = 'AllSigned, any error'; Effective = 'AllSigned'; Detail = 'System.InvalidOperationException|Whatever'; Expect = $true }
+        @{ Name = 'AllSigned, no detail'; Effective = 'allsigned'; Detail = ''; Expect = $true }
+        @{ Name = 'another policy, the security exception'; Effective = 'RemoteSigned'; Detail = 'System.Management.Automation.PSSecurityException|AnyId'; Expect = $true }
+        @{ Name = 'another policy, UnauthorizedAccess'; Effective = 'RemoteSigned'; Detail = 'System.InvalidOperationException|UnauthorizedAccess,Microsoft.PowerShell.Commands.ImportModuleCommand'; Expect = $true }
+        @{ Name = 'another policy, a format file'; Effective = 'RemoteSigned'; Detail = 'System.Management.Automation.RuntimeException|FormatXmlUpdateException,Microsoft.PowerShell.Commands.ImportModuleCommand'; Expect = $false }
+        @{ Name = 'another policy, a type file'; Effective = 'Unrestricted'; Detail = 'System.Management.Automation.RuntimeException|TypesXmlUpdateException'; Expect = $false }
+        @{ Name = 'no policy read, no detail'; Effective = ''; Detail = ''; Expect = $false }
+        @{ Name = 'another policy, an identifier that only starts like it'; Effective = 'RemoteSigned'; Detail = 'System.InvalidOperationException|UnauthorizedAccessError'; Expect = $false }
+    ) {
+        . ([scriptblock]::Create($script:PolicyFunctions))
+        Test-PraExoPolicyRefusal -Policy ([pscustomobject]@{ Effective = $Effective; Source = 'LocalMachine'; Enforced = $false }) -Detail $Detail | Should -Be $Expect
+    }
+    It 'ends every refusal text with the original error and names the policy in force, never AllSigned when it is another one (<Mode>, <Effective>)' -ForEach @(
+        @{ Mode = 'Stdin'; Effective = 'RemoteSigned'; Source = 'LocalMachine'; Like = '*in the child process started from its standard input. Exo.ChildStart = Stdin cannot work under the execution policy RemoteSigned. Nothing was sent to Exchange Online. Error: System.Management.Automation.PSSecurityException, UnauthorizedAccess,Microsoft.PowerShell.Commands.ImportModuleCommand.'; Steps = 1 }
+        @{ Mode = 'InProcess'; Effective = 'RemoteSigned'; Source = 'LocalMachine'; Like = '*in this PowerShell process, so Exchange Online cannot be reached in process under the execution policy RemoteSigned. Nothing was sent to Exchange Online. Error: System.Management.Automation.PSSecurityException, UnauthorizedAccess,*'; Steps = 1 }
+        @{ Mode = 'Stdin'; Effective = 'AllSigned'; Source = 'CurrentUser'; Like = '*in the child process started from its standard input (ExchangeOnlineManagement writes an unsigned temporary module when it connects). Exo.ChildStart = Stdin cannot work under the execution policy AllSigned.*Error: System.Management.Automation.PSSecurityException, UnauthorizedAccess,*'; Steps = 2 }
+        @{ Mode = 'File'; Effective = 'RemoteSigned'; Source = 'LocalMachine'; Like = '*The execution policy (RemoteSigned) refused a PowerShell file*even in a child process started from a script file with -ExecutionPolicy Bypass*'; Steps = 1 }
+        @{ Mode = 'InProcess'; Effective = 'AllSigned'; Source = 'MachinePolicy'; Like = '*is set by Group Policy (MachinePolicy)*Error: System.Management.Automation.PSSecurityException, UnauthorizedAccess,*'; Steps = 2 }
+        @{ Mode = 'InProcess'; Effective = 'RemoteSigned'; Source = 'UserPolicy'; Like = '*the execution policy RemoteSigned is set by Group Policy (UserPolicy) and refuses a PowerShell file that the Exchange Online module needs. The -ExecutionPolicy parameter*'; Steps = 1 }
+    ) {
+        . ([scriptblock]::Create($script:PolicyFunctions))
+        $context = @{}
+        $text = Get-PraExoPolicyRefusal -Context $context -Policy ([pscustomobject]@{ Effective = $Effective; Source = $Source; Enforced = ($Source -ceq 'MachinePolicy' -or $Source -ceq 'UserPolicy') }) -Mode $Mode -Detail $script:RefusalDetail
+        $text | Should -BeLike $Like
+        if ($Effective -cne 'AllSigned') { $text | Should -Not -Match 'AllSigned' }
+        $context.NextSteps.Count | Should -Be $Steps
+        $context.NextOnFailure | Should -BeTrue
     }
     It 'starts once more from the script file, with one warning and the reason in the log, when the child from the standard input is refused by the policy (<Culture>)' -ForEach @(@{ Culture = 'en-US' }, @{ Culture = 'fr-FR' }) {
         . ([scriptblock]::Create($script:PolicyFunctions))
         $script:PraExoWorker = { 'worker' }
         Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
         $global:PraGate.L330SRefuse = @('Stdin')
+        $global:PraGate.L330SDetail = $script:RefusalDetail
         Mock Invoke-PraExoChild {
             $global:PraGate.L330SModes.Add($Mode)
             if ($global:PraGate.L330SRefuse -contains $Mode) {
-                $temp = [IO.Path]::GetTempPath()
-                [IO.File]::WriteAllText((Join-Path $temp ('praexo_' + $Id + '.started')), '1')
-                [IO.File]::WriteAllText((Join-Path $temp ('praexo_' + $Id + '.policy')), '1')
+                Set-L330SMarker -Id $Id -Kind 'started', 'policy' -Detail $global:PraGate.L330SDetail
                 return [pscustomobject]@{ Out = '{"Protocol":1,"Id":"x","Ok":false,"Data":null,"Error":"refused"}'; Err = ''; ExitCode = 1; TimedOut = $false }
             }
             [pscustomobject]@{ Out = ('{"Protocol":1,"Id":"' + $Id + '","Ok":true,"Data":{"Probe":"ok"},"Error":""}'); Err = ''; ExitCode = 0; TimedOut = $false }
@@ -22094,6 +22267,7 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
         $log | Should -Match '\[WARN +\] The execution policy refused a PowerShell file of the Exchange Online module in the child process started from its standard input'
         $log | Should -Match '(?m)\[DETAIL\] Exchange Online child process started from a temporary script file in a private folder\.\r?$'
         @(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Filter 'praexo_*.policy' -ErrorAction SilentlyContinue).Count | Should -Be $before -Because 'the marker of the refusal is deleted at the end'
+        $global:PraGate.Remove('L330SDetail')
     }
     It 'does not start a second time for a child that ran and failed for another reason, even under AllSigned' {
         . ([scriptblock]::Create($script:PolicyFunctions))
@@ -22101,7 +22275,7 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
         Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
         Mock Invoke-PraExoChild {
             $global:PraGate.L330SModes.Add($Mode)
-            [IO.File]::WriteAllText((Join-Path ([IO.Path]::GetTempPath()) ('praexo_' + $Id + '.started')), '1')
+            Set-L330SMarker -Id $Id -Kind 'started'
             [pscustomobject]@{ Out = '{"Protocol":1,"Id":"x","Ok":false,"Data":null,"Error":"AADSTS700027"}'; Err = ''; ExitCode = 1; TimedOut = $false }
         }
         $context = & $script:NewContext 'Auto'
@@ -22109,29 +22283,69 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
         ($global:PraGate.L330SModes -join ',') | Should -BeExactly 'Stdin'
         $context.ContainsKey('NextSteps') | Should -BeFalse
     }
-    It 'under a Group Policy that enforces AllSigned no start mode can work: one start from the standard input, a clear error and Next steps that say what to ask for (<Culture>)' -ForEach @(@{ Culture = 'en-US' }, @{ Culture = 'fr-FR' }) {
+    It 'a refusal by the policy that arrives after the child connected is never told as one and never starts the child again: a write may have happened (<Mode>)' -ForEach @(@{ Mode = 'Stdin' }, @{ Mode = 'File' }) {
+        . ([scriptblock]::Create($script:PolicyFunctions))
+        $script:PraExoWorker = { 'worker' }
+        Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
+        $global:PraGate.L330SDetail = $script:RefusalDetail
+        Mock Invoke-PraExoChild {
+            $global:PraGate.L330SModes.Add($Mode)
+            Set-L330SMarker -Id $Id -Kind 'started', 'connected', 'policy' -Detail $global:PraGate.L330SDetail
+            [pscustomobject]@{ Out = '{"Protocol":1,"Id":"x","Ok":false,"Data":null,"Error":"refused after the sign-in"}'; Err = ''; ExitCode = 1; TimedOut = $false }
+        }
+        & $script:SetPolicy 'AllSigned' 'CurrentUser'
+        Mock Get-PraExoVerifiedModule { $global:PraGate.L330SVerified }
+        $context = & $script:NewContext $Mode
+        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*child process code=1*refused after the sign-in*'
+        $global:PraGate.L330SModes.Count | Should -Be 1
+        $context.ContainsKey('NextSteps') | Should -BeFalse -Because 'the text that says that nothing was sent to Exchange Online would be false'
+        $global:PraGate.Remove('L330SDetail')
+    }
+    It 'under another policy, a refusal that is not a security exception starts the child once more in Auto and is reported as it is in Stdin (<Culture>)' -ForEach @(@{ Culture = 'en-US' }, @{ Culture = 'fr-FR' }) {
+        . ([scriptblock]::Create($script:PolicyFunctions))
+        $script:PraExoWorker = { 'worker' }
+        Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
+        $global:PraGate.L330SRefuse = @('Stdin')
+        $global:PraGate.L330SDetail = $script:FormatDetail
+        Mock Invoke-PraExoChild {
+            $global:PraGate.L330SModes.Add($Mode)
+            if ($global:PraGate.L330SRefuse -contains $Mode) {
+                Set-L330SMarker -Id $Id -Kind 'started', 'policy' -Detail $global:PraGate.L330SDetail
+                return [pscustomobject]@{ Out = '{"Protocol":1,"Id":"x","Ok":false,"Data":null,"Error":"format file refused"}'; Err = ''; ExitCode = 1; TimedOut = $false }
+            }
+            [pscustomobject]@{ Out = ('{"Protocol":1,"Id":"' + $Id + '","Ok":true,"Data":{"Probe":"ok"},"Error":""}'); Err = ''; ExitCode = 0; TimedOut = $false }
+        }
+        $context = & $script:NewContext 'Auto'
+        & $script:InCulture $Culture { (Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null).Probe | Should -BeExactly 'ok' }
+        ($global:PraGate.L330SModes -join ',') | Should -BeExactly 'Stdin,File'
+        $global:PraGate.L330SModes.Clear()
+        $context = & $script:NewContext 'Stdin'
+        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*child process code=1*format file refused*'
+        $context.ContainsKey('NextSteps') | Should -BeFalse -Because 'a policy that is not AllSigned and an error that is not a refusal by it: the error is told as it is'
+        $global:PraGate.Remove('L330SDetail')
+    }
+    It 'under a Group Policy that enforces AllSigned no start mode can work: one start from the standard input, no check of the module, a clear error with the original error and Next steps (<Culture>)' -ForEach @(@{ Culture = 'en-US' }, @{ Culture = 'fr-FR' }) {
         . ([scriptblock]::Create($script:PolicyFunctions))
         $script:PraExoWorker = { 'worker' }
         & $script:SetPolicy 'AllSigned' 'MachinePolicy'
         Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
-        $global:PraGate.L330SRefuse = @('Stdin', 'File')
+        Mock Get-PraExoVerifiedModule { throw 'the module is not checked under a Group Policy' }
+        $global:PraGate.L330SDetail = $script:RefusalDetail
         Mock Invoke-PraExoChild {
             $global:PraGate.L330SModes.Add($Mode)
-            $temp = [IO.Path]::GetTempPath()
-            [IO.File]::WriteAllText((Join-Path $temp ('praexo_' + $Id + '.started')), '1')
-            [IO.File]::WriteAllText((Join-Path $temp ('praexo_' + $Id + '.policy')), '1')
+            Set-L330SMarker -Id $Id -Kind 'started', 'policy' -Detail $global:PraGate.L330SDetail
             [pscustomobject]@{ Out = '{"Protocol":1,"Id":"x","Ok":false,"Data":null,"Error":"refused"}'; Err = ''; ExitCode = 1; TimedOut = $false }
         }
         $context = & $script:NewContext 'Auto'
         $box = @{ Message = '' }
         & $script:InCulture $Culture { try { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } catch { $box.Message = $_.Exception.Message } }
-        $message = $box.Message
         ($global:PraGate.L330SModes -join ',') | Should -BeExactly 'Stdin' -Because 'the file start cannot work under a Group Policy: it is not tried'
-        $message | Should -BeLike '*The Exchange Online part cannot run on this computer: the execution policy AllSigned is set by Group Policy (MachinePolicy)*-ExecutionPolicy parameter of a child process cannot override a Group Policy*no value of Exo.ChildStart and no in-process connection can work*Nothing was sent to Exchange Online.'
+        $box.Message | Should -BeLike '*The Exchange Online part cannot run on this computer: the execution policy AllSigned is set by Group Policy (MachinePolicy)*-ExecutionPolicy parameter of a child process cannot override a Group Policy*no value of Exo.ChildStart and no in-process connection can work*Nothing was sent to Exchange Online. Error: System.Management.Automation.PSSecurityException, UnauthorizedAccess,Microsoft.PowerShell.Commands.ImportModuleCommand.'
         $context.NextOnFailure | Should -BeTrue
         $context.NextSteps.Count | Should -Be 2
         $context.NextSteps[0] | Should -BeLike 'Ask the administrator of that Group Policy for an exception for this computer*or run the Exchange Online part on a computer where AllSigned is not enforced by Group Policy.'
         $context.NextSteps[1] | Should -BeLike '*PowerShell, Active Directory, Microsoft Graph, ExchangeOnlineManagement*Trusted Publishers*'
+        $global:PraGate.Remove('L330SDetail')
     }
     It 'refuses Exo.ChildStart = File under a Group Policy that enforces AllSigned before it starts anything (UserPolicy)' {
         . ([scriptblock]::Create($script:PolicyFunctions))
@@ -22148,61 +22362,106 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
         . ([scriptblock]::Create($script:PolicyFunctions))
         $script:PraExoWorker = { 'worker' }
         Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
+        Mock Get-PraExoVerifiedModule { $global:PraGate.L330SVerified }
+        $global:PraGate.L330SDetail = $script:RefusalDetail
         Mock Invoke-PraExoChild {
             $global:PraGate.L330SModes.Add($Mode)
-            $temp = [IO.Path]::GetTempPath()
-            [IO.File]::WriteAllText((Join-Path $temp ('praexo_' + $Id + '.started')), '1')
-            [IO.File]::WriteAllText((Join-Path $temp ('praexo_' + $Id + '.policy')), '1')
+            Set-L330SMarker -Id $Id -Kind 'started', 'policy' -Detail $global:PraGate.L330SDetail
             [pscustomobject]@{ Out = '{"Protocol":1,"Id":"x","Ok":false,"Data":null,"Error":"refused"}'; Err = ''; ExitCode = 1; TimedOut = $false }
         }
         & $script:SetPolicy 'AllSigned' 'CurrentUser'
         $context = & $script:NewContext 'Stdin'
-        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*Exo.ChildStart = Stdin cannot work under AllSigned*'
+        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*Exo.ChildStart = Stdin cannot work under the execution policy AllSigned*Error: System.Management.Automation.PSSecurityException, UnauthorizedAccess,*'
         ($global:PraGate.L330SModes -join ',') | Should -BeExactly 'Stdin'
         $context.NextSteps[0] | Should -BeLike 'Set Exo.ChildStart to Auto or File in the configuration file*-ExecutionPolicy Bypass for that process only*'
         $global:PraGate.L330SModes.Clear()
         $context = & $script:NewContext 'Auto'
-        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*even in a child process started from a script file with -ExecutionPolicy Bypass*'
+        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*even in a child process started from a script file with -ExecutionPolicy Bypass*Error: System.Management.Automation.PSSecurityException*'
         ($global:PraGate.L330SModes -join ',') | Should -BeExactly 'File'
         $context.NextSteps[0] | Should -BeLike 'Look at Get-ExecutionPolicy -List*'
+        $global:PraGate.Remove('L330SDetail')
     }
-    It 'runs the real child: refused under AllSigned from its standard input, started once more from the script file where it works, and refused for good under AllSigned from a Group Policy (real processes, a stand-in of the module)' {
+    It 'gives the file of the child a fresh random folder that has nothing to do with the markers of the temporary folder' {
+        . ([scriptblock]::Create($script:PolicyFunctions))
+        $first = Get-PraExoChildFolderPath
+        $second = Get-PraExoChildFolderPath
+        $first | Should -Match '\\praexo_[0-9a-f]{32}$'
+        $first | Should -Not -BeExactly $second
+        Split-Path $first -Parent | Should -BeExactly ([IO.Path]::GetTempPath().TrimEnd('\'))
+    }
+    It 'creates the folder of the script file new, in the place that the path function gives, and deletes it at the end' {
+        . ([scriptblock]::Create($script:PolicyFunctions))
+        $id = [guid]::NewGuid().ToString('N')
+        $global:PraGate.L330SFolder = Join-Path ([IO.Path]::GetTempPath()) ('praexo_' + [guid]::NewGuid().ToString('N'))
+        Mock Get-PraExoChildFolderPath { $global:PraGate.L330SFolder }
+        try {
+            $run = Invoke-PraExoChild -Mode File -Child "[Console]::Out.WriteLine((Split-Path -Parent `$PSCommandPath)); exit 0" -Id $id -TimeoutMilliseconds 120000 -ProgressPath ''
+            $run.Out | Should -BeExactly $global:PraGate.L330SFolder
+            Test-Path -LiteralPath $global:PraGate.L330SFolder | Should -BeFalse -Because 'the folder is deleted at the end'
+            $global:PraGate.L330SFolder | Should -Not -BeLike ('*' + $id + '*')
+        }
+        finally { $global:PraGate.Remove('L330SFolder') }
+    }
+    It 'runs the real child: from the script file under AllSigned with the module imported by the path that was checked, and refused under AllSigned from its standard input (real processes, a stand-in of the module)' {
         . ([scriptblock]::Create($script:PolicyFunctions))
         $script:PraExoWorker = { param($Operation, $Params, $Permit, $Binding, $OnApplied, $OnProgress) [pscustomobject]@{ Connected = $true; Probe = 'ok'; Binding = $null } }
+        $fakeManifest = Join-Path $script:FakeModules 'ExchangeOnlineManagement\ExchangeOnlineManagement.psd1'
+        $global:PraGate.L330SVerified = [pscustomobject]@{ ManifestPath = $fakeManifest; Version = '99.0.0'; MinimumVersion = '3.10.1' }
         Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
+        Mock Get-PraExoVerifiedModule { $global:PraGate.L330SVerified }
         $before = @($env:PSExecutionPolicyPreference, $env:PSModulePath)
         try {
             $env:PSExecutionPolicyPreference = 'AllSigned'
-            $env:PSModulePath = $script:FakeModules + ';' + $before[1]
+            $env:PSModulePath = $script:FakeModules + ';' + (Join-Path $PSHOME 'Modules')
+            & $script:SetPolicy 'AllSigned' 'CurrentUser'
             $context = & $script:NewContext 'Auto'
             (Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null).Probe | Should -BeExactly 'ok'
             $context.Warnings | Should -Be 1
             $log = [IO.File]::ReadAllText($context.LogFile)
-            $log | Should -Match '\[WARN +\] The execution policy refused a PowerShell file of the Exchange Online module in the child process started from its standard input'
+            $log | Should -Match '\[WARN +\] The execution policy is AllSigned \(scope CurrentUser\)'
             $log | Should -Match '(?m)\[DETAIL\] Exchange Online child process started from a temporary script file in a private folder\.\r?$'
+            $global:PraGate.L330SVerified = [pscustomobject]@{ ManifestPath = $fakeManifest; Version = '99.0.0'; MinimumVersion = '100.0.0' }
+            $context = & $script:NewContext 'Auto'
+            { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*child process code=1*' -Because 'the child imports the module with the minimum version: a module that is older than it is refused'
+            $global:PraGate.L330SVerified = [pscustomobject]@{ ManifestPath = $fakeManifest; Version = '99.0.0'; MinimumVersion = '3.10.1' }
             $context = & $script:NewContext 'Stdin'
-            $message = ''
-            try { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } catch { $message = $_.Exception.Message }
-            $message | Should -BeLike '*Exo.ChildStart = Stdin cannot work under AllSigned*'
+            $box = @{ Message = '' }
+            try { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } catch { $box.Message = $_.Exception.Message }
+            $box.Message | Should -BeLike '*Exo.ChildStart = Stdin cannot work under the execution policy AllSigned*Error: System.Management.Automation.PSSecurityException, UnauthorizedAccess,*' -Because 'the child started from its standard input obeys AllSigned and refuses the stand-in, which is not signed'
         }
-        finally { $env:PSExecutionPolicyPreference = $before[0]; $env:PSModulePath = $before[1] }
+        finally { $env:PSExecutionPolicyPreference = $before[0]; $env:PSModulePath = $before[1]; $global:PraGate.Remove('L330SVerified') }
     }
-    It 'says in the error and the Next steps that Exchange Online cannot be reached in process under AllSigned, and what to set (<Case>)' -ForEach @(
-        @{ Case = 'the policy of the user'; Source = 'CurrentUser'; Like = '*cannot be reached in process under AllSigned*'; Step = 'Set Exo.UseSubprocess = $true in the configuration file*' }
-        @{ Case = 'a Group Policy'; Source = 'MachinePolicy'; Like = '*is set by Group Policy (MachinePolicy)*'; Step = 'Ask the administrator of that Group Policy*' }
-    ) {
+    It 'writes the marker of the refusal only when the refusal comes before the sign-in (real child, a stand-in of the module)' {
         . ([scriptblock]::Create($script:PolicyFunctions))
-        & $script:SetPolicy 'AllSigned' $Source
-        $context = @{}
-        $text = Get-PraExoPolicyRefusal -Context $context -Policy $global:PraGate.L330SPolicy -Mode 'InProcess'
-        $text | Should -BeLike $Like
-        $context.NextOnFailure | Should -BeTrue
-        $context.NextSteps[0] | Should -BeLike $Step
+        Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
+        $fakeManifest = Join-Path $script:FakeModules 'ExchangeOnlineManagement\ExchangeOnlineManagement.psd1'
+        $global:PraGate.L330SVerified = [pscustomobject]@{ ManifestPath = $fakeManifest; Version = '99.0.0'; MinimumVersion = '3.10.1' }
+        Mock Get-PraExoVerifiedModule { $global:PraGate.L330SVerified }
+        & $script:SetPolicy 'AllSigned' 'CurrentUser'
+        $before = @($env:PSModulePath, $env:PRA_FAKE_EXO_CONNECT)
+        try {
+            $env:PSModulePath = $script:FakeModules + ';' + (Join-Path $PSHOME 'Modules')
+            # After the sign-in: the worker raises a security exception. The child connected, so the marker is not written and the error is told as it is.
+            $script:PraExoWorker = { param($Operation, $Params, $Permit, $Binding, $OnApplied, $OnProgress) if ($Operation -ceq 'Probe' -and $null -eq $Binding) { return [pscustomobject]@{ Connected = $true; Binding = @{ Marker = 'bound' } } }; throw [System.Management.Automation.PSSecurityException]::new('SYNTHETIC refusal after the sign-in') }
+            $context = & $script:NewContext 'File'
+            { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*child process code=1*SYNTHETIC refusal after the sign-in*'
+            $context.ContainsKey('NextSteps') | Should -BeFalse
+            # Before the sign-in: Connect-ExchangeOnline raises it. The marker is written, with the original error, and the text is the one of the policy.
+            $env:PRA_FAKE_EXO_CONNECT = 'refuse'
+            $script:PraExoWorker = { param($Operation, $Params, $Permit, $Binding, $OnApplied, $OnProgress) [pscustomobject]@{ Connected = $true; Probe = 'ok'; Binding = $null } }
+            $context = & $script:NewContext 'File'
+            $box = @{ Message = '' }
+            try { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } catch { $box.Message = $_.Exception.Message }
+            $box.Message | Should -BeLike '*The execution policy (AllSigned) refused a PowerShell file of the Exchange Online module even in a child process started from a script file*Error: System.Management.Automation.PSSecurityException, *'
+            $context.NextSteps.Count | Should -Be 2
+        }
+        finally { $env:PSModulePath = $before[0]; if ($null -eq $before[1]) { Remove-Item Env:\PRA_FAKE_EXO_CONNECT -ErrorAction SilentlyContinue } else { $env:PRA_FAKE_EXO_CONNECT = $before[1] } }
     }
-    It 'in process, a connection that the policy refuses stops with the error that says what to set, and the Next steps (<Case>, <Culture>)' -ForEach @(
-        @{ Case = 'the security exception'; Culture = 'en-US'; Source = 'CurrentUser'; Throw = { throw [System.Management.Automation.PSSecurityException]::new('SYNTHETIC refusal') }; Like = '*cannot be reached in process under AllSigned*'; Step = 'Set Exo.UseSubprocess = $true in the configuration file*' }
-        @{ Case = 'the security exception'; Culture = 'fr-FR'; Source = 'CurrentUser'; Throw = { throw [System.Management.Automation.PSSecurityException]::new('SYNTHETIC refus') }; Like = '*cannot be reached in process under AllSigned*'; Step = 'Set Exo.UseSubprocess = $true in the configuration file*' }
-        @{ Case = 'a Group Policy'; Culture = 'en-US'; Source = 'MachinePolicy'; Throw = { throw [System.Management.Automation.PSSecurityException]::new('SYNTHETIC refusal') }; Like = '*is set by Group Policy (MachinePolicy)*'; Step = 'Ask the administrator of that Group Policy*' }
+    It 'in process, a connection that the policy refuses stops with the error that says what to set, with the original error, and the Next steps (<Case>, <Culture>)' -ForEach @(
+        @{ Case = 'the security exception'; Culture = 'en-US'; Effective = 'AllSigned'; Source = 'CurrentUser'; Throw = { throw [System.Management.Automation.PSSecurityException]::new('SYNTHETIC refusal') }; Like = '*cannot be reached in process under the execution policy AllSigned*Error: System.Management.Automation.PSSecurityException, *'; Step = 'Set Exo.UseSubprocess = $true in the configuration file*' }
+        @{ Case = 'the security exception'; Culture = 'fr-FR'; Effective = 'AllSigned'; Source = 'CurrentUser'; Throw = { throw [System.Management.Automation.PSSecurityException]::new('SYNTHETIC refus') }; Like = '*cannot be reached in process under the execution policy AllSigned*'; Step = 'Set Exo.UseSubprocess = $true in the configuration file*' }
+        @{ Case = 'a Group Policy'; Culture = 'en-US'; Effective = 'AllSigned'; Source = 'MachinePolicy'; Throw = { throw [System.Management.Automation.PSSecurityException]::new('SYNTHETIC refusal') }; Like = '*is set by Group Policy (MachinePolicy)*'; Step = 'Ask the administrator of that Group Policy*' }
+        @{ Case = 'another policy, a security exception'; Culture = 'en-US'; Effective = 'RemoteSigned'; Source = 'LocalMachine'; Throw = { throw [System.Management.Automation.PSSecurityException]::new('SYNTHETIC refusal') }; Like = '*cannot be reached in process under the execution policy RemoteSigned*'; Step = 'Set Exo.UseSubprocess = $true in the configuration file*' }
     ) {
         . ([scriptblock]::Create($script:PolicyFunctions))
         . ([scriptblock]::Create((@('Get-PraCloudSession', 'Connect-PraCloudSession') | ForEach-Object {
@@ -22210,7 +22469,7 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
                         $cloudAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $global:PraGate.Package 'module\PRA.Cloud.psm1'), [ref]$null, [ref]$null)
                         $cloudAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true).Extent.Text
                     }) -join "`n"))
-        & $script:SetPolicy 'AllSigned' $Source
+        & $script:SetPolicy $Effective $Source
         Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
         Mock Get-PraCloudModuleReport { [pscustomobject]@{ Exo = [pscustomobject]@{ Ok = $true; Message = '' }; Graph = [pscustomobject]@{ Ok = $true; Message = ''; Version = '2.41.1' } } }
         function Import-Module { [CmdletBinding()] param([Parameter(Position = 0)]$Name, $MinimumVersion, $RequiredVersion) }
@@ -22226,25 +22485,29 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
         $context.NextSteps[0] | Should -BeLike $Step
         $context.CurrentOperation | Should -BeExactly 'Connect-ExchangeOnline'
     }
-    It 'in process, an error that is not a refusal by the policy is raised as it is' {
+    It 'in process, an error that is not a refusal by the policy is raised as it is: another error, and a format file refused under a policy that is not AllSigned (<Case>)' -ForEach @(
+        @{ Case = 'another error'; Effective = 'AllSigned'; Throw = { throw 'SYNTHETIC: AADSTS700027 the certificate is not valid' }; Message = '*AADSTS700027*' }
+        @{ Case = 'a format file under RemoteSigned'; Effective = 'RemoteSigned'; Throw = { $record = [System.Management.Automation.ErrorRecord]::new([Exception]::new('SYNTHETIC format file refused'), 'FormatXmlUpdateException,Microsoft.PowerShell.Commands.ImportModuleCommand', [System.Management.Automation.ErrorCategory]::InvalidOperation, $null); throw $record }; Message = '*SYNTHETIC format file refused*' }
+    ) {
         . ([scriptblock]::Create($script:PolicyFunctions))
         . ([scriptblock]::Create((@('Get-PraCloudSession', 'Connect-PraCloudSession') | ForEach-Object {
                         $name = $_
                         $cloudAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $global:PraGate.Package 'module\PRA.Cloud.psm1'), [ref]$null, [ref]$null)
                         $cloudAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true).Extent.Text
                     }) -join "`n"))
-        & $script:SetPolicy 'AllSigned' 'CurrentUser'
+        & $script:SetPolicy $Effective 'CurrentUser'
         Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
         Mock Get-PraCloudModuleReport { [pscustomobject]@{ Exo = [pscustomobject]@{ Ok = $true; Message = '' }; Graph = [pscustomobject]@{ Ok = $true; Message = ''; Version = '2.41.1' } } }
         function Import-Module { [CmdletBinding()] param([Parameter(Position = 0)]$Name, $MinimumVersion, $RequiredVersion) }
         function Get-ConnectionInformation { [CmdletBinding()] param() @() }
         function Disconnect-ExchangeOnline { [CmdletBinding()] param($ConnectionId, [switch]$Confirm) }
-        function Connect-ExchangeOnline { [CmdletBinding()] param($AppId, $CertificateThumbprint, $Organization, [switch]$ShowBanner) throw 'SYNTHETIC: AADSTS700027 the certificate is not valid' }
+        $attempt = $Throw
+        function Connect-ExchangeOnline { [CmdletBinding()] param($AppId, $CertificateThumbprint, $Organization, [switch]$ShowBanner) & $attempt }
         $context = @{ Config = @{ Cloud = @{ TenantId = '20000000-0000-0000-0000-000000000002'; AppId = 'app'; CertificateThumbprint = 'AB'; Organization = 'contoso.onmicrosoft.com' }; Exo = @{ MinModuleVersion = '3.10.1'; UseSubprocess = $false; DisableWAM = $false } }; Issues = (New-Object 'Collections.Generic.List[object]'); Warnings = 0; LogFile = ''; CurrentOperation = '' }
-        { Connect-PraCloudSession -Context $context -NeedGraph $false -NeedExo $true 6>$null } | Should -Throw '*AADSTS700027*'
+        { Connect-PraCloudSession -Context $context -NeedGraph $false -NeedExo $true 6>$null } | Should -Throw $Message
         $context.ContainsKey('NextSteps') | Should -BeFalse
     }
-    It 'builds a child script that parses, carries the security test and writes the marker of the refusal where the parent looks for it' {
+    It 'builds a child script that parses, carries the security test and the error detail, and writes the marker of the refusal only before the connection marker exists' {
         . ([scriptblock]::Create($script:PolicyFunctions))
         $script:PraExoWorker = { 'worker' }
         Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
@@ -22259,15 +22522,20 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
         [void][Management.Automation.Language.Parser]::ParseInput([string]$global:PraGate.L330SChild, [ref]$null, [ref]$errors)
         $errors.Count | Should -Be 0
         $global:PraGate.L330SChild | Should -Match 'function Test-PraExoSecurityError \{'
-        $global:PraGate.L330SChild | Should -Not -Match '__POLICY__|__SECURITYTEST__|__STARTED__|__REQUEST__|__WORKER__'
-        $expected = (Join-Path ([IO.Path]::GetTempPath()) ('praexo_' + $global:PraGate.L330SId + '.policy')).Replace("'", "''")
-        $global:PraGate.L330SChild.Contains("WriteAllText('" + $expected + "','1')") | Should -BeTrue
+        $global:PraGate.L330SChild | Should -Match 'function Get-PraExoErrorDetail \{'
+        $global:PraGate.L330SChild | Should -Not -Match '__POLICY__|__SECURITYTEST__|__ERRORDETAIL__|__CONNECTED__|__STARTED__|__REQUEST__|__WORKER__'
+        $temp = [IO.Path]::GetTempPath()
+        $policy = (Join-Path $temp ('praexo_' + $global:PraGate.L330SId + '.policy')).Replace("'", "''")
+        $connected = (Join-Path $temp ('praexo_' + $global:PraGate.L330SId + '.connected')).Replace("'", "''")
+        $global:PraGate.L330SChild.Contains("-and -not [IO.File]::Exists('" + $connected + "')) { [IO.File]::WriteAllText('" + $policy + "',(Get-PraExoErrorDetail `$_)) }") | Should -BeTrue
+        $request = Get-L330SRequest $global:PraGate.L330SChild
+        $request.ExoManifest | Should -BeExactly ''
         $global:PraGate.Remove('L330SId')
     }
 }
 
-Describe 'Release 3.3.0 - the warning about the certificate chain that the integrity check prints before the log opens is also in the log, the summary and the report of the run (real main)' -Tag 'Release330G' {
-    It 'writes it once to the log and counts it in the warnings when the integrity check printed it (<Culture>)' -ForEach @(@{ Culture = '' }, @{ Culture = 'fr-FR' }) {
+Describe 'Release 3.3.0 - the warning about the certificate chain that the integrity check prints before the log opens is also in the log, the summary and the report of the run, for that run only and not printed a second time (real main)' -Tag 'Release330G' {
+    It 'writes it once to the log and counts it in the warnings when the integrity check printed it, prints nothing more on the console, and forgets it when the run ends (<Culture>)' -ForEach @(@{ Culture = '' }, @{ Culture = 'fr-FR' }) {
         $runtime = New-GateRuntime -Name ('chain-' + $(if ($Culture) { 'fr' } else { 'en' }))
         $arguments = @{ Action = 'Convert'; Mode = 'Preview'; Phase = 'AD'; Force = $true; ConfigPath = $runtime.ConfigPath }
         $run = Invoke-GateProcess $runtime $arguments -ChainOnlyWarned -Culture $Culture
@@ -22276,11 +22544,36 @@ Describe 'Release 3.3.0 - the warning about the certificate chain that the integ
         ([regex]::Matches($log, '\[WARN +\] Package integrity: the certificate chain of the publisher cannot be built on this computer')).Count | Should -Be 1
         $run.MainResult.WarningCount | Should -BeGreaterOrEqual 1
         $run.MainResult.Warnings.Message -join ' ' | Should -Match 'Package integrity: the certificate chain of the publisher cannot be built'
+        [string]$run.Output | Should -Not -Match '(?m)^\s{4,8}\S\s+Package integrity: the certificate chain' -Because 'the integrity check printed it once, before the log; the run adds no item line of its own to the console (the summary of the warnings lists it)'
+        [string]$run.Output | Should -Match '(?m)Warning\s+Package integrity: the certificate chain' -Because 'the summary of the run lists it among the warnings'
+        [IO.File]::ReadAllText((Join-Path $runtime.Root 'chain-flag.txt')) | Should -BeExactly 'True' -Because 'the flag of this run is cleared when the run ends, so that the next run in the same console is checked and warned again'
     }
     It 'writes nothing about it when the integrity check did not print it' {
         $runtime = New-GateRuntime -Name 'chain-none'
         $run = Invoke-GateProcess $runtime @{ Action = 'Convert'; Mode = 'Preview'; Phase = 'AD'; Force = $true; ConfigPath = $runtime.ConfigPath }
         $run.ExitCode | Should -Be 0 -Because ([string]$run.Output + [string]$run.Error)
         [IO.File]::ReadAllText($run.MainResult.LogFile) | Should -Not -Match 'Package integrity: the certificate chain'
+    }
+    It 'Write-PraLog -NoConsole writes the line to the log and counts the warning without printing it, and prints it without the switch' {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        $log = Join-Path $global:PraGate.Root ('nocon-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.log')
+        $context = @{ Warnings = 0; LogFile = $log; Issues = (New-Object 'Collections.Generic.List[object]'); StepIndex = 0; StepTotal = 1; CurrentPhase = 'Test' }
+        $quiet = @(Write-PraLog -Context $context -Level Warning -NoConsole -Message 'quiet warning' 6>&1 5>&1 4>&1 3>&1)
+        $quiet.Count | Should -Be 0
+        $context.Warnings | Should -Be 1
+        @($context.WarningList | ForEach-Object Message) | Should -Contain 'quiet warning'
+        $loud = @(Write-PraLog -Context $context -Level Warning -Message 'loud warning' 6>&1 5>&1 4>&1 3>&1)
+        ($loud | Out-String) | Should -Match 'loud warning'
+        $context.Warnings | Should -Be 2
+        $text = [IO.File]::ReadAllText($log)
+        $text | Should -Match '\[WARN +\] quiet warning'
+        $text | Should -Match '\[WARN +\] loud warning'
+    }
+}
+
+Describe 'Release 3.3.0 - the configuration file keeps its UTF-8 byte order mark' -Tag 'Release330G' {
+    It 'starts with the byte order mark, like the other text files of the package' {
+        $bytes = [IO.File]::ReadAllBytes((Join-Path $global:PraGate.Package 'config\PraRemoteMailbox.config.psd1'))
+        ($bytes[0..2] -join ',') | Should -BeExactly '239,187,191'
     }
 }

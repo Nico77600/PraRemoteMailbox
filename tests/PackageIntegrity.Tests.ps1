@@ -115,14 +115,16 @@ Describe 'Static package contract' {
         }
         @($blocks | Select-Object -Unique).Count | Should -Be 1
     }
-    It 'has exactly nine native signature call sites in the package and none unqualified' {
+    It 'has exactly nine native signature call sites in the bootstraps, one more in the check of the ExchangeOnlineManagement files by the Cloud module, and none unqualified' {
         $sites = 0
         foreach ($file in Get-ChildItem -LiteralPath $script:Source -Recurse -File | Where-Object { $_.Extension -in '.ps1', '.psm1' }) {
             $text = [IO.File]::ReadAllText($file.FullName)
-            $sites += ([regex]::Matches($text, [regex]::Escape($global:PraIntegrity.Token))).Count
+            $count = ([regex]::Matches($text, [regex]::Escape($global:PraIntegrity.Token))).Count
+            $sites += $count
+            if ($file.Name -ceq 'PRA.Cloud.psm1') { $count | Should -Be 2 -Because 'the bootstrap and the signature check of the module that the Exchange Online child process imports' }
             ([regex]::Matches($text, '(?<!Security\\)Get-AuthenticodeSignature')).Count | Should -Be 0 -Because $file.Name
         }
-        $sites | Should -Be 9
+        $sites | Should -Be 10
     }
     It 'offers no unsigned mode, switch or environment bypass' {
         foreach ($file in Get-ChildItem -LiteralPath $script:Source -Recurse -File | Where-Object { $_.Extension -in '.ps1', '.psm1' }) {
@@ -864,7 +866,7 @@ Describe 'Release 3.3.0 - an isolated server: the publisher is accepted on the p
             $text = [IO.File]::ReadAllText((Join-Path $script:Source $relative))
             $text | Should -Match "PRA\.ChainOnlyWarned" -Because $relative
             $text | Should -Match 'Install the publisher root certificate' -Because $relative
-            ([regex]::Matches($text, [regex]::Escape($global:PraIntegrity.Token))).Count | Should -Be 1 -Because $relative
+            ([regex]::Matches($text, [regex]::Escape($global:PraIntegrity.Token))).Count | Should -Be $(if ($relative -ceq 'module\PRA.Cloud.psm1') { 2 } else { 1 }) -Because $relative
             $script:ChainTexts[$relative] | Should -Not -Match '(?<![\w.])0x[0-9A-Fa-f]+u\b|\b\d+u\b' -Because ($relative + ': no literal suffix that Windows PowerShell 5.1 cannot parse')
         }
         foreach ($relative in $script:ChainFiles | Where-Object { $_ -notmatch 'Test-PackageIntegrity' }) {
