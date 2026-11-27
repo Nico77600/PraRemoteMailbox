@@ -42,7 +42,9 @@
     tenant, token, connection ID and module path are checked before each call. Exo.UseSubprocess (or
     an ExchangeOnlineManagement older than Exo.MinModuleVersion) runs every Exchange Online call in a
     child PowerShell 7 process (certificate sign-in only). Exo.ChildStart chooses how the child gets its script: through its standard input (no script file,
-    no execution policy parameter), or from a temporary script file in a private folder.
+    no execution policy parameter), or from a temporary script file in a private folder started with -ExecutionPolicy Bypass for that child only.
+    Under the execution policy AllSigned, ExchangeOnlineManagement writes an unsigned temporary module that the policy refuses: Auto then starts the child from the
+    script file, and a child started from its standard input that is refused that way is started once more from the file. A Group Policy cannot be overridden by the child: the error says so.
 
 .NOTES
     Author  : Nicolas Fabert
@@ -1174,12 +1176,83 @@ function Read-PraExoProgress {
     } catch { return $Offset }
 }
 
-function Test-PraExoChildFallback {
-    <# True when the child started through its standard input may be started once more from a script file: only in Auto mode, only for the first start, only when the child never ran its script (no start marker), never after the child connected to Exchange Online (a write is never repeated) and never after a timeout. #>
+function Get-PraExecutionPolicyState {
+    <# The execution policy that this process obeys: Effective (the policy of the first scope that defines one, in the order MachinePolicy, UserPolicy, Process, CurrentUser, LocalMachine), Source (that scope) and Enforced (true when the source is a Group Policy scope, MachinePolicy or UserPolicy, which the -ExecutionPolicy parameter of a child process cannot override). Scopes and policies are read as the names of the enumeration, never as translated text. Effective is empty when the policy cannot be read. #>
+    [CmdletBinding()]
+    param()
+    $effective = ''; $source = ''
+    try {
+        foreach ($entry in @(Get-ExecutionPolicy -List)) {
+            if (-not (Test-PraOrdinalIgnoreCaseEqual ([string]$entry.ExecutionPolicy) 'Undefined')) { $effective = [string]$entry.ExecutionPolicy; $source = [string]$entry.Scope; break }
+        }
+        if (-not $effective) { $effective = [string](Get-ExecutionPolicy) }
+    }
+    catch { $effective = ''; $source = '' }
+    return [pscustomobject]@{ Effective = $effective; Source = $source; Enforced = ((Test-PraOrdinalIgnoreCaseEqual $source 'MachinePolicy') -or (Test-PraOrdinalIgnoreCaseEqual $source 'UserPolicy')) }
+}
+
+function Test-PraExoSecurityError {
+    <# True when an error is the refusal of a script, a module or its format and type files by the execution policy or by a signature check. It is recognised by its type (PSSecurityException), its error identifier (UnauthorizedAccess, or FormatXmlUpdateException and TypesXmlUpdateException, which is how PowerShell reports a module whose format or type file the policy refuses, for example a Microsoft module whose publisher is not trusted) or its category (SecurityError), in the exception and in every inner exception, and never by the words of its message, which are in the language of Windows. Self-contained: the Exchange Online child process runs this text too. #>
     [CmdletBinding()]
     [OutputType([bool])]
-    param([Parameter(Mandatory)][string]$Mode, [Parameter(Mandatory)][int]$Attempt, [Parameter(Mandatory)][int]$Attempts, [Parameter(Mandatory)][bool]$Started, [Parameter(Mandatory)][bool]$Connected, [Parameter(Mandatory)][bool]$TimedOut)
-    return ((Test-PraOrdinalIgnoreCaseEqual $Mode 'Stdin') -and ($Attempt + 1) -lt $Attempts -and -not $Started -and -not $Connected -and -not $TimedOut)
+    param([Parameter(Mandatory)]$ErrorRecord)
+    $identifiers = New-Object 'Collections.Generic.List[string]'
+    $identifiers.Add([string]$ErrorRecord.FullyQualifiedErrorId)
+    if ($ErrorRecord.CategoryInfo.Category.Equals([System.Management.Automation.ErrorCategory]::SecurityError)) { return $true }
+    $exception = $ErrorRecord.Exception
+    $depth = 0
+    while ($null -ne $exception -and $depth -lt 10) {
+        if ($exception -is [System.Management.Automation.PSSecurityException]) { return $true }
+        if ($exception -is [System.Management.Automation.IContainsErrorRecord] -and $null -ne $exception.ErrorRecord) {
+            $identifiers.Add([string]$exception.ErrorRecord.FullyQualifiedErrorId)
+            if ($exception.ErrorRecord.CategoryInfo.Category.Equals([System.Management.Automation.ErrorCategory]::SecurityError)) { return $true }
+        }
+        $exception = $exception.InnerException
+        $depth++
+    }
+    foreach ($identifier in $identifiers) {
+        foreach ($known in @('UnauthorizedAccess', 'FormatXmlUpdateException', 'TypesXmlUpdateException')) {
+            if ($identifier.Equals($known, [StringComparison]::OrdinalIgnoreCase) -or $identifier.StartsWith($known + ',', [StringComparison]::OrdinalIgnoreCase)) { return $true }
+        }
+    }
+    return $false
+}
+
+function Get-PraExoPolicyRefusal {
+    <# The error text for an Exchange Online connection that the execution policy refused, and the Next steps of the run that go with it. Mode is the way Exchange Online is reached: Stdin or File (the child process) or InProcess. A Group Policy, or a refusal that -ExecutionPolicy Bypass of the child did not lift, cannot be solved by the tool: the text says what to ask for. #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][hashtable]$Context, [Parameter(Mandatory)]$Policy, [Parameter(Mandatory)][ValidateSet('Stdin', 'File', 'InProcess')][string]$Mode)
+    $effective = [string](Get-PraValue $Policy 'Effective' ''); $source = [string](Get-PraValue $Policy 'Source' '')
+    $group = [bool](Get-PraValue $Policy 'Enforced' $false)
+    $trust = 'Under AllSigned the publishers of the Microsoft modules (PowerShell, Active Directory, Microsoft Graph, ExchangeOnlineManagement) must also be in the Trusted Publishers of this computer: a run without a console cannot ask you to trust them.'
+    if ($group) {
+        $text = ('The Exchange Online part cannot run on this computer: the execution policy {0} is set by Group Policy ({1}) and refuses a PowerShell file that the Exchange Online module needs (ExchangeOnlineManagement writes an unsigned temporary module when it connects). The -ExecutionPolicy parameter of a child process cannot override a Group Policy, so no value of Exo.ChildStart and no in-process connection can work here. Nothing was sent to Exchange Online.' -f $effective, $source)
+        $steps = @('Ask the administrator of that Group Policy for an exception for this computer (an execution policy of RemoteSigned or less), or run the Exchange Online part on a computer where AllSigned is not enforced by Group Policy.', $trust)
+    }
+    elseif (Test-PraOrdinalIgnoreCaseEqual $Mode 'File') {
+        $text = ('The execution policy ({0}) refused a PowerShell file of the Exchange Online module even in a child process started from a script file with -ExecutionPolicy Bypass, so a policy stronger than a process setting applies (Get-ExecutionPolicy -List: MachinePolicy and UserPolicy come first). Nothing was sent to Exchange Online.' -f $effective)
+        $steps = @('Look at Get-ExecutionPolicy -List and ask the administrator of the policy that applies for an exception for this computer (RemoteSigned or less), or run the Exchange Online part on a computer where AllSigned is not enforced.', $trust)
+    }
+    elseif (Test-PraOrdinalIgnoreCaseEqual $Mode 'Stdin') {
+        $text = ('The execution policy ({0}) refused a PowerShell file of the Exchange Online module in the child process that was started from its standard input (ExchangeOnlineManagement writes an unsigned temporary module when it connects). Exo.ChildStart = Stdin cannot work under AllSigned. Nothing was sent to Exchange Online.' -f $effective)
+        $steps = @('Set Exo.ChildStart to Auto or File in the configuration file, then run the same command again: the child process is then started from a temporary script file with -ExecutionPolicy Bypass for that process only, and nothing else of the policy changes.', $trust)
+    }
+    else {
+        $text = ('The execution policy ({0}) refused a PowerShell file of the Exchange Online module in this PowerShell process (ExchangeOnlineManagement writes an unsigned temporary module when it connects), so Exchange Online cannot be reached in process under AllSigned. Nothing was sent to Exchange Online.' -f $effective)
+        $steps = @('Set Exo.UseSubprocess = $true in the configuration file (it needs the certificate sign-in of the Cloud section), then run the same command again: Exchange Online then runs in a child process started with -ExecutionPolicy Bypass for that process only.', $trust)
+    }
+    $Context['NextSteps'] = $steps
+    $Context['NextOnFailure'] = $true
+    return $text
+}
+
+function Test-PraExoChildFallback {
+    <# True when the child started through its standard input may be started once more from a script file: only in Auto mode, only for the first start, never after the child connected to Exchange Online (a write is never repeated) and never after a timeout. And only when the child never ran its script (no start marker), or when it ran and the execution policy refused a PowerShell file at its sign-in (PolicyRefused: nothing was sent to Exchange Online). #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)][string]$Mode, [Parameter(Mandatory)][int]$Attempt, [Parameter(Mandatory)][int]$Attempts, [Parameter(Mandatory)][bool]$Started, [Parameter(Mandatory)][bool]$Connected, [Parameter(Mandatory)][bool]$TimedOut, [bool]$PolicyRefused = $false)
+    return ((Test-PraOrdinalIgnoreCaseEqual $Mode 'Stdin') -and ($Attempt + 1) -lt $Attempts -and -not $Connected -and -not $TimedOut -and (-not $Started -or $PolicyRefused))
 }
 
 function Remove-PraExoChildFolder {
@@ -1266,6 +1339,7 @@ function Invoke-PraExoSubprocess {
     $progressPath=Join-Path ([IO.Path]::GetTempPath()) ('praexo_'+$id+'.progress.jsonl')
     $connectedPath=Join-Path ([IO.Path]::GetTempPath()) ('praexo_'+$id+'.connected')
     $startedPath=Join-Path ([IO.Path]::GetTempPath()) ('praexo_'+$id+'.started')
+    $policyPath=Join-Path ([IO.Path]::GetTempPath()) ('praexo_'+$id+'.policy')
     $request = @{ Protocol=1; Id=$id; Operation=$Operation; Params=$Params; Permit=$Permit; AppliedPath=$appliedPath; ProgressPath=$progressPath; ConnectedPath=$connectedPath
         TenantId=(Get-PraValue $cloud 'TenantId' ''); DisableWAM=(Get-PraValue (Get-PraValue $Context.Config 'Exo' @{}) 'DisableWAM' $false)
         AppId=(Get-PraValue $cloud 'AppId' ''); Thumb=(Get-PraValue $cloud 'CertificateThumbprint' ''); Org=(Get-PraValue $cloud 'Organization' '') }
@@ -1282,6 +1356,7 @@ $ProgressPreference='SilentlyContinue'
 # (explicit on the cmdlet) still turn a warning raised by a cmdlet of the worker into a failure (fail closed).
 $WarningPreference='SilentlyContinue'; $InformationPreference='SilentlyContinue'
 $cfg=$null; $data=$null; $failure=''; $attempted=$false; $ownedIds=@()
+__SECURITYTEST__
 try {
     $cfg = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__REQUEST__')) | ConvertFrom-Json -DateKind String -ErrorAction Stop
     if ($cfg.Protocol -ne 1 -or $cfg.Id -notmatch '^[a-f0-9]{32}\z') { throw 'Invalid Exchange Online request.' }
@@ -1313,7 +1388,10 @@ __WORKER__
     $results = @(& $worker $cfg.Operation $cfg.Params $cfg.Permit $probe.Binding $onApplied $onProgress)
     if ($results.Count -ne 1) { throw 'Exchange Online result not unique.' }
     $data=$results[0]
-} catch { $failure=$_.Exception.Message }
+} catch {
+    $failure=$_.Exception.Message
+    try { if (Test-PraExoSecurityError $_) { [IO.File]::WriteAllText('__POLICY__','1') } } catch { $null=$_ }
+}
 finally {
     if ($attempted) {
         try {
@@ -1329,15 +1407,26 @@ $correlation = if ($null -ne $cfg) { $cfg.Id } else { '' }
 [Console]::Out.WriteLine(([ordered]@{ Protocol=1; Id=$correlation; Ok=($failure.Length -eq 0); Data=$data; Error=$failure } | ConvertTo-Json -Depth 12 -Compress))
 if ($failure) { exit 1 }; exit 0
 '@
-    $child = $child.Replace('__STARTED__',$startedPath.Replace("'","''")).Replace('__REQUEST__',$b64).Replace('__WORKER__',$script:PraExoWorker.ToString())
+    $child = $child.Replace('__STARTED__',$startedPath.Replace("'","''")).Replace('__POLICY__',$policyPath.Replace("'","''")).Replace('__SECURITYTEST__',('function Test-PraExoSecurityError {' + ${function:Test-PraExoSecurityError}.ToString() + '}')).Replace('__REQUEST__',$b64).Replace('__WORKER__',$script:PraExoWorker.ToString())
     $startMode = [string](Get-PraValue (Get-PraValue $Context.Config 'Exo' @{}) 'ChildStart' 'Auto')
-    $attempts = @(if (Test-PraOrdinalIgnoreCaseEqual $startMode 'Stdin') { 'Stdin' } elseif (Test-PraOrdinalIgnoreCaseEqual $startMode 'File') { 'File' } else { 'Stdin'; 'File' })
+    $policy = Get-PraExecutionPolicyState
+    $allSigned = Test-PraOrdinalIgnoreCaseEqual ([string]$policy.Effective) 'AllSigned'
+    $byGroupPolicy = $allSigned -and [bool]$policy.Enforced
+    if ($byGroupPolicy -and (Test-PraOrdinalIgnoreCaseEqual $startMode 'File')) { throw (Get-PraExoPolicyRefusal -Context $Context -Policy $policy -Mode 'File') }
+    $attempts = @(if (Test-PraOrdinalIgnoreCaseEqual $startMode 'Stdin') { 'Stdin' } elseif (Test-PraOrdinalIgnoreCaseEqual $startMode 'File') { 'File' }
+        elseif ($byGroupPolicy) { 'Stdin' } elseif ($allSigned) { 'File' } else { 'Stdin'; 'File' })
+    if ($allSigned -and -not $byGroupPolicy -and (Test-PraOrdinalIgnoreCaseEqual $startMode 'Auto') -and -not [bool](Get-PraValue $Context 'ExoPolicyStartSaid' $false)) {
+        $Context['ExoPolicyStartSaid'] = $true
+        Write-PraLog -Context $Context -Level Detail -Message ('The execution policy is AllSigned (scope {0}): ExchangeOnlineManagement writes an unsigned temporary module that it refuses, so the Exchange Online child process starts directly from a temporary script file with -ExecutionPolicy Bypass for that process only.' -f [string]$policy.Source)
+    }
+    $policyRefused = $false
     $timeout = [int][Math]::Min(2147483647,([Math]::Max(1,[int]$Context.TimeoutMinutes)*60000.0))
     $run = $null
     try {
         $startFailure = $null
         for ($attempt = 0; $attempt -lt $attempts.Count; $attempt++) {
             $run = $null; $failure = ''; $usedMode = [string]$attempts[$attempt]
+            if ([IO.File]::Exists($policyPath)) { [IO.File]::Delete($policyPath) }
             try { $run = Invoke-PraExoChild -Mode $attempts[$attempt] -Child $child -Id $id -TimeoutMilliseconds $timeout -ProgressPath $progressPath -OnProgress $OnProgress -Context $Context }
             catch { $startFailure = $_; $failure = $_.Exception.GetType().Name }
             if ($null -ne $run) {
@@ -1347,13 +1436,19 @@ if ($failure) { exit 1 }; exit 0
             $started = [IO.File]::Exists($startedPath)
             $connected = [IO.File]::Exists($connectedPath) -or [IO.File]::Exists($appliedPath)
             $timedOut = ($null -ne $run -and $run.TimedOut)
-            if (-not (Test-PraExoChildFallback -Mode $attempts[$attempt] -Attempt $attempt -Attempts $attempts.Count -Started $started -Connected $connected -TimedOut $timedOut)) { break }
-            if (-not [bool](Get-PraValue $Context 'ExoChildFallbackSaid' $false)) {
+            $policyRefused = [IO.File]::Exists($policyPath)
+            if (-not (Test-PraExoChildFallback -Mode $attempts[$attempt] -Attempt $attempt -Attempts $attempts.Count -Started $started -Connected $connected -TimedOut $timedOut -PolicyRefused $policyRefused)) { break }
+            if ($policyRefused -and -not [bool](Get-PraValue $Context 'ExoChildFallbackSaid' $false)) {
+                $Context['ExoChildFallbackSaid'] = $true
+                Write-PraItem -Context $Context -Status Warn -Text 'The execution policy refused a PowerShell file of the Exchange Online module in the child process started from its standard input (ExchangeOnlineManagement writes an unsigned temporary module when it connects). It is started once more from a temporary script file with -ExecutionPolicy Bypass for that process only; nothing was sent to Exchange Online by the first start. Exo.ChildStart = File skips the first start.'
+            }
+            elseif (-not [bool](Get-PraValue $Context 'ExoChildFallbackSaid' $false)) {
                 $Context['ExoChildFallbackSaid'] = $true
                 Write-PraItem -Context $Context -Status Warn -Text ('The Exchange Online child process did not run from its standard input ({0}). This happens when the execution policy is AllSigned or PowerShell runs in Constrained Language mode. It is started once more from a temporary script file in a private folder; nothing was sent to Exchange Online by the first start. Exo.ChildStart = File skips the first start.' -f $failure)
             }
         }
         if ($null -eq $run) { if ($null -ne $startFailure) { throw $startFailure }; throw 'The Exchange Online child process cannot start.' }
+        if ($policyRefused -and -not $run.TimedOut -and ($run.ExitCode -ne 0 -or $run.Err)) { throw (Get-PraExoPolicyRefusal -Context $Context -Policy $policy -Mode ([string]$usedMode)) }
         if (-not $run.TimedOut -and $run.ExitCode -eq 0 -and -not $run.Err -and -not (Test-PraOrdinalEqual ([string](Get-PraValue $Context 'ExoChildStartLogged' '')) $usedMode)) {
             $Context['ExoChildStartLogged'] = $usedMode
             Write-PraLog -Context $Context -Level Detail -Message ('Exchange Online child process started from {0}.' -f $(if (Test-PraOrdinalEqual $usedMode 'Stdin') { 'its standard input (no script file)' } else { 'a temporary script file in a private folder' }))
@@ -1379,7 +1474,7 @@ if ($failure) { exit 1 }; exit 0
                 $null=& $OnApplied
                 [IO.File]::Delete($appliedPath)
             }
-        } finally { foreach ($leftover in @($progressPath,$connectedPath,$startedPath)) { if ([IO.File]::Exists($leftover)) { [IO.File]::Delete($leftover) } } }
+        } finally { foreach ($leftover in @($progressPath,$connectedPath,$startedPath,$policyPath)) { if ([IO.File]::Exists($leftover)) { [IO.File]::Delete($leftover) } } }
     }
 }
 
@@ -1465,7 +1560,8 @@ function Connect-PraCloudSession {
             $probe = Invoke-PraExo $Context 'Probe'
             if ((Get-PraValue $probe 'Connected' $false) -ne $true) { throw 'Exchange Online child process connection not confirmed.' }
         } else {
-            Import-Module ExchangeOnlineManagement -MinimumVersion $min -ErrorAction Stop
+            try { Import-Module ExchangeOnlineManagement -MinimumVersion $min -ErrorAction Stop }
+            catch { if (Test-PraExoSecurityError $_) { throw (Get-PraExoPolicyRefusal -Context $Context -Policy (Get-PraExecutionPolicyState) -Mode 'InProcess') }; throw }
             if (@(Get-ConnectionInformation -ErrorAction Stop).Count) { throw 'An Exchange Online session already exists in this console: run the tool in a new PowerShell 7 window (nothing was signed out).' }
             if (-not (Get-Command Disconnect-ExchangeOnline -ErrorAction Stop).Parameters.ContainsKey('ConnectionId')) { throw 'This ExchangeOnlineManagement cannot sign out one connection (ConnectionId): update the module.' }
             $connect=@{ ShowBanner=$false; ErrorAction='Stop' }
@@ -1485,6 +1581,7 @@ function Connect-PraCloudSession {
             }
             $s.ExoAttempted=$true; $s.OwnedExoIds=$null
             try { Connect-ExchangeOnline @connect | Out-Null }
+            catch { if (Test-PraExoSecurityError $_) { throw (Get-PraExoPolicyRefusal -Context $Context -Policy (Get-PraExecutionPolicyState) -Mode 'InProcess') }; throw }
             finally { $s.OwnedExoIds=@(Get-ConnectionInformation -ErrorAction Stop | ForEach-Object { [string]$_.ConnectionId }) }
             $probe=& $script:PraExoWorker 'Probe' @{ TenantId=$tenant; Organization=[string](Get-PraValue $cloud 'Organization' ''); AppId=$app } $null $null $null
             $s.Binding=$probe.Binding; $s.Exo=$true

@@ -1,4 +1,4 @@
-﻿#
+#
 #  PRA Remote Mailbox - configuration file
 #  --------------------------------------------------------------------------
 #  Author  : Nicolas Fabert
@@ -156,7 +156,7 @@
     Exo = @{
         MinModuleVersion        = '3.10.1'   # the module must be at least this version (the tool stops before any change otherwise)
         UseSubprocess           = $false     # $true = every Exchange Online call in a child PowerShell
-        ChildStart              = 'Auto'     # how that child gets its script: Auto = through its standard input, with the temporary file as the fallback when it cannot start; Stdin = standard input only; File = the temporary file only. Any case. Used only with UseSubprocess
+        ChildStart              = 'Auto'     # how that child gets its script: Auto = through its standard input, or directly from the temporary file when the execution policy is AllSigned (the file start uses -ExecutionPolicy Bypass for that child only; a Group Policy cannot be overridden), with the temporary file as the fallback when the standard input start cannot run or is refused by the policy; Stdin = standard input only; File = the temporary file only. Any case. Used only with UseSubprocess
         DisableWAM              = $false     # $false (default) = interactive sign-in through the Windows broker (WAM); $true = browser sign-in instead
         GrantVerifyAttempts     = 13         # re-reads after ONE grant (never retried)
         GrantVerifyDelaySeconds = 10
