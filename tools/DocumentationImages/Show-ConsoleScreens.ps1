@@ -2,7 +2,7 @@
 .SYNOPSIS
     Photographs the real PRA Remote Mailbox window against a synthetic runtime, for the documentation (repository tool, never shipped).
 .DESCRIPTION
-    Called by tools\New-DocumentationImages.ps1, once per scenario and theme, in its own PowerShell 7.5+ STA process.
+    Called by tools\New-DocumentationImages.ps1, once per scenario and theme, in its own PowerShell 7.6 STA process.
     It builds the real window (package\module\PRA.Gui.psm1) in a copy of the package whose signature check is substituted
     (tests\IntegrityFixture.ps1), with the synthetic engine StubEngine.ps1 instead of the real one, then drives the five pages
     like an operator and renders them to PNG. Callouts (a red frame and a number) mark what the operator must click.
@@ -27,10 +27,10 @@
     Root of the repository (default: two folders above this script).
 .NOTES
     Author  : Nicolas Fabert
-    Version : 3.2.0
+    Version : 3.3.0
     Part of : PRA Remote Mailbox (repository tool, not in the package)
 #>
-#Requires -Version 7.5
+#Requires -Version 7.6
 param(
     [Parameter(Mandatory)][string]$Shots,
     [ValidateSet('Light', 'Dark')][string]$Theme = 'Light',
@@ -151,7 +151,7 @@ try {
     $syntheticRoot = 'D:\PRA\PraRemoteMailbox'
     function Walk($element, [scriptblock]$visit) { & $visit $element; $n = [Windows.Media.VisualTreeHelper]::GetChildrenCount($element); for ($i = 0; $i -lt $n; $i++) { Walk ([Windows.Media.VisualTreeHelper]::GetChild($element, $i)) $visit } }
     function Mask($text) { if (-not $text) { return $text }; ([string]$text).Replace((Join-Path $root 'Backups'), 'D:\PRA\Backups').Replace($root, $syntheticRoot) }
-    $leak = (@($real | ForEach-Object { [regex]::Escape($_) }) + @('REDMOND', 'DESKTOP-', 'C:\\Users', '\\AppData\\', 'scratchpad', 'Temp\\claude')) -join '|'
+    $leak = (@($real | ForEach-Object { [regex]::Escape($_) }) + @([regex]::Escape([IO.Path]::GetTempPath().TrimEnd('\')), 'DESKTOP-', 'C:\\Users', '\\AppData\\')) -join '|'
     $null = New-Item -ItemType Directory -Path $Shots -Force
     $theme = $Theme.ToLowerInvariant()
     function Get-Bounds($name) {

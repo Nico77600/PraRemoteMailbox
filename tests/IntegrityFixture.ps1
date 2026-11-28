@@ -14,9 +14,9 @@
     claimed to be equivalent.
 .NOTES
     Author : Nicolas Fabert
-    Version: 3.2.0
+    Version: 3.3.0
 #>
-#Requires -Version 7.5
+#Requires -Version 7.6
 
 $global:PraIntegrity = @{
     Signer = '0F28E442889F17B5F4D251E8F96E7CC6E2C9C6D6'
@@ -95,13 +95,16 @@ function global:New-PraIntegrityFixture {
     Copy-Item -LiteralPath $SourcePackage -Destination $Destination -Recurse
     foreach ($folder in $global:PraIntegrity.Generated) { Remove-Item -LiteralPath (Join-Path $Destination $folder) -Recurse -Force -ErrorAction SilentlyContinue }
     if (-not $KeepNativeSignatureCheck) {
-        # The module manifest is data (no signature call); every other signed file has exactly one.
+        # The module manifest is data (no signature call); every other signed file has exactly one (its bootstrap), and the Cloud module has a second one (the signature check of the ExchangeOnlineManagement files under AllSigned).
         foreach ($relative in Get-PraSignedPowerShellFiles | Where-Object { $_ -notmatch '\.psd1$' }) {
             $path = Join-Path $Destination $relative
             $file = Read-PraFixtureText $path
             $count = ([regex]::Matches($file.Text, [regex]::Escape($global:PraIntegrity.Token))).Count
-            if ($count -ne 1) { throw "Integrity fixture: expected exactly one signature call in $relative, found $count." }
-            Write-PraFixtureText $path $file.Text.Replace($global:PraIntegrity.Token, (Get-PraSignatureSubstitute)) $file.Bom
+            $expected = if ($relative -ceq 'module\PRA.Cloud.psm1') { 2 } else { 1 }
+            if ($count -ne $expected) { throw "Integrity fixture: expected exactly $expected signature call(s) in $relative, found $count." }
+            $index = $file.Text.IndexOf($global:PraIntegrity.Token, [StringComparison]::Ordinal)
+            $updated = $file.Text.Remove($index, $global:PraIntegrity.Token.Length).Insert($index, (Get-PraSignatureSubstitute))
+            Write-PraFixtureText $path $updated $file.Bom
         }
     }
     Write-PraFixtureManifest -Root $Destination -Changelog $Changelog

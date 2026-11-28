@@ -58,6 +58,7 @@ BeforeAll {
     # A package that cannot be loaded by this engine (for example a 2.x package under pwsh) fails every reader test
     # below with that reason, instead of aborting the container.
     $script:LoadError = ''
+    $script:PackageArgument = ''
     try {
         Import-Module (Join-Path $script:Package 'module\PRA.Common.psm1') -Force -Global -ErrorAction Stop
         Import-Module (Join-Path $script:Package 'module\PRA.Backup.psm1') -Force -Global -ErrorAction Stop
@@ -73,7 +74,7 @@ BeforeAll {
         @{
             Root = $script:Package; RunId = [guid]::NewGuid().ToString('N'); Version = 'fixture'; StartTime = Get-Date; Action = 'Check'; Mode = 'Preview'; Phase = 'AD'
             CurrentPhase = 'Test'; CurrentOperation = ''; CurrentIdentity = ''; StepIndex = 0; Warnings = 0
-            Config = @{ Environment = 'SYNTHETIC_GATE'; Storage = @{ BackupFolder = $backupFolder } }
+            Config = @{ Environment = 'SYNTHETIC_GATE'; Storage = @{ BackupFolder = $backupFolder }; Transfer = @{ RequireLocalOriginal = $false; RequireConfigMatch = $false; RequireSameDomain = $false; Authenticate = $false; RequireAuthentication = $false; KeyFile = '' } }
             Issues = (New-Object 'Collections.Generic.List[object]'); Rows = (New-Object 'Collections.Generic.List[object]')
             BackupFiles = (New-Object 'Collections.Generic.List[string]'); StateFiles = (New-Object 'Collections.Generic.List[string]')
             BackupFolder = $backupFolder; LogFolder = (Join-Path $script:Work 'logs'); ReportFolder = (Join-Path $script:Work 'reports')
@@ -116,7 +117,7 @@ BeforeAll {
     # Production functions of the entry script, extracted unchanged (they read $context, $Batch, $Identity, $Scope).
     $tokens = $null; $errors = $null
     $mainAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $repo 'package\Invoke-PraRemoteMailbox.ps1'), [ref]$tokens, [ref]$errors)
-    $wanted = @('Get-PraShortId', 'Get-PraJsonHeader', 'Get-PraBatchFile', 'Select-PraSourceRecord', 'Get-PraFinalizeInput')
+    $wanted = @('Get-PraShortId', 'Get-PraJsonHeader', 'Get-PraBatchFile', 'Select-PraSourceRecord', 'Get-PraFinalizeInput', 'Test-PraFinalizeOrigin', 'Stop-PraBatchOrigin')
     $script:EntryFunctions = (@($mainAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true) | ForEach-Object { $_.Extent.Text }) -join "`n")
 }
 

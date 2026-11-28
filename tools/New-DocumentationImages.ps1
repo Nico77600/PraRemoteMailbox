@@ -30,10 +30,10 @@
 
 .NOTES
     Author  : Nicolas Fabert
-    Version : 3.2.0
-    Part of : PRA Remote Mailbox (repository tool, not in the package). Needs PowerShell 7.5+, Microsoft Edge, Windows (WPF).
+    Version : 3.3.0
+    Part of : PRA Remote Mailbox (repository tool, not in the package). Needs PowerShell 7.6, Microsoft Edge, Windows (WPF).
 #>
-#Requires -Version 7.5
+#Requires -Version 7.6
 [CmdletBinding()]
 param(
     [string]$OutputFolder,
@@ -225,7 +225,9 @@ if ($all -or $Part -eq 'Reports') {
         # Measure the page, then photograph it at its own height.
         $page = Join-Path $work "$name.html"
         $source = [IO.File]::ReadAllText($pages[$name])
-        $probe = "<script>window.addEventListener('load',function(){setTimeout(function(){var b=0;Array.prototype.forEach.call(document.body.children,function(e){if(e.tagName!=='SCRIPT'&&e.tagName!=='STYLE'){b=Math.max(b,e.getBoundingClientRect().bottom+window.scrollY)}});document.body.setAttribute('data-h',Math.ceil(b)+24)},600)});</script></body>"
+        # The measuring script below is not one of the scripts that the page's own Content-Security-Policy names: this copy is made without the policy meta.
+        $source = [regex]::Replace($source, '<meta http-equiv="Content-Security-Policy"[^>]*>', '')
+        $probe ="<script>window.addEventListener('load',function(){setTimeout(function(){var b=0;Array.prototype.forEach.call(document.body.children,function(e){if(e.tagName!=='SCRIPT'&&e.tagName!=='STYLE'){b=Math.max(b,e.getBoundingClientRect().bottom+window.scrollY)}});document.body.setAttribute('data-h',Math.ceil(b)+24)},600)});</script></body>"
         $index = $source.LastIndexOf('</body>')
         $source = $source.Substring(0, $index) + $probe + $source.Substring($index + 7)
         [IO.File]::WriteAllText($page, $source, [Text.UTF8Encoding]::new($true))

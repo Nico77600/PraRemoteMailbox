@@ -49,4 +49,8 @@ Required validation checks are enabled only after successful GitHub runs. Do not
 
 The release attestation workflow does not build or execute repository code. It attests the actual published ZIP bytes; it does not prove their original build. Manual attestation must run from the default branch with an explicit existing release tag. Missing releases or ZIPs fail explicitly; no source archive is substituted.
 
-Actions are pinned to full commit IDs. Updates require review of the action source and an explicit pin change. Repository policies may reject unpinned or unapproved actions; never relax them to merge a contribution.
+Actions are pinned to full commit IDs, each with its exact release tag in a comment on the same line. Updates require review of the action source and an explicit pin change, and the repository's allowed-actions list names the same commits. Repository policies may reject unpinned or unapproved actions; never relax them to merge a contribution.
+
+The CI PowerShell, Pester and PSScriptAnalyzer are pinned in .github/ci-pins.json: the version and the hash of the official archive or package change together, in one commit. CI runs on PowerShell 7.6, the only PowerShell 7 line the tool supports. A monthly workflow compares the pins and the declared minimum versions with the public sources and reports; it fails only when a pinned version is named by an advisory, the support of the pinned PowerShell line has ended, or a pinned action commit is no longer the commit of its tag. It opens no issue and no pull request.
+
+tools/New-Sbom.ps1 writes the bill of materials and the dependency declaration of a release ZIP at packaging time (the CI Package stage runs it on the built package and checks the result), and tools/Compare-ReleaseSource.ps1 compares a release ZIP with the source committed in git, byte for byte.

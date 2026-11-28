@@ -1,4 +1,4 @@
-﻿#Requires -Version 7.5
+﻿#Requires -Version 7.6
 <#
 .SYNOPSIS
     Builds package\docs\PraRemoteMailbox-Guide.html from package\docs\PraRemoteMailbox-Guide.md.
@@ -27,7 +27,7 @@
 
 .NOTES
     Author  : Nicolas Fabert
-    Version : 3.2.0 (from the Purview DLP Report builder)
+    Version : 3.3.0 (from the Purview DLP Report builder)
     PowerShell pitfall: never name a variable $matches — every -match overwrites the automatic
     $Matches, and variable names are case-insensitive.
 #>

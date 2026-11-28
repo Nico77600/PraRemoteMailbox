@@ -2,7 +2,7 @@
 .SYNOPSIS
     Runs the PRA Remote Mailbox test gate offline and keeps reproducible evidence.
 .DESCRIPTION
-    PowerShell 7.5+ (pwsh.exe), Pester >= 5 (imported explicitly in this process),
+    PowerShell 7.6 (pwsh.exe), Pester >= 5 (imported explicitly in this process),
     PSScriptAnalyzer 1.25.0 with the PowerShell 7 (Core, Windows) compatibility profiles.
     Data, AD/ADSync modules and cloud checks of the entry script are synthetic.
     A missing test, a failed container/block or an analyzer error fails the gate.
@@ -12,9 +12,9 @@
     pwsh.exe -NoLogo -NoProfile -NonInteractive -File .\tests\Invoke-TestGate.ps1
 .NOTES
     Author : Nicolas Fabert
-    Version: 3.2.0
+    Version: 3.3.0
 #>
-#Requires -Version 7.5
+#Requires -Version 7.6
 [CmdletBinding()]
 param([string]$EvidenceDirectory)
 
@@ -131,7 +131,7 @@ try {
     if ($pester.Version.Major -lt 5) { throw 'Pester >= 5 is mandatory.' }
     $summary.PesterVersion=[string]$pester.Version; $summary.PesterPath=$pester.Path
     $configuration=New-PesterConfiguration
-    $configuration.Run.Path=@((Join-Path $PSScriptRoot 'PraRemoteMailbox.Tests.ps1'),(Join-Path $PSScriptRoot 'PraRemoteMailbox.Gui.Tests.ps1'),(Join-Path $PSScriptRoot 'PackageIntegrity.Tests.ps1'),(Join-Path $PSScriptRoot 'PraReport.Tests.ps1'),(Join-Path $PSScriptRoot 'PraLegacyFixtures.Tests.ps1'),(Join-Path $PSScriptRoot 'PraDocumentation.Tests.ps1'))
+    $configuration.Run.Path=@((Join-Path $PSScriptRoot 'PraRemoteMailbox.Tests.ps1'),(Join-Path $PSScriptRoot 'PraRemoteMailbox.Gui.Tests.ps1'),(Join-Path $PSScriptRoot 'PackageIntegrity.Tests.ps1'),(Join-Path $PSScriptRoot 'PraReport.Tests.ps1'),(Join-Path $PSScriptRoot 'PraLegacyFixtures.Tests.ps1'),(Join-Path $PSScriptRoot 'PraDocumentation.Tests.ps1'),(Join-Path $PSScriptRoot 'PraRepository.Tests.ps1'))
     $configuration.Run.PassThru=$true
     $configuration.Run.Exit=$false
     $configuration.Output.Verbosity='Detailed'

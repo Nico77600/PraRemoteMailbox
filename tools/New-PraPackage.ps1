@@ -1,4 +1,4 @@
-﻿#Requires -Version 7.5
+﻿#Requires -Version 7.6
 <#
 .SYNOPSIS
     Copies the files needed to run PRA Remote Mailbox into a separate folder, ready to be zipped.
@@ -32,11 +32,11 @@
 
 .EXAMPLE
     .\tools\New-PraPackage.ps1
-    Creates ..\package\PraRemoteMailbox-3.2.0.
+    Creates ..\package\PraRemoteMailbox-3.3.0.
 
 .NOTES
     Author  : Nicolas Fabert
-    Version : 3.2.0
+    Version : 3.3.0
 #>
 [CmdletBinding()]
 param(
@@ -118,7 +118,7 @@ $emptied = New-Object 'Collections.Generic.List[string]'
 $keys = @(
     @{ Key='DomainController'; Count=1 }, @{ Key='SearchBase'; Count=1 }, @{ Key='GroupDN'; Count=2 }, @{ Key='CsvPath'; Count=2 },
     @{ Key='RoutingDomain'; Count=1 }, @{ Key='Server'; Count=1 }, @{ Key='TenantId'; Count=1 }, @{ Key='Organization'; Count=1 },
-    @{ Key='AppId'; Count=1 }, @{ Key='CertificateThumbprint'; Count=1 }, @{ Key='UserPrincipalName'; Count=1 }
+    @{ Key='AppId'; Count=1 }, @{ Key='CertificateThumbprint'; Count=2 }, @{ Key='UserPrincipalName'; Count=1 }
 )
 foreach ($item in $keys) {
     $pattern = "(?m)^(\s*$($item.Key)\s*=\s*)'([^']*)'"

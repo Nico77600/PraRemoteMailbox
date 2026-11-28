@@ -104,3 +104,8 @@ package/docs/images/report-global-recover-light.png -text
 package/docs/images/report-phase-light.png -text
 package/docs/images/report-phase-warning-light.png -text
 CHANGELOG.md -text whitespace=blank-at-eol,space-before-tab,blank-at-eof,cr-at-eol
+
+# Repository CI and release tooling scripts keep LF line endings on checkout.
+.github/scripts/*.ps1 text eol=lf
+tools/New-Sbom.ps1 text eol=lf
+tools/Compare-ReleaseSource.ps1 text eol=lf

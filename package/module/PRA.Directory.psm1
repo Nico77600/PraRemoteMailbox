@@ -1,4 +1,4 @@
-﻿#Requires -Version 7.5
+﻿#Requires -Version 7.6
 <#
 .SYNOPSIS
     PRA Remote Mailbox - Active Directory engine: targets, plans, backups, AD writes, proofs, sync.
@@ -26,7 +26,7 @@
 
 .NOTES
     Author  : Nicolas Fabert
-    Version : 3.2.0
+    Version : 3.3.0
 #>
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -34,18 +34,150 @@ $ErrorActionPreference = 'Stop'
 # It authenticates module\Test-PackageIntegrity.ps1 before running it; there is no unsigned or bypass path.
 & {
     param([Parameter(Mandatory)][string]$PackageRoot)
+    # A reparse point is judged by its tag, not by the attribute. Accepted: the cloud files of OneDrive, data deduplication and WOF (they do not redirect); refused: every tag that
+    # redirects (name-surrogate bit 0x20000000: symbolic links, junctions, mount points), every unknown tag and a tag that cannot be read. The tag is read with FindFirstFileW
+    # (dwReserved0), declared with Reflection.Emit because this runs before the engine exists; a cloud placeholder is not downloaded.
+    function Get-PathReparseTag {
+        param([Parameter(Mandatory)][string]$Path)
+        $api = [AppDomain]::CurrentDomain.GetData('PRA.FindFileApi')
+        if ($null -eq $api) {
+            $module = [Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly([Reflection.AssemblyName]::new('PraReparseTag'), [Reflection.Emit.AssemblyBuilderAccess]::Run).DefineDynamicModule('PraReparseTag')
+            $native = $module.DefineType('Native', 'Public, Abstract, Sealed')
+            foreach ($call in @(@('FindFirstFileW', [IntPtr], @([string], [IntPtr])), @('FindClose', [bool], @([IntPtr])))) {
+                $method = $native.DefinePInvokeMethod($call[0], 'kernel32.dll', $call[0], 'Public, Static, PinvokeImpl', 'Standard', $call[1], [type[]]$call[2], 'Winapi', 'Unicode')
+                $method.SetImplementationFlags('PreserveSig')
+            }
+            $api = $native.CreateType()
+            [AppDomain]::CurrentDomain.SetData('PRA.FindFileApi', $api)
+        }
+        $full = [IO.Path]::GetFullPath($Path)
+        $full = if ($full.StartsWith('\\?\', [StringComparison]::Ordinal)) { $full } elseif ($full.StartsWith('\\', [StringComparison]::Ordinal)) { '\\?\UNC\' + $full.Substring(2) } else { '\\?\' + $full }
+        $data = [Runtime.InteropServices.Marshal]::AllocHGlobal(592)
+        try {
+            $handle = $api::FindFirstFileW($full, $data)
+            if ($handle -eq [IntPtr]::new(-1)) { throw "the reparse tag cannot be read (Windows error $([Runtime.InteropServices.Marshal]::GetLastSystemError()))" }
+            [void]$api::FindClose($handle)
+            if (([Runtime.InteropServices.Marshal]::ReadInt32($data, 0) -band 0x400) -eq 0) { return $null }
+            return [uint32]([long][Runtime.InteropServices.Marshal]::ReadInt32($data, 36) -band 0xFFFFFFFFL)
+        }
+        finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($data) }
+    }
+    function Get-RefusedReparseTag {
+        param([Parameter(Mandatory)]$Item)
+        if (-not ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $null }
+        try { $tag = [long](Get-PathReparseTag $Item.FullName) } catch { return 'UNREADABLE' }
+        if (-not ($tag -band 0x20000000L) -and ((($tag -band 0xFFFF0FFFL) -eq 0x9000001AL) -or $tag -eq 0x80000013L -or $tag -eq 0x80000017L)) { return $null }
+        return $tag.ToString('X8')
+    }
+    # The publisher is accepted on the pinned thumbprint when only the certificate chain of the signature cannot be built here (an isolated server: no root, no revocation list). The
+    # signature value, the signed digest of the text, the signer and the timestamp token are checked without the chain; the chain, evaluated at the time of the timestamp, may only report an
+    # untrusted root, a partial chain or an unknown revocation status. The timestamp token must verify, cover the signature value and lie within the validity of the signer certificate, which must also be valid now. A changed
+    # text, a changed signature value, another signer, text outside the signature block, a missing or invalid timestamp or any other chain error is refused.
+    function Test-ChainOnlySignature {
+        param([Parameter(Mandatory)]$Signature, [Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Thumbprint)
+        $status = [string]$Signature.Status
+        if (-not [string]::Equals($status, 'UnknownError', [StringComparison]::Ordinal)) { return $false }
+        if ($null -eq $Signature.SignerCertificate -or -not [string]::Equals([string]$Signature.SignerCertificate.Thumbprint, $Thumbprint, [StringComparison]::Ordinal) -or $null -eq $Signature.TimeStamperCertificate) { return $false }
+        $chain = $null
+        try {
+            $source = [IO.File]::OpenRead($Path); try { $copy = New-Object IO.MemoryStream; $source.CopyTo($copy); $bytes = $copy.ToArray() } finally { $source.Dispose() }
+            if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) { return $false }
+            $text = [Text.Encoding]::UTF8.GetString($bytes)
+            $marker = '# SIG # Begin signature block'
+            $endMarker = '# SIG # End signature block'
+            $begin = $text.LastIndexOf($marker, [StringComparison]::Ordinal)
+            $end = $text.LastIndexOf($endMarker, [StringComparison]::Ordinal)
+            if ($begin -lt 2 -or $end -lt $begin) { return $false }
+            $tail = $text.Substring($end)
+            if (-not ([string]::Equals($tail, $endMarker, [StringComparison]::Ordinal) -or [string]::Equals($tail, $endMarker + "`r`n", [StringComparison]::Ordinal))) { return $false }
+            $head = $text.Substring(0, $begin)
+            $lineEnd = if ($head.EndsWith("`r`n", [StringComparison]::Ordinal)) { 2 } elseif ($head.EndsWith("`n", [StringComparison]::Ordinal)) { 1 } else { return $false }
+            $digest = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::Unicode.GetBytes($head.Substring(0, $head.Length - $lineEnd)))
+            $lines = [string[]]($text.Substring($begin + $marker.Length, $end - $begin - $marker.Length) -split "`r?`n")
+            if ($lines.Count -lt 3 -or $lines[0].Length -ne 0 -or $lines[$lines.Count - 1].Length -ne 0) { return $false }
+            $base64 = [Text.StringBuilder]::new()
+            for ($i = 1; $i -lt $lines.Count - 1; $i++) {
+                if (-not $lines[$i].StartsWith('# ', [StringComparison]::Ordinal) -or -not [regex]::IsMatch($lines[$i].Substring(2), '^[A-Za-z0-9+/=]+$')) { return $false }
+                [void]$base64.Append($lines[$i].Substring(2))
+            }
+            $cms = [Security.Cryptography.Pkcs.SignedCms]::new()
+            $cms.Decode([Convert]::FromBase64String($base64.ToString()))
+            $cms.CheckSignature($true)
+            if ($cms.SignerInfos.Count -ne 1 -or -not [string]::Equals($cms.ContentInfo.ContentType.Value, '1.3.6.1.4.1.311.2.1.4', [StringComparison]::Ordinal)) { return $false }
+            $signer = $cms.SignerInfos[0]
+            if (-not [string]::Equals($signer.DigestAlgorithm.Value, '2.16.840.1.101.3.4.2.1', [StringComparison]::Ordinal) -or -not [string]::Equals([string]$signer.Certificate.Thumbprint, $Thumbprint, [StringComparison]::Ordinal)) { return $false }
+            $content = $cms.ContentInfo.Content
+            if ($content.Length -lt 34 -or $content[$content.Length - 34] -ne 0x04 -or $content[$content.Length - 33] -ne 0x20) { return $false }
+            if (-not [Security.Cryptography.CryptographicOperations]::FixedTimeEquals([byte[]]$digest, [byte[]]$content[($content.Length - 32)..($content.Length - 1)])) { return $false }
+            $signatureValue = [byte[]]$signer.GetSignature()
+            $stamp = $null
+            foreach ($attribute in $signer.UnsignedAttributes) {
+                if ($null -ne $stamp -or -not [string]::Equals($attribute.Oid.Value, '1.3.6.1.4.1.311.3.3.1', [StringComparison]::Ordinal)) { continue }
+                foreach ($value in $attribute.Values) {
+                    $token = [Security.Cryptography.Pkcs.SignedCms]::new()
+                    $token.Decode([byte[]]$value.RawData)
+                    $token.CheckSignature($true)
+                    if (-not [string]::Equals($token.ContentInfo.ContentType.Value, '1.2.840.113549.1.9.16.1.4', [StringComparison]::Ordinal)) { return $false }
+                    $info = [System.Formats.Asn1.AsnReader]::new([byte[]]$token.ContentInfo.Content, [System.Formats.Asn1.AsnEncodingRules]::DER).ReadSequence()
+                    [void]$info.ReadInteger()
+                    [void]$info.ReadObjectIdentifier()
+                    $imprint = $info.ReadSequence()
+                    $imprintAlgorithm = $imprint.ReadSequence().ReadObjectIdentifier()
+                    $imprintHash = [byte[]]$imprint.ReadOctetString()
+                    [void]$info.ReadInteger()
+                    $genTime = $info.ReadGeneralizedTime()
+                    if ([string]::Equals($imprintAlgorithm, '2.16.840.1.101.3.4.2.1', [StringComparison]::Ordinal) -and [Security.Cryptography.CryptographicOperations]::FixedTimeEquals($imprintHash, [byte[]][Security.Cryptography.SHA256]::HashData($signatureValue))) { $stamp = $genTime.UtcDateTime; break }
+                }
+            }
+            if ($null -eq $stamp) {
+                foreach ($counter in $signer.CounterSignerInfos) {
+                    $counter.CheckSignature($true)
+                    $counterHash = $null
+                    if ([string]::Equals($counter.DigestAlgorithm.Value, '2.16.840.1.101.3.4.2.1', [StringComparison]::Ordinal)) { $counterHash = [byte[]][Security.Cryptography.SHA256]::HashData($signatureValue) }
+                    elseif ([string]::Equals($counter.DigestAlgorithm.Value, '1.3.14.3.2.26', [StringComparison]::Ordinal)) { $counterHash = [byte[]][Security.Cryptography.SHA1]::HashData($signatureValue) }
+                    if ($null -eq $counterHash) { continue }
+                    $counterDigest = $null
+                    $counterTime = $null
+                    foreach ($attribute in $counter.SignedAttributes) {
+                        if ([string]::Equals($attribute.Oid.Value, '1.2.840.113549.1.9.4', [StringComparison]::Ordinal)) { $counterDigest = [byte[]][System.Formats.Asn1.AsnReader]::new([byte[]]$attribute.Values[0].RawData, [System.Formats.Asn1.AsnEncodingRules]::DER).ReadOctetString() }
+                        elseif ([string]::Equals($attribute.Oid.Value, '1.2.840.113549.1.9.5', [StringComparison]::Ordinal)) { $counterTime = [Security.Cryptography.Pkcs.Pkcs9SigningTime]::new([byte[]]$attribute.Values[0].RawData).SigningTime.ToUniversalTime() }
+                    }
+                    if ($null -ne $counterDigest -and $null -ne $counterTime -and [Security.Cryptography.CryptographicOperations]::FixedTimeEquals($counterDigest, $counterHash)) { $stamp = $counterTime; break }
+                }
+            }
+            if ($null -eq $stamp) { return $false }
+            $stamp = [DateTime]::SpecifyKind([DateTime]$stamp, [DateTimeKind]::Utc)
+            if ($stamp -lt $signer.Certificate.NotBefore.ToUniversalTime() -or $stamp -gt $signer.Certificate.NotAfter.ToUniversalTime()) { return $false }
+            if ([DateTime]::UtcNow -lt $signer.Certificate.NotBefore.ToUniversalTime() -or [DateTime]::UtcNow -gt $signer.Certificate.NotAfter.ToUniversalTime()) { return $false }
+            $chain = [Security.Cryptography.X509Certificates.X509Chain]::new()
+            $chain.ChainPolicy.RevocationMode = [Security.Cryptography.X509Certificates.X509RevocationMode]::Offline
+            $chain.ChainPolicy.VerificationTime = $stamp
+            $chain.ChainPolicy.ExtraStore.AddRange($cms.Certificates)
+            [void]$chain.Build($signer.Certificate)
+            $allowed = [Security.Cryptography.X509Certificates.X509ChainStatusFlags]::UntrustedRoot -bor [Security.Cryptography.X509Certificates.X509ChainStatusFlags]::PartialChain -bor [Security.Cryptography.X509Certificates.X509ChainStatusFlags]::OfflineRevocation -bor [Security.Cryptography.X509Certificates.X509ChainStatusFlags]::RevocationStatusUnknown
+            foreach ($element in $chain.ChainStatus) { if (([int]$element.Status -band (-bnot [int]$allowed)) -ne 0) { return $false } }
+            return $true
+        }
+        catch { return $false }
+        finally { if ($null -ne $chain) { $chain.Dispose() } }
+    }
     $verifier = [IO.Path]::GetFullPath([IO.Path]::Combine($PackageRoot, 'module', 'Test-PackageIntegrity.ps1'))
     $cursor = $verifier
     while ($cursor) {
         $item = Microsoft.PowerShell.Management\Get-Item -LiteralPath $cursor -Force -ErrorAction Stop
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Package integrity: reparse point: $cursor" }
+        $refused = Get-RefusedReparseTag $item
+        if ($refused) { throw "Package integrity: reparse point that is not accepted (tag 0x$refused): $cursor" }
         $cursor = [IO.Path]::GetDirectoryName($cursor)
     }
     $signature = Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $verifier -ErrorAction Stop
     if (-not [string]::Equals([string]$signature.Status, 'Valid', [StringComparison]::Ordinal) -or $null -eq $signature.SignerCertificate -or
         -not [string]::Equals([string]$signature.SignerCertificate.Thumbprint, '0F28E442889F17B5F4D251E8F96E7CC6E2C9C6D6', [StringComparison]::Ordinal) -or
         $null -eq $signature.TimeStamperCertificate) {
-        throw 'Package integrity: verifier must have the trusted, timestamped owner signature.'
+        if (-not (Test-ChainOnlySignature -Signature $signature -Path $verifier -Thumbprint '0F28E442889F17B5F4D251E8F96E7CC6E2C9C6D6')) { throw 'Package integrity: verifier must have the trusted, timestamped owner signature.' }
+        if ($null -eq [AppDomain]::CurrentDomain.GetData('PRA.ChainOnlyWarned')) {
+            [AppDomain]::CurrentDomain.SetData('PRA.ChainOnlyWarned', $true)
+            Microsoft.PowerShell.Utility\Write-Warning 'Package integrity: the certificate chain of the publisher cannot be built on this computer (no trusted root certificate or no revocation list, as on an isolated server). The signature is valid, the publisher is the expected one, the file is intact and the signature is timestamped, so the package starts. Install the publisher root certificate on this computer to remove this warning.'
+        }
     }
     & $verifier -Root $PackageRoot
 } ([IO.Path]::GetDirectoryName($PSScriptRoot))
@@ -379,10 +511,15 @@ function Get-PraHash {
 function Write-PraImmutableFile {
     <#
     .SYNOPSIS
-        Creates a new file (never overwrites), writes it, flushes it to disk and closes it.
+        Creates a new file (never overwrites), writes it, flushes it to disk and closes it. With -Protect and Storage.Protect on, the file is written as a protected envelope
+        (to a temporary file next to it, then moved into place).
     #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][AllowEmptyString()][string]$Text)
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][AllowEmptyString()][string]$Text, [switch]$Protect)
+    if ($Protect -and (Test-PraProtectionOn)) {
+        Write-PraProtectedFile -Path $Path -Content ((New-Object Text.UTF8Encoding($false)).GetBytes($Text))
+        return
+    }
     $stream = New-Object IO.FileStream($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
     $writer = $null
     try {
@@ -443,11 +580,137 @@ function Write-PraJournal {
     [CmdletBinding()]
     param([hashtable]$Context, [string]$Target, [string]$Operation, [string]$Status, [string]$Detail = '')
     if (-not $Context.JournalPath) { throw 'The batch journal is not open: no write is allowed.' }
-    $entry = [ordered]@{ RunId=$Context.RunId; Utc=[DateTime]::UtcNow.ToString('o'); Target=$Target; Operation=$Operation; Status=$Status; Detail=$Detail }
-    $bytes = (New-Object Text.UTF8Encoding($false)).GetBytes(($entry | ConvertTo-Json -Depth 8 -Compress) + "`r`n")
-    $stream = New-Object IO.FileStream($Context.JournalPath, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
-    try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) }
+    if ($null -eq $script:PraJournalActor) { $script:PraJournalActor = [pscustomobject]@{ Account = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; Computer = [Environment]::MachineName; ProcessId = [int]$PID } }
+    $entry = [ordered]@{ RunId=$Context.RunId; Utc=[DateTime]::UtcNow.ToString('o'); Target=$Target; Operation=$Operation; Status=$Status; Detail=$Detail
+        Account=$script:PraJournalActor.Account; Computer=$script:PraJournalActor.Computer; ProcessId=$script:PraJournalActor.ProcessId }
+    $encoding = New-Object Text.UTF8Encoding($false)
+    $chainOn = [bool](Get-PraValue (Get-PraValue (Get-PraValue $Context 'Config' @{}) 'Logging' @{}) 'JournalChain' $false)
+    # One handle that nobody else may write through: the tail is read, the line is computed and appended, and the handle is closed, so that no other line can come in between.
+    $stream = New-Object IO.FileStream($Context.JournalPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)
+    try {
+        $known = Get-PraValue $Context 'JournalTail' $null
+        $tail = $null
+        if ($null -ne $known -and (Test-PraOrdinalIgnoreCaseEqual ([string]$known.Path) ([string]$Context.JournalPath)) -and [long]$known.Length -eq $stream.Length -and ($null -ne $known.Hash -or -not $chainOn)) { $tail = $known }
+        else { $tail = Get-PraJournalTail -Stream $stream }
+        # A journal whose last line carries the chain keeps its chain whatever the setting says: a line without the field would be a broken link.
+        $chained = $chainOn -or [bool]$tail.Chained
+        $lead = if ($tail.Torn) { "`r`n" } else { '' }
+        if ($chained) { $entry['Prev'] = $tail.Hash }
+        $json = $entry | ConvertTo-Json -Depth 8 -Compress
+        $bytes = $encoding.GetBytes($lead + $json + "`r`n")
+        [void]$stream.Seek(0, [IO.SeekOrigin]::End)
+        $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true)
+        $Context['JournalTail'] = [pscustomobject]@{ Path = [string]$Context.JournalPath; Length = $stream.Length; Hash = $(if ($chained) { Get-PraLineHash $json } else { $null }); Torn = $false; Chained = $chained }
+    }
     finally { $stream.Dispose() }
+}
+
+$script:PraJournalActor = $null
+$script:PraJournalChainStart = 'START'
+
+function Get-PraLineHash {
+    <# SHA-256 (lower case hexadecimal) of the UTF-8 bytes of one journal line, without its line end. #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Line)
+    return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData((New-Object Text.UTF8Encoding($false)).GetBytes($Line))).ToLowerInvariant()
+}
+
+function Get-PraJournalTail {
+    <#
+    .SYNOPSIS
+        The value the next journal line carries in its chain field: START for an empty or missing journal, else the SHA-256 of the last line. Torn is true when that last line has no line end
+        (a write that was cut), so that the next line starts on its own line. Chained is true when the last line (or, when it is cut, the line before it) carries the chain field.
+    .DESCRIPTION
+        Only the end of the file is read: a window of WindowBytes, doubled only while the last line does not fit in it. With -Stream the window is read through the handle of the caller.
+    #>
+    [CmdletBinding(DefaultParameterSetName = 'Path')]
+    param([Parameter(Mandatory, ParameterSetName = 'Path')][string]$Path, [Parameter(Mandatory, ParameterSetName = 'Stream')][IO.Stream]$Stream, [int]$WindowBytes = 8192)
+    $result = [pscustomobject]@{ Hash = $script:PraJournalChainStart; Torn = $false; Chained = $false }
+    if (Test-PraOrdinalEqual $PSCmdlet.ParameterSetName 'Path') {
+        if (-not [IO.File]::Exists($Path)) { return $result }
+        $own = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        try { return (Get-PraJournalTail -Stream $own -WindowBytes $WindowBytes) }
+        finally { $own.Dispose() }
+    }
+    $marker = ',"Prev":"'
+    $decoder = New-Object Text.UTF8Encoding($false)
+    $length = $Stream.Length
+    if ($length -eq 0) { return $result }
+    $size = [int][Math]::Min($length, [long][Math]::Max(1, $WindowBytes))
+    while ($true) {
+        $buffer = New-Object byte[] $size
+        [void]$Stream.Seek($length - $size, [IO.SeekOrigin]::Begin)
+        $read = 0
+        while ($read -lt $size) { $count = $Stream.Read($buffer, $read, $size - $read); if ($count -le 0) { break }; $read += $count }
+        $end = $read
+        $result.Torn = ($end -gt 0 -and $buffer[$end - 1] -ne 10)
+        while ($end -gt 0 -and ($buffer[$end - 1] -eq 10 -or $buffer[$end - 1] -eq 13)) { $end-- }
+        if ($end -eq 0) { if ($size -ge $length) { return $result }; $size = [int][Math]::Min($length, [long]$size * 2); continue }
+        $begin = $end
+        while ($begin -gt 0 -and $buffer[$begin - 1] -ne 10) { $begin-- }
+        if ($begin -eq 0 -and $size -lt $length) { $size = [int][Math]::Min($length, [long]$size * 2); continue }
+        $line = $decoder.GetString($buffer, $begin, $end - $begin)
+        $result.Hash = Get-PraLineHash $line
+        $result.Chained = $line.Contains($marker, [StringComparison]::Ordinal)
+        if (-not $result.Chained -and $result.Torn -and $begin -gt 1) {
+            $earlierEnd = $begin - 1
+            while ($earlierEnd -gt 0 -and ($buffer[$earlierEnd - 1] -eq 10 -or $buffer[$earlierEnd - 1] -eq 13)) { $earlierEnd-- }
+            $earlierBegin = $earlierEnd
+            while ($earlierBegin -gt 0 -and $buffer[$earlierBegin - 1] -ne 10) { $earlierBegin-- }
+            if ($earlierEnd -gt $earlierBegin) { $result.Chained = $decoder.GetString($buffer, $earlierBegin, $earlierEnd - $earlierBegin).Contains($marker, [StringComparison]::Ordinal) }
+        }
+        return $result
+    }
+}
+
+function Test-PraJournalChain {
+    <#
+    .SYNOPSIS
+        Checks the chain of a batch journal. A journal in which no line has the chain field is "no chain" (an older journal, or the chain is off): nothing is broken.
+        Otherwise each line must carry the SHA-256 of the line before it (START for the first), and a line without the field after the chain began is a broken link.
+    .OUTPUTS
+        Chained (some line carries the field), Lines (non-empty lines read), Broken (the 1-based numbers of the lines whose link does not match the line before, or is missing), Torn (the numbers of
+        the lines that are not complete JSON, the end of a write that was cut, and that are either the last line or followed by a line that links to them exactly as the writer does: a crash, not an edit).
+        A line that someone removed or cut shows as a broken link on the line that follows it. The last line being removed is not seen: the chain has no end marker.
+    #>
+    [CmdletBinding()]
+    param([string]$Path)
+    $result = [pscustomobject]@{ Chained = $false; Lines = 0; Broken = [int[]]@(); Torn = [int[]]@() }
+    if (-not $Path -or -not [IO.File]::Exists($Path)) { return $result }
+    $broken = New-Object 'Collections.Generic.List[int]'
+    $torn = New-Object 'Collections.Generic.List[int]'
+    $previous = $null; $started = $false; $number = 0; $pending = 0
+    $reader = New-Object IO.StreamReader($Path, (New-Object Text.UTF8Encoding($false)), $true)
+    try {
+        while ($null -ne ($line = $reader.ReadLine())) {
+            if (-not $line.Trim().Length) { continue }
+            $number++
+            $match = [regex]::Match($line, ',"Prev":"(?<hash>[^"]*)"\}\s*\z', [Text.RegularExpressions.RegexOptions]::CultureInvariant)
+            if ($match.Success) {
+                $started = $true
+                $expected = if ($null -eq $previous) { $script:PraJournalChainStart } else { Get-PraLineHash $previous }
+                if (-not (Test-PraOrdinalEqual $match.Groups['hash'].Value $expected)) {
+                    if ($pending) { $broken.Add($pending) }
+                    $broken.Add($number)
+                }
+                elseif ($pending) { $torn.Add($pending) }
+                $pending = 0
+            }
+            elseif ($started) {
+                if ($pending) { $broken.Add($pending) }
+                $pending = 0
+                $complete = $true
+                try { [Text.Json.JsonDocument]::Parse($line).Dispose() } catch { $complete = $false }
+                if ($complete) { $broken.Add($number) } else { $pending = $number }
+            }
+            $previous = $line
+        }
+    }
+    finally { $reader.Dispose() }
+    if ($pending) { $torn.Add($pending) }
+    $result.Chained = $started; $result.Lines = $number; $result.Broken = [int[]]$broken.ToArray(); $result.Torn = [int[]]$torn.ToArray()
+    return $result
 }
 #endregion
 
@@ -510,25 +773,131 @@ function Initialize-PraDirectory {
         throw 'The RSAT ActiveDirectory module is not installed on this server: the Active Directory part cannot run here (install the RSAT feature Active Directory module, or run the AD part on a server that has it).'
     }
     if ([string]::IsNullOrWhiteSpace($Context.Server)) {
-        $dc = Get-ADDomainController -Discover -Writable -ErrorAction Stop
+        $dc = ActiveDirectory\Get-ADDomainController -Discover -Writable -ErrorAction Stop
         $names = @($dc.HostName | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
         if ($names.Count -ne 1) { throw 'Domain controller discovery: no name or several names returned.' }
         $Context.Server = [string]$names[0]
     }
     $server = $Context.Server
-    $dc = @(Invoke-PraRead $Context 'Get-ADDomainController' $server { Get-ADDomainController -Identity $server -Server $server -ErrorAction Stop })
+    $dc = @(Invoke-PraRead $Context 'Get-ADDomainController' $server { ActiveDirectory\Get-ADDomainController -Identity $server -Server $server -ErrorAction Stop })
     if ($dc.Count -ne 1 -or (Get-PraValue $dc[0] 'IsReadOnly' $true)) { throw "Writable domain controller not confirmed: $server" }
-    $root = @(Invoke-PraRead $Context 'Get-ADRootDSE' $server { Get-ADRootDSE -Server $server -ErrorAction Stop })
+    $root = @(Invoke-PraRead $Context 'Get-ADRootDSE' $server { ActiveDirectory\Get-ADRootDSE -Server $server -ErrorAction Stop })
     if ($root.Count -ne 1 -or -not (Get-PraValue $root[0] 'defaultNamingContext' '')) { throw 'AD domain partition not found.' }
     $Context.NamingContext = [string]$root[0].defaultNamingContext
+    # The SID and the DNS name of the domain are recorded in what this run writes; a domain that cannot be read leaves them out (a read-only best effort).
+    $Context.DomainSid = ''; $Context.DomainDnsRoot = ''
+    try {
+        $domainInfo = ActiveDirectory\Get-ADDomain -Server $server -ErrorAction Stop
+        $Context.DomainSid = [string](Get-PraValue $domainInfo 'DomainSID' ''); $Context.DomainDnsRoot = [string](Get-PraValue $domainInfo 'DNSRoot' '')
+    }
+    catch { Write-PraLog -Context $Context -Level Detail -Message ('The SID and the DNS name of the domain could not be read: ' + $_.Exception.Message) }
     Write-PraItem -Context $Context -Status Ok -Icon Directory -Text ("{0} {1} {2} {1} account {3}" -f $server, [char]0x00B7, $Context.NamingContext, [Security.Principal.WindowsIdentity]::GetCurrent().Name)
     if ($ValidateScope -and $Context.Config.Scope.SearchBase) {
         $base = [string]$Context.Config.Scope.SearchBase
         Assert-PraDomain $Context $base
-        $null = Invoke-PraRead $Context 'Get-ADObject/SearchBase' $base { Get-ADObject -Identity $base -Server $server -ErrorAction Stop }
+        $null = Invoke-PraRead $Context 'Get-ADObject/SearchBase' $base { ActiveDirectory\Get-ADObject -Identity $base -Server $server -ErrorAction Stop }
     }
 }
 
+function Test-PraServerInDomain {
+    <# Whether a host name is a domain controller of the domain of this machine, asked of that domain (never of the host itself): Yes, No or Unknown (no module, no domain, the domain did not answer). Read only. #>
+    [CmdletBinding()]
+    param([hashtable]$Context, [Parameter(Mandatory)][string]$Server)
+    try {
+        Import-Module ActiveDirectory -ErrorAction Stop -Verbose:$false -WarningAction SilentlyContinue
+        $domain = ActiveDirectory\Get-ADDomain -ErrorAction Stop
+        $root = [string](Get-PraValue $domain 'DNSRoot' '')
+        if (-not $root) { return 'Unknown' }
+        try { $null = ActiveDirectory\Get-ADDomainController -Identity $Server -Server $root -ErrorAction Stop; return 'Yes' }
+        catch {
+            $names = @($_.Exception.GetType().Name, [string]$_.FullyQualifiedErrorId)
+            if (@($names | Where-Object { $_ -match 'IdentityNotFound' }).Count) { return 'No' }
+            return 'Unknown'
+        }
+    }
+    catch { if ($null -ne $Context) { Write-PraLog -Context $Context -Level Detail -Message ('The domain of this machine could not be asked about the domain controller named by a batch: ' + $_.Exception.Message) }; return 'Unknown' }
+}
+
+function Get-PraBatchServerFinding {
+    <#
+    .SYNOPSIS
+        What to say about the domain controller a batch names, before this run connects to it with the operator's rights: its shape (a host name), and whether it is a domain controller of the domain (-InDomain Yes, No or Unknown). Pure.
+    .OUTPUTS
+        Use (the name is a host name), Findings (lines for the operator).
+    #>
+    [CmdletBinding()]
+    param([AllowEmptyString()][string]$Server = '', [ValidateSet('Yes', 'No', 'Unknown')][string]$InDomain = 'Unknown')
+    $lines = New-Object 'Collections.Generic.List[string]'
+    $use = $false
+    if ($Server) {
+        if ($Server -notmatch '\A[A-Za-z0-9.-]{1,255}\z') { $lines.Add(('The batch names a domain controller whose name is not a host name ({0}): this run does not connect to it, and chooses a domain controller itself. Set DomainController in the configuration file to the domain controller to use; it wins over the name in a batch.' -f (ConvertTo-PraSafeText $Server))) }
+        else {
+            if (Test-PraOrdinalEqual $InDomain 'No') { $lines.Add(('The batch names the domain controller {0}, and the domain of this machine says that it is not one of its domain controllers: this run does not connect to it, and chooses a domain controller itself. Set DomainController in the configuration file to the domain controller you trust (it wins over the name in a batch).' -f (ConvertTo-PraSafeText $Server))) }
+            else { $use = $true }
+        }
+    }
+    return [pscustomobject][ordered]@{ Use = $use; Findings = [string[]]$lines.ToArray() }
+}
+function Test-PraBatchOrigin {
+    <#
+    .SYNOPSIS
+        What a batch says about the places it will act on, compared with the configuration and the domain of this run. Read only; nothing is refused here.
+    .DESCRIPTION
+        The licence group and the retention tag of a Finalize or a Recover come from the stored batch, not from the configuration. This compares them: the licence group
+        (by DN) and the retention tag (attribute and value) of the records with the configuration, and the tenant and domain the batch records with the ones this run knows. A batch written by an older version records no tenant and no domain: nothing is compared for them.
+        -IdentityOnly: only the tenant and the domain (the phases that do not use the licence group, the tag or the domain controller of the batch).
+    .OUTPUTS
+        ConfigMatch and Identity (lines for the operator), Groups (what the batch will use, for the confirmation question).
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context, [Parameter(Mandatory)]$Source, [switch]$IdentityOnly, [switch]$ResolveGroups, [string]$ConfiguredGroupGuid = '', [scriptblock]$GroupDnOfGuid)
+    $config = $Context.Config
+    $identity = @(Get-PraIdentityDifference -Recorded $Source.Data -Current (Get-PraRunIdentity -Context $Context) -What 'batch')
+    if ($IdentityOnly) { return [pscustomobject][ordered]@{ ConfigMatch = [string[]]@(); Identity = [string[]]$identity; Groups = [string[]]@() } }
+    $records = @(Get-PraList $Source.Data 'Records')
+    $match = New-Object 'Collections.Generic.List[string]'
+    $normalise = { param([string]$Dn) [regex]::Replace($Dn.Trim(), '\s*,\s*', ',') }
+    $configGroup = if ([bool](Get-PraValue $config.Licensing 'Enabled' $false)) { [string](Get-PraValue $config.Licensing 'GroupDN' '') } else { '' }
+    # The action works on the group by its GUID: the configured group is resolved once and compared by GUID, and a record whose DN no longer belongs to its GUID is said.
+    if ($ResolveGroups -and $configGroup) {
+        try { $ConfiguredGroupGuid = ([guid](Get-PraGroup $Context $configGroup -WithoutMembers).ObjectGUID).ToString() } catch { $ConfiguredGroupGuid = '' }
+    }
+    if ($ResolveGroups -and $null -eq $GroupDnOfGuid) { $GroupDnOfGuid = { param([string]$Guid) try { [string](Get-PraGroup $Context $Guid -WithoutMembers).DistinguishedName } catch { '' } }.GetNewClosure() }
+    $groups = New-Object 'Collections.Generic.List[string]'
+    $seenGroups = New-Object 'Collections.Generic.HashSet[string]' -ArgumentList ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($record in $records) {
+        $licensing = Get-PraValue $record 'Licensing' $null
+        if (-not [bool](Get-PraValue $licensing 'Enabled' $false)) { continue }
+        $groupDn = [string](Get-PraValue $licensing 'GroupDN' ''); $groupGuid = [string](Get-PraValue $licensing 'GroupGuid' '')
+        if (-not $seenGroups.Add($groupGuid + '|' + (& $normalise $groupDn))) { continue }
+        if ($groupDn) { $groups.Add($groupDn) }
+        $shown = ConvertTo-PraSafeText $groupDn
+        $read = "Get-ADGroup -Identity '{0}' | Format-List Name,DistinguishedName,ObjectGUID" -f $groupDn.Replace("'", "''")
+        if ($groupGuid -and $null -ne $GroupDnOfGuid) {
+            $currentDn = [string](& $GroupDnOfGuid $groupGuid)
+            if ($currentDn -and -not (Test-PraOrdinalIgnoreCaseEqual (& $normalise $currentDn) (& $normalise $groupDn))) { $match.Add(('The batch names the licence group {0} with the GUID {1}, and the group with that GUID is now {2}: the action works on the GUID. Read the group with: Get-ADGroup -Identity ''{1}''. If it is not the group of your licences, stop here.' -f $shown, $groupGuid, (ConvertTo-PraSafeText $currentDn))) }
+        }
+        if (-not $configGroup) { $match.Add(('The batch changes the membership of the licence group {0}, and the configuration of this server names no licence group (Licensing.Enabled is off or Licensing.GroupDN is empty). Read the group with: {1}. If it is not the group of your licences, stop here.' -f $shown, $read)) }
+        elseif ($groupGuid -and $ConfiguredGroupGuid) {
+            if (-not (Test-PraOrdinalIgnoreCaseEqual $groupGuid $ConfiguredGroupGuid)) { $match.Add(('The batch changes the membership of the licence group {0} (GUID {1}), and Licensing.GroupDN of this configuration, {2}, is the group with the GUID {3}. Read the group with: {4}. If it is not the group of your licences, stop here.' -f $shown, $groupGuid, (ConvertTo-PraSafeText $configGroup), $ConfiguredGroupGuid, $read)) }
+        }
+        elseif (-not (Test-PraOrdinalIgnoreCaseEqual (& $normalise $groupDn) (& $normalise $configGroup))) { $match.Add(('The batch changes the membership of the licence group {0}, and Licensing.GroupDN of this configuration is {1}. Read the group with: {2}. If it is not the group of your licences, stop here.' -f $shown, (ConvertTo-PraSafeText $configGroup), $read)) }
+    }    $tagConfigured = [bool](Get-PraValue $config.Retention 'Enabled' $false) -and [bool](Get-PraValue (Get-PraValue $config.Retention 'Tag' @{}) 'Enabled' $false)
+    $tagAttribute = if ($tagConfigured) { [string]$config.Retention.Tag.Attribute } else { '' }
+    $tagValue = if ($tagConfigured) { [string]$config.Retention.Tag.Value } else { '' }
+    $tagSeen = New-Object 'Collections.Generic.HashSet[string]' -ArgumentList ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($record in $records) {
+        $retention = Get-PraValue $record 'Retention' $null
+        if (-not [bool](Get-PraValue $retention 'Enabled' $false)) { continue }
+        $attribute = [string](Get-PraValue $retention 'Attribute' ''); $value = [string](Get-PraValue $retention 'Value' '')
+        if (-not $tagSeen.Add($attribute + '=' + $value)) { continue }
+        if (-not $tagConfigured) { $match.Add(('The batch writes the retention tag {0} = {1}, and the configuration of this server has no retention tag (Retention.Enabled or Retention.Tag.Enabled is off). Check Retention.Tag in the configuration file.' -f (ConvertTo-PraSafeText $attribute), (ConvertTo-PraSafeText $value))) }
+        elseif (-not (Test-PraOrdinalIgnoreCaseEqual $attribute $tagAttribute) -or -not (Test-PraOrdinalIgnoreCaseEqual $value $tagValue)) {
+            $match.Add(('The batch writes the retention tag {0} = {1}, and Retention.Tag of this configuration is {2} = {3}. Check Retention.Tag.Attribute and Retention.Tag.Value in the configuration file against the Convert batch.' -f (ConvertTo-PraSafeText $attribute), (ConvertTo-PraSafeText $value), (ConvertTo-PraSafeText $tagAttribute), (ConvertTo-PraSafeText $tagValue)))
+        }
+    }
+    return [pscustomobject][ordered]@{ ConfigMatch = [string[]]$match.ToArray(); Identity = [string[]]$identity; Groups = [string[]]$groups.ToArray() }
+}
 function Assert-PraDomain {
     <# The object belongs to the domain of the fixed domain controller (no implicit DC change). #>
     [CmdletBinding()]
@@ -556,9 +925,9 @@ function Get-PraUser {
     if ($Identity -match '@' -and $Identity -notmatch '^(CN|OU|DC)=') {
         # -Identity does not search the UPN: use an exact, escaped LDAP filter.
         $filter = '(userPrincipalName=' + (ConvertTo-PraLdapValue $Identity) + ')'
-        $users = @(Invoke-PraRead $Context 'Get-ADUser/UPN' $Identity { Get-ADUser -LDAPFilter $filter -Properties $properties -Server $server -ErrorAction Stop })
+        $users = @(Invoke-PraRead $Context 'Get-ADUser/UPN' $Identity { ActiveDirectory\Get-ADUser -LDAPFilter $filter -Properties $properties -Server $server -ErrorAction Stop })
     }
-    else { $users = @(Invoke-PraRead $Context 'Get-ADUser/Identity' $Identity { Get-ADUser -Identity $Identity -Properties $properties -Server $server -ErrorAction Stop }) }
+    else { $users = @(Invoke-PraRead $Context 'Get-ADUser/Identity' $Identity { ActiveDirectory\Get-ADUser -Identity $Identity -Properties $properties -Server $server -ErrorAction Stop }) }
     if ($users.Count -ne 1) { throw "AD object '$Identity' not found or not unique: $($users.Count) result(s) on $server." }
     $user = $users[0]
     $guid = [guid](Get-PraValue $user 'ObjectGUID' ([guid]::Empty))
@@ -583,7 +952,7 @@ function Get-PraGroup {
     $server = $Context.Server
     $parameters = @{ Identity=$Identity; Server=$server; ErrorAction='Stop' }
     if (-not $WithoutMembers) { $parameters.Properties = @('member') }
-    $groups = @(Invoke-PraRead $Context 'Get-ADGroup' $Identity { Get-ADGroup @parameters })
+    $groups = @(Invoke-PraRead $Context 'Get-ADGroup' $Identity { ActiveDirectory\Get-ADGroup @parameters })
     if ($groups.Count -ne 1) { throw "Group not found or not unique: $Identity" }
     Assert-PraDomain $Context ([string]$groups[0].DistinguishedName)
     if ([guid]$groups[0].ObjectGUID -eq [guid]::Empty) { throw "Group without GUID: $Identity" }
@@ -601,7 +970,7 @@ function Resolve-PraGroup {
     $server = $Context.Server
     $escaped = ConvertTo-PraLdapValue $text
     $filter = if ($text -match '^(CN|OU|DC)=') { "(&(objectCategory=group)(distinguishedName=$escaped))" } else { "(&(objectCategory=group)(|(sAMAccountName=$escaped)(cn=$escaped)))" }
-    $groups = @(Invoke-PraRead $Context 'Get-ADGroup/Name' $text { Get-ADGroup -LDAPFilter $filter -Properties 'member' -Server $server -ErrorAction Stop })
+    $groups = @(Invoke-PraRead $Context 'Get-ADGroup/Name' $text { ActiveDirectory\Get-ADGroup -LDAPFilter $filter -Properties 'member' -Server $server -ErrorAction Stop })
     if (-not $groups.Count) { throw ("The group '{0}' was not found in Active Directory (checked on {1}). Give its name (sAMAccountName or CN) or its distinguished name." -f $text, $server) }
     if ($groups.Count -gt 1) {
         $listed = @($groups | Select-Object -First 5 | ForEach-Object { [string]$_.DistinguishedName })
@@ -620,6 +989,22 @@ function Resolve-PraGroup {
     Assert-PraDomain $Context ([string]$groups[0].DistinguishedName)
     if ([guid]$groups[0].ObjectGUID -eq [guid]::Empty) { throw "Group without GUID: $text" }
     return $groups[0]
+}
+
+function Write-PraUnreadableFile {
+    <#
+    .SYNOPSIS
+        When a search of the backup folder cannot read a file because it is protected and this run has not its key, says so once per file (the file is left out of the search). Returns $true for such an error, $false for any other.
+    #>
+    [CmdletBinding()]
+    param([hashtable]$Context, [Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)]$ErrorRecord)
+    if (-not ([string]$ErrorRecord.FullyQualifiedErrorId).StartsWith('PraProtected', [StringComparison]::Ordinal)) { return $false }
+    if ($null -eq $Context) { return $true }
+    if (-not $Context.ContainsKey('UnreadableFiles') -or $null -eq $Context['UnreadableFiles']) { $Context['UnreadableFiles'] = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase) }
+    if ($Context['UnreadableFiles'].Add($Path)) {
+        Write-PraItem -Context $Context -Status Warn -Text ('The file {0} is not readable with the current key: it is left out of the search for the batch of an object, so a batch may be missed. Give this run the key that protects it (Storage.KeyFile, the certificate with its private key, or -ProtectPassphrase) and run again. Detail: {1}' -f (ConvertTo-PraSafeText ([IO.Path]::GetFileName($Path))), (ConvertTo-PraSafeText ([string]$ErrorRecord.Exception.Message)))
+    }
+    return $true
 }
 
 function Find-PraConvertedBatch {
@@ -659,10 +1044,10 @@ function Find-PraConvertedBatches {
         $rolledBack = New-Object 'Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
         foreach ($folder in @(Get-ChildItem -LiteralPath $root -Directory -Recurse -ErrorAction Stop | Where-Object { $_.Name -match '^(Batch|Finalize)-[0-9a-f]{32}\z' })) {
             foreach ($stateFile in @(Get-ChildItem -LiteralPath $folder.FullName -File -Filter 'State-*.json' -ErrorAction Stop)) {
-                try { $state = Get-Content -LiteralPath $stateFile.FullName -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-PraJson } catch { continue }
+                try { $state = Read-PraFileText -Path $stateFile.FullName | ConvertFrom-PraJson } catch { $null = Write-PraUnreadableFile -Context $Context -Path $stateFile.FullName -ErrorRecord $_; continue }
                 $stateEnvironment = [string](Get-PraValue $state 'Environment' '')
                 if ($stateEnvironment -and -not (Test-PraOrdinalIgnoreCaseEqual $stateEnvironment $environment)) { continue }
-                $operation = [string](Get-PraValue $state 'Operation' '')
+                $operation =[string](Get-PraValue $state 'Operation' '')
                 $isRecover = Test-PraOrdinalEqual $operation 'Recover'
                 $isConvert = (Test-PraOrdinalEqual $operation 'Convert') -and $folder.Name.StartsWith('Batch-', [StringComparison]::OrdinalIgnoreCase)
                 if (-not $isRecover -and -not $isConvert) { continue }
@@ -700,9 +1085,9 @@ function Find-PraConvertedBatches {
                     if (-not $convertFiles.ContainsKey($file.FullName)) {
                         $index = $null
                         try {
-                            $data = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-PraJson
+                            $data = Read-PraFileText -Path $file.FullName | ConvertFrom-PraJson
                             if (Test-PraOrdinalEqual ([string](Get-PraValue $data 'Operation' '')) 'Convert') { $index = New-PraRecordIndex -Record (Get-PraValue $data 'Records' @()) }
-                        } catch { $index = $null }
+                        } catch { $null = Write-PraUnreadableFile -Context $Context -Path $file.FullName -ErrorRecord $_; $index = $null }
                         $convertFiles[$file.FullName] = $index
                     }
                     $held = $convertFiles[$file.FullName]
@@ -766,6 +1151,28 @@ function Get-PraJournalTouchedObject {
     return , $set
 }
 
+function Assert-PraJournalChain {
+    <#
+    .SYNOPSIS
+        Reads the chain of a batch journal. A broken chain is one warning that names the lines; with -Require it is a refusal (an exception) instead, before anything is written.
+        A journal without a chain, or a missing journal, is fine.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context, [string]$Path, [switch]$Require)
+    $chain = Test-PraJournalChain -Path $Path
+    if (-not @($chain.Broken).Count) {
+        if (@($chain.Torn).Count) {
+            Write-PraItem -Context $Context -Status Warn -Text ('The journal {0} ends a write that was cut at line {1} (a crash or a power loss while the line was written); the lines after it carry on the chain, so nothing is blocked. If no run was interrupted, compare the journal with the audit logs of Active Directory and Exchange Online.' -f (Split-Path $Path -Leaf), (@($chain.Torn) -join ', '))
+        }
+        return $chain
+    }
+    $shown = (@($chain.Broken | Select-Object -First 10) -join ', ') + $(if (@($chain.Broken).Count -gt 10) { ' and {0} more' -f (@($chain.Broken).Count - 10) } else { '' })
+    $text = 'The chain of the journal {0} is broken at line {1}: a line was edited, cut or removed, or another program wrote into the file. Compare the journal with the audit logs of Active Directory and Exchange Online.' -f (Split-Path $Path -Leaf), $shown
+    if ($Require) { throw ($text + ' Logging.RequireJournalChain is on, so nothing was changed. Set it to $false to go on with a warning instead.') }
+    Write-PraItem -Context $Context -Status Warn -Text ($text + ' The journal is read as it is; Logging.RequireJournalChain = $true makes a Recover stop on a broken chain.')
+    return $chain
+}
+
 function Find-PraRecoverOfBatch {
     <#
     .SYNOPSIS
@@ -787,7 +1194,7 @@ function Find-PraRecoverOfBatch {
             foreach ($stateFile in @(Get-ChildItem -LiteralPath $folder.FullName -File -Filter 'State-*.json' -ErrorAction Stop)) {
                 $id = [regex]::Match($stateFile.Name, '^State-(?<id>[0-9a-fA-F]{32})\.json\z').Groups['id'].Value
                 if ($id) { [void]$withState.Add($id) }
-                try { $state = Get-Content -LiteralPath $stateFile.FullName -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-PraJson } catch { continue }
+                try { $state = Read-PraFileText -Path $stateFile.FullName | ConvertFrom-PraJson } catch { $null = Write-PraUnreadableFile -Context $Context -Path $stateFile.FullName -ErrorRecord $_; continue }
                 if (-not (Test-PraOrdinalEqual ([string](Get-PraValue $state 'Operation' '')) 'Recover')) { continue }
                 $stateEnvironment = [string](Get-PraValue $state 'Environment' '')
                 if ($stateEnvironment -and -not (Test-PraOrdinalIgnoreCaseEqual $stateEnvironment $environment)) { continue }
@@ -803,8 +1210,8 @@ function Find-PraRecoverOfBatch {
             }
             foreach ($backupFile in @(Get-ChildItem -LiteralPath $folder.FullName -File -Filter 'Recover-*.json' -ErrorAction Stop)) {
                 # The head of the file holds the fields that tell the batch (they come before the records).
-                $stream = [IO.File]::Open($backupFile.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
-                try { $buffer = New-Object byte[] 8192; $count = $stream.Read($buffer, 0, $buffer.Length); $head = [Text.Encoding]::UTF8.GetString($buffer, 0, $count) } finally { $stream.Dispose() }
+                try { $head = Read-PraFileHead -Path $backupFile.FullName }
+                catch { if (Write-PraUnreadableFile -Context $Context -Path $backupFile.FullName -ErrorRecord $_) { continue } else { throw } }
                 if ($head -notmatch '"Operation":\s*"Recover"') { continue }
                 $headHash = [regex]::Match($head, '"SourceBackupHash":\s*"(?<h>[0-9a-fA-F]+)"').Groups['h'].Value
                 if (-not (Test-PraOrdinalIgnoreCaseEqual $headHash $SourceHash)) { continue }
@@ -896,7 +1303,7 @@ function Get-PraGroupMember {
     $groupDn = [string]$Group.DistinguishedName
     $filter = '(&(memberOf:1.2.840.113556.1.4.1941:={0})(!(objectClass=group)))' -f (ConvertTo-PraLdapValue $groupDn)
     $members = @(Invoke-PraRead $Context 'Get-ADObject/GroupMembers' $groupDn {
-            Get-ADObject -LDAPFilter $filter -Properties @('objectClass', 'sAMAccountName', 'name') -Server $server -ErrorAction Stop })
+            ActiveDirectory\Get-ADObject -LDAPFilter $filter -Properties @('objectClass', 'sAMAccountName', 'name') -Server $server -ErrorAction Stop })
     return @($members | Where-Object { -not (Test-PraOrdinalIgnoreCaseEqual ([string](Get-PraValue $_ 'objectClass' '')) 'group') })
 }
 
@@ -963,7 +1370,7 @@ function Get-PraTarget {
         $filter = '(&(homeMDB=*)(|' + (($types | ForEach-Object { "(msExchRecipientTypeDetails=$_)" }) -join '') + '))'
         $parameters = @{ LDAPFilter=$filter; Properties=@('homeMDB','msExchRecipientTypeDetails','DisplayName'); Server=$server; ErrorAction='Stop' }
         if ($scope.SearchBase) { $parameters.SearchBase = $scope.SearchBase }
-        foreach ($user in @(Invoke-PraRead $Context 'Get-ADUser/Scope' ([string]$scope.SearchBase) { Get-ADUser @parameters })) { $users.Add($user) }
+        foreach ($user in @(Invoke-PraRead $Context 'Get-ADUser/Scope' ([string]$scope.SearchBase) { ActiveDirectory\Get-ADUser @parameters })) { $users.Add($user) }
     }
     $seen = @{}; $selected = New-Object 'Collections.Generic.List[object]'
     $alreadyRemote = New-Object 'Collections.Generic.List[string]'
@@ -1166,6 +1573,17 @@ function Format-PraShortValue {
     }
 }
 
+function Test-PraPlanChange {
+    <# True when the plan changes something in Active Directory: a managed attribute whose planned value is not the captured one, or a licence group membership that changes. #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)]$Plan)
+    foreach ($name in $Plan.Kinds.Keys) { if (-not (Test-PraStateEqual -Left $Plan.Record.Attributes[$name] -Right $Plan.Desired[$name])) { return $true } }
+    $group = Get-PraValue $Plan.Record 'Licensing' $null
+    if ($null -ne $group -and [bool](Get-PraValue $group 'Enabled' $false) -and -not (Test-PraOrdinalIgnoreCaseEqual ([string](Get-PraValue $group 'WasMember' $false)) ([string](Get-PraValue $group 'DesiredMember' $false)))) { return $true }
+    return $false
+}
+
 function Write-PraAdDelta {
     <#
     .SYNOPSIS
@@ -1284,6 +1702,9 @@ function Write-PraAdDelta {
         if ($null -ne $denied -and (Test-PraOrdinalIgnoreCaseEqual $Stage 'Planned')) {
             $deniedList = @($denied.Entries)
             $grantedList = @($denied.Granted)
+            $denyEntry = '{0}: {1}{2}' -f $record.SamAccountName, ($deniedList -join ', '), $(if ($grantedList.Count) { ' (granted anyway: ' + ($grantedList -join ', ') + ')' } else { '' })
+            if (-not $Context.ContainsKey('_PraDenySeen')) { $Context['_PraDenySeen'] = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase); $Context['DenyReport'] = New-Object 'Collections.Generic.List[string]' }
+            if ($Context['_PraDenySeen'].Add($denyEntry)) { $Context['DenyReport'].Add($denyEntry) }
             Write-PraLog -Context $Context -Level Warning -Message ('{0}: {1} Deny entr{2} on premises ({3}). Exchange Online is given Allow entries only, so {4} not reproduced.{5}' -f
                 $record.SamAccountName, $deniedList.Count, $(if ($deniedList.Count -gt 1) { 'ies' } else { 'y' }), ($deniedList -join '; '), $(if ($deniedList.Count -gt 1) { 'they are' } else { 'it is' }),
                 $(if ($grantedList.Count) { ' Denied here and granted anyway (directly or through a group): {0}. They get access in Exchange Online: remove it there after the conversion if they must stay denied.' -f ($grantedList -join ', ') } else { '' }))
@@ -1452,8 +1873,8 @@ function Test-PraConsistencyGuidSchema {
     if ($Context.ContainsKey('_PraConsistencyGuidSchema')) { return [bool]$Context['_PraConsistencyGuidSchema'] }
     $available = $false
     try {
-        $schema = [string](Get-ADRootDSE -Server $Context.Server -ErrorAction Stop).schemaNamingContext
-        if ($schema) { $available = (@(Get-ADObject -SearchBase $schema -LDAPFilter '(&(objectClass=attributeSchema)(lDAPDisplayName=mS-DS-ConsistencyGuid))' -Server $Context.Server -ErrorAction Stop).Count -eq 1) }
+        $schema = [string](ActiveDirectory\Get-ADRootDSE -Server $Context.Server -ErrorAction Stop).schemaNamingContext
+        if ($schema) { $available = (@(ActiveDirectory\Get-ADObject -SearchBase $schema -LDAPFilter '(&(objectClass=attributeSchema)(lDAPDisplayName=mS-DS-ConsistencyGuid))' -Server $Context.Server -ErrorAction Stop).Count -eq 1) }
         else { $Context['_PraConsistencyGuidSchemaUnreadable'] = $true }
     }
     catch {
@@ -1502,7 +1923,7 @@ function Expand-PraTrustee {
     $upns = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     Write-PraLog -Context $Context -Message ("PERMISSIONS GROUP BEGIN | DC=$($Context.Server) | $($Object.DistinguishedName)") -Level Debug
     # Members are streamed: the whole member list of a large group is never kept in memory.
-    Get-ADGroupMember -Identity $Object.DistinguishedName -Recursive -Server $Context.Server -ErrorAction Stop | ForEach-Object {
+    ActiveDirectory\Get-ADGroupMember -Identity $Object.DistinguishedName -Recursive -Server $Context.Server -ErrorAction Stop | ForEach-Object {
         $member = $_
         if ((Test-PraOrdinalIgnoreCaseEqual $member.objectClass 'user') -and $seen.Add([string]$member.DistinguishedName)) {
             $memberKey = 'user:' + ([string]$member.DistinguishedName).ToLowerInvariant()
@@ -1511,7 +1932,7 @@ function Expand-PraTrustee {
             }
             else {
                 $memberProperties = @('userPrincipalName', 'sAMAccountName') + @(if (Test-PraConsistencyGuidSchema -Context $Context) { 'mS-DS-ConsistencyGuid' })
-                $user = Get-ADUser -Identity $member.DistinguishedName -Properties $memberProperties -Server $Context.Server -ErrorAction Stop
+                $user = ActiveDirectory\Get-ADUser -Identity $member.DistinguishedName -Properties $memberProperties -Server $Context.Server -ErrorAction Stop
                 $memberUpns = @()
                 if (-not (Test-PraOrdinalIn -IgnoreCase $user.SamAccountName $excluded)) {
                     if (-not $user.UserPrincipalName) { throw "Trustee without UPN: $($member.DistinguishedName)" }
@@ -1558,7 +1979,7 @@ function Resolve-PraAclTrustee {
     $Context.CurrentOperation = 'Resolve-PermissionTrustee'; $Context.CurrentIdentity = $sid.Value
     Write-PraLog -Context $Context -Message ("PERMISSIONS TRUSTEE | DC=$($Context.Server) | SID=$($sid.Value)") -Level Debug
     $trusteeProperties = @('objectClass', 'userPrincipalName', 'sAMAccountName') + @(if (Test-PraConsistencyGuidSchema -Context $Context) { 'mS-DS-ConsistencyGuid' })
-    $objects = @(Get-ADObject -Filter "objectSid -eq '$($sid.Value)'" -Properties $trusteeProperties -Server $Context.Server -ErrorAction Stop)
+    $objects = @(ActiveDirectory\Get-ADObject -Filter "objectSid -eq '$($sid.Value)'" -Properties $trusteeProperties -Server $Context.Server -ErrorAction Stop)
     if ($objects.Count -eq 0) {
         if ($null -eq $Unknown) { throw "Permission trustee not found in AD: $($sid.Value)" }
         Write-PraLog -Context $Context -Message ("PERMISSIONS TRUSTEE | SID=$($sid.Value) | not found in AD (deleted account or another domain): ignored") -Level Detail
@@ -1577,9 +1998,23 @@ function Resolve-PraAclTrustee {
         Add-PraPermissionCache -Context $Context -Key $key -Upns @()
         return
     }
+    Write-PraTrusteeRidWarning -Context $Context -Sid $sid -Object $objects[0]
     $result = [string[]]@(Expand-PraTrustee -Context $Context -Object $objects[0])
     Add-PraPermissionCache -Context $Context -Key $key -Upns $result
     return $result
+}
+
+function Write-PraTrusteeRidWarning {
+    <# A trustee that is a built-in account or group of the domain (by RID: 500, 516, 517, 520, 521, 526, 527) that the exclusion list does not name: one warning per account. The plan is unchanged. #>
+    [CmdletBinding()]
+    param([hashtable]$Context, [Security.Principal.SecurityIdentifier]$Sid, $Object)
+    if ($Sid.Value -notmatch '^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-([0-9]+)\z') { return }
+    if (-not (Test-PraOrdinalIn $Matches[1] @('500', '516', '517', '520', '521', '526', '527'))) { return }
+    $name = [string](Get-PraValue $Object 'sAMAccountName' '')
+    if (Test-PraOrdinalIn -IgnoreCase $name @($Context.Config.SharedMailbox.ExcludeTrusteeSamAccountNames)) { return }
+    if (-not $Context.ContainsKey('_PraRidWarned')) { $Context['_PraRidWarned'] = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase) }
+    if (-not $Context['_PraRidWarned'].Add($Sid.Value)) { return }
+    Write-PraLog -Context $Context -Level Warning -Message ("Trustee {0} ({1}) is a built-in account of the domain: it is given access in Exchange Online, because SharedMailbox.ExcludeTrusteeSamAccountNames does not name it. That list holds account names, and the name of a built-in account depends on the language of the domain; add '{0}' to the list if it must not receive access. The plan is unchanged." -f $name, $Sid.Value)
 }
 
 function Get-PraDeniedTrustee {
@@ -1706,7 +2141,7 @@ function Get-PraSharedPermission {
             $attr = [string]$settings.CustomAttribute
             if ($attr -notmatch '^extensionAttribute([1-9]|1[0-5])\z') { throw 'SharedMailbox.CustomAttribute is invalid.' }
             $filters = @(@((Get-PraValue $User 'mailNickname' ''), $User.SamAccountName, (Get-PraValue $User 'DisplayName' '')) | Where-Object { $_ } | Get-PraOrdinalUnique | ForEach-Object { "($attr=$(ConvertTo-PraLdapValue $_))" })
-            $groups = @(Get-ADGroup -LDAPFilter ('(|' + ($filters -join '') + ')') -Server $Context.Server -ErrorAction Stop)
+            $groups = @(ActiveDirectory\Get-ADGroup -LDAPFilter ('(|' + ($filters -join '') + ')') -Server $Context.Server -ErrorAction Stop)
             if ($groups.Count -ne 1) { throw "Permission group not found or not unique for $($User.SamAccountName) ($attr)." }
             foreach ($upn in @(Expand-PraTrustee -Context $Context -Object $groups[0])) { [void]$full.Add($upn); [void]$send.Add($upn) }
         }
@@ -1724,7 +2159,7 @@ function Get-PraSharedPermission {
             else {
                 $Context.CurrentOperation = 'Resolve-PublicDelegate'; $Context.CurrentIdentity = [string]$dn
                 $delegateProperties = @('objectClass', 'userPrincipalName', 'sAMAccountName') + @(if (Test-PraConsistencyGuidSchema -Context $Context) { 'mS-DS-ConsistencyGuid' })
-                $delegate = Get-ADObject -Identity $dn -Properties $delegateProperties -Server $Context.Server -ErrorAction Stop
+                $delegate = ActiveDirectory\Get-ADObject -Identity $dn -Properties $delegateProperties -Server $Context.Server -ErrorAction Stop
                 if (-not (Test-PraOrdinalIn ([string]$delegate.objectClass) @('user', 'group') -IgnoreCase)) {
                     $unknownBehalf.Add(('{0} ({1})' -f $dn, $delegate.objectClass))
                     Write-PraLog -Context $Context -Message ("PERMISSIONS DELEGATE | $dn | $($delegate.objectClass), not a user or a group: ignored") -Level Detail
@@ -1749,6 +2184,194 @@ function Get-PraSharedPermission {
 
 #region 5. Plans -------------------------------------------------------------------------------
 
+
+#region Effective-rights probe -------------------------------------------------------------------
+# A read-only look, made while the plan of an object is built, at what Active Directory is likely to refuse in the Apply. The security descriptor of the object is already in memory (the capture of the plan reads it once);
+# the entries are evaluated against the SIDs of the account that runs the tool and of its groups. It lists: a Deny entry that covers a property the Apply writes, an object protected by AdminSDHolder (adminCount = 1) and an
+# object whose inheritance is blocked and which has no entry that lets this account write a property. It never stops a run and never changes anything. It does not evaluate privileges, the Self and Creator Owner entries,
+# claims, the rights of a delegated property set that the schema does not name, or the entries of the parents of an object (they are in its descriptor only when inherited).
+
+$script:PraRightsUserClass = [guid]'bf967aba-0de6-11d0-a285-00aa003049e2'
+$script:PraRightsWriteMask = 0x20 -bor 0x10000000 -bor 0x40000000
+
+function Get-PraTokenSid {
+    <# The SIDs, as text, of the account that runs the tool and of every group of its token (nested groups included). #>
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param()
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $list = New-Object 'Collections.Generic.List[string]'
+        $list.Add([string]$identity.User.Value)
+        foreach ($group in $identity.Groups) { $list.Add([string]$group.Value) }
+        return [string[]]$list.ToArray()
+    }
+    finally { $identity.Dispose() }
+}
+
+function Get-PraRightsContext {
+    <# What the probe keeps for the run: the SIDs of the account (read once), and the schema identifiers of the attributes (read once, one query). #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context)
+    if (-not $Context.ContainsKey('_PraRights')) {
+        $sids = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        $account = ''
+        try {
+            $tokens = @(Get-PraTokenSid)
+            foreach ($sid in $tokens) { [void]$sids.Add($sid) }
+            if ($tokens.Count) { $account = [string]$tokens[0] }
+        }
+        catch { Write-PraLog -Context $Context -Level Detail -Message ('Rights probe: the groups of the account cannot be read ({0}).' -f $_.Exception.Message) }
+        $Context['_PraRights'] = @{ Sids = $sids; Account = $account; Schema = @{}; SchemaTried = $false; SchemaOk = $false; Groups = @{} }
+    }
+    return $Context['_PraRights']
+}
+
+function Resolve-PraRightsSchema {
+    <# The schema identifier and the property set of the attributes the Apply writes, read once per run with one query. A schema that cannot be read leaves them out (the entries that name one attribute are then not evaluated). #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context, [Parameter(Mandatory)][string[]]$Name)
+    $state = Get-PraRightsContext -Context $Context
+    $missing = @(@($Name) + @('member') | Get-PraOrdinalUnique | Where-Object { -not $state.Schema.ContainsKey($_) })
+    if (-not $missing.Count -or $state.SchemaTried) { return $state }
+    $state.SchemaTried = $true
+    try {
+        $naming = [string](ActiveDirectory\Get-ADRootDSE -Server $Context.Server -ErrorAction Stop).schemaNamingContext
+        if (-not $naming) { throw 'the schema naming context is empty' }
+        $parts = foreach ($attribute in $missing) { '(lDAPDisplayName=' + (ConvertTo-PraLdapValue $attribute) + ')' }
+        $found = @(ActiveDirectory\Get-ADObject -SearchBase $naming -LDAPFilter ('(&(objectClass=attributeSchema)(|' + ($parts -join '') + '))') -Properties 'schemaIDGuid', 'lDAPDisplayName', 'attributeSecurityGUID' -Server $Context.Server -ErrorAction Stop)
+        foreach ($object in $found) {
+            $identifier = Get-PraValue $object 'schemaIDGuid' $null
+            if ($identifier -isnot [byte[]] -or $identifier.Length -ne 16) { continue }
+            $set = Get-PraValue $object 'attributeSecurityGUID' $null
+            $state.Schema[[string](Get-PraValue $object 'lDAPDisplayName' '')] = [pscustomobject]@{ Id = [guid]::new([byte[]]$identifier); SetId = $(if ($set -is [byte[]] -and $set.Length -eq 16) { [guid]::new([byte[]]$set) } else { [guid]::Empty }) }
+        }
+        $state.SchemaOk = $true
+    }
+    catch { Write-PraLog -Context $Context -Level Detail -Message ('Rights probe: the schema cannot be read, only the entries that cover every property are evaluated ({0}).' -f $_.Exception.Message) }
+    return $state
+}
+
+function Test-PraRightsDescriptor {
+    <#
+    .SYNOPSIS
+        Evaluates a security descriptor, in memory, against the SIDs of the account for the write of some properties.
+    .OUTPUTS
+        Denied (texts), MissingAllow (property names, only for a descriptor that blocks inheritance and only when the schema is known) and Protected (inheritance blocked).
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Descriptor, [Parameter(Mandatory)][string[]]$Attribute, [Parameter(Mandatory)]$State, [guid]$ClassId = [guid]::Empty)
+    $result = [pscustomobject][ordered]@{ Denied = [string[]]@(); MissingAllow = [string[]]@(); Protected = $false }
+    $denied = New-Object 'Collections.Generic.List[string]'
+    $rules = @($Descriptor.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    $result.Protected = [bool]$Descriptor.AreAccessRulesProtected
+    $mine = New-Object 'Collections.Generic.List[object]'
+    foreach ($rule in $rules) {
+        if (-not $State.Sids.Contains([string]$rule.IdentityReference.Value)) { continue }
+        if (([int]$rule.PropagationFlags -band 2) -ne 0) { continue }
+        if (([int]$rule.ActiveDirectoryRights -band $script:PraRightsWriteMask) -eq 0) { continue }
+        $inheritedClass = [guid]$rule.InheritedObjectType
+        if ($inheritedClass -ne [guid]::Empty -and $rule.IsInherited -and $ClassId -ne [guid]::Empty -and $inheritedClass -ne [guid]$ClassId) { continue }
+        $mine.Add($rule)
+    }
+    if (-not $mine.Count -and -not $result.Protected) { return $result }
+    $allowed = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $deniedNames = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($name in $Attribute) {
+        $schema = $null
+        if ($State.Schema.ContainsKey($name)) { $schema = $State.Schema[$name] }
+        foreach ($rule in $mine) {
+            $type = [guid]$rule.ObjectType
+            $covers = ($type -eq [guid]::Empty) -or ($null -ne $schema -and ($type -eq [guid]$schema.Id -or ($schema.SetId -ne [guid]::Empty -and $type -eq [guid]$schema.SetId)))
+            if (-not $covers) { continue }
+            $who = if (Test-PraOrdinalIgnoreCaseEqual ([string]$rule.IdentityReference.Value) ([string]$State.Account)) { 'this account' } else { 'a group of this account' }
+            if ($rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Deny) {
+                if ($deniedNames.Add($name)) { $denied.Add(('a Deny entry for *{0} ({1}) covers {2}' -f [string]$rule.IdentityReference.Value, $who, $(if ($type -eq [guid]::Empty) { 'every property, ' + $name + ' included' } else { $name }))) }
+            }
+            else { [void]$allowed.Add($name) }
+        }
+    }
+    $result.Denied = [string[]]$denied.ToArray()
+    if ($result.Protected -and $State.SchemaOk) { $result.MissingAllow = [string[]]@($Attribute | Where-Object { -not $allowed.Contains($_) -and -not $deniedNames.Contains($_) }) }
+    return $result
+}
+
+function Get-PraRightsFinding {
+    <#
+    .SYNOPSIS
+        What is likely to be refused to this account when the Apply writes this object: the findings of the probe, as texts. Read only, never throws, never stops a run.
+    .PARAMETER User
+        The object as the plan read it (with nTSecurityDescriptor and adminCount).
+    .PARAMETER Attribute
+        The properties the Apply writes on it.
+    #>
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param([Parameter(Mandatory)][hashtable]$Context, [Parameter(Mandatory)]$User, [AllowEmptyCollection()][string[]]$Attribute = @(), [string[]]$KnownAttribute = @())
+    $findings = New-Object 'Collections.Generic.List[string]'
+    try {
+        if (-not $Attribute.Count) { return [string[]]@() }
+        $admin = Get-PraValue $User 'adminCount' 0
+        if (($admin -is [int] -or $admin -is [long] -or $admin -is [string]) -and (Test-PraOrdinalEqual ([string]$admin) '1')) { $findings.Add('protected by AdminSDHolder (adminCount = 1): the permissions of the object are reset by SDProp and delegated rights are not inherited, so a delegated account may be refused') }
+        $descriptor = Get-PraValue $User 'nTSecurityDescriptor' $null
+        if ($descriptor -is [Security.AccessControl.ObjectSecurity]) {
+            $state = Resolve-PraRightsSchema -Context $Context -Name (@($Attribute) + @($KnownAttribute))
+            $verdict = Test-PraRightsDescriptor -Descriptor $descriptor -Attribute $Attribute -State $state -ClassId $script:PraRightsUserClass
+            foreach ($text in $verdict.Denied) { $findings.Add($text) }
+            if ($verdict.MissingAllow.Count) { $findings.Add(('inheritance is blocked on this object and none of its entries lets this account write {0}' -f ($verdict.MissingAllow -join ', '))) }
+        }
+    }
+    catch { Write-PraLog -Context $Context -Level Detail -Message ('Rights probe: an object could not be evaluated ({0}).' -f $_.Exception.Message) }
+    return [string[]]$findings.ToArray()
+}
+
+function Get-PraRightsGroupFinding {
+    <# The same probe for the licence group (the property member), read once per run. #>
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param([Parameter(Mandatory)][hashtable]$Context, [Parameter(Mandatory)][string]$GroupGuid)
+    $state = Get-PraRightsContext -Context $Context
+    if ($state.Groups.ContainsKey($GroupGuid)) { return [string[]]$state.Groups[$GroupGuid] }
+    $findings = [string[]]@()
+    try {
+        $group = ActiveDirectory\Get-ADGroup -Identity ([guid]$GroupGuid) -Properties 'nTSecurityDescriptor', 'adminCount' -Server $Context.Server -ErrorAction Stop
+        $findings = [string[]]@(Get-PraRightsFinding -Context $Context -User $group -Attribute @('member'))
+    }
+    catch { Write-PraLog -Context $Context -Level Detail -Message ('Rights probe: the licence group cannot be read ({0}).' -f $_.Exception.Message) }
+    $state.Groups[$GroupGuid] = $findings
+    return $findings
+}
+
+function Write-PraRightsFinding {
+    <# Lists the findings of the plans as warnings (the first ones in the console, all of them in the log), with the object and the reason, and says what to do. Information only. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context, [AllowEmptyCollection()][object[]]$Plans)
+    $flagged = @($Plans | Where-Object { @(Get-PraList $_ 'Rights').Count })
+    $groupFinding = @()
+    $groupGuids = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($plan in $Plans) {
+        $licensing = Get-PraValue (Get-PraValue $plan 'Record' $null) 'Licensing' $null
+        if ($null -ne $licensing -and (Get-PraValue $licensing 'Enabled' $false) -eq $true -and [string](Get-PraValue $licensing 'GroupGuid' '') -and [bool](Get-PraValue $licensing 'WasMember' $false) -ne [bool](Get-PraValue $licensing 'DesiredMember' $false)) { [void]$groupGuids.Add([string]$licensing.GroupGuid) }
+    }
+    foreach ($guid in $groupGuids) {
+        foreach ($text in @(Get-PraRightsGroupFinding -Context $Context -GroupGuid $guid)) { $groupFinding += ('the licence group {0}: {1}' -f $guid, $text) }
+    }
+    if (-not $flagged.Count -and -not $groupFinding.Count) { return }
+    $count = $flagged.Count + $groupFinding.Count
+    $first = if ($flagged.Count) { [string]$flagged[0].Record.DistinguishedName } else { '' }
+    $how = if ($first) { ' To read the entries of an object: dsacls "{0}". Use an account that has the right, or change the entries, before the Apply; this check is information only and never stops the run.' -f $first } else { ' This check is information only and never stops the run.' }
+    Write-PraItem -Context $Context -Status Warn -Icon Directory -Text ('{0} object(s) are likely to be refused by Active Directory when this is applied (read from the security descriptor of each object, nothing is changed).{1}' -f $count, $how)
+    $lines = New-Object 'Collections.Generic.List[string]'
+    foreach ($plan in $flagged) { $lines.Add(('{0} ({1}): {2}' -f [string]$plan.Record.SamAccountName, [string]$plan.Record.ObjectGuid, (@($plan.Rights) -join '; '))) }
+    foreach ($line in $groupFinding) { $lines.Add($line) }
+    $shown = 0
+    foreach ($line in $lines) {
+        $shown++
+        if ($shown -le 10) { Write-PraLog -Context $Context -Level Sub -Message $line } else { Write-PraLog -Context $Context -Level Detail -Message ('Rights probe | ' + $line) }
+    }
+    if ($lines.Count -gt 10) { Write-PraLog -Context $Context -Level Sub -Message ('... and {0} more (all of them are in the log file)' -f ($lines.Count - 10)) }
+}
+#endregion
 function New-PraRow {
     <#
     .SYNOPSIS
@@ -1935,13 +2558,30 @@ function New-PraPlan {
     $Context.CurrentOperation = 'Project-ADSnapshot'; $Context.CurrentIdentity = $record.ObjectGuid
     Write-PraMemoryStage -Context $Context -Stage 'PROJECTION BEGIN' -Identity $record.ObjectGuid -Detail $record.SamAccountName
     $rawSnapshot = ConvertTo-PraRawSnapshot -User $user -CapturedUtc $record.CapturedUtc
+    $writeNames = @(foreach ($name in $kinds.Keys) { if (-not (Test-PraStateEqual $before[$name] $desired[$name])) { [string]$name } })
+    $rights = [string[]]@(if (-not $alreadyRecovered) { Get-PraRightsFinding -Context $Context -User $user -Attribute $writeNames -KnownAttribute @($kinds.Keys) })
+    if ($rights.Count) { $row.Warnings = ([string]$row.Warnings + '; Rights probe: ' + ($rights -join '; ')).Trim(' ', ';') }
     $lightUser = [pscustomobject]@{ ObjectGUID=[guid]$record.ObjectGuid; DistinguishedName=$record.DistinguishedName; uSNChanged=[int64]$record.CapturedUsnChanged }
     Write-PraMemoryStage -Context $Context -Stage 'PROJECTION END' -Identity $record.ObjectGuid -Detail ("attributes=$($rawSnapshot.Attributes.Count) FullAccess=$(@($permissions.FullAccess).Count) SendAs=$(@($permissions.SendAs).Count) SendOnBehalf=$(@($permissions.SendOnBehalf).Count)")
-    return [pscustomobject]@{ User=$lightUser; RawSnapshot=$rawSnapshot; Record=$record; Kinds=$kinds; Desired=$desired; Row=$row; Operation=$plannedOperation; ExpectedUsnChanged=$record.CapturedUsnChanged; Previewed=$false; Drift=$drift }
+    return [pscustomobject]@{ User=$lightUser; RawSnapshot=$rawSnapshot; Record=$record; Kinds=$kinds; Desired=$desired; Row=$row; Operation=$plannedOperation; ExpectedUsnChanged=$record.CapturedUsnChanged; Previewed=$false; Drift=$drift; Rights=[string[]]$rights }
 }
 #endregion
 
 #region 6. Backups and proofs -------------------------------------------------------------------
+
+function Get-PraStoredPermissionShapeWarning {
+    <# What looks wrong in the shared-permission values of a stored record: more than 5000 entries for a right, or an entry that is not a UPN-like text of at most 320 characters. Notes only: the record is never rejected for it. #>
+    [CmdletBinding()]
+    param($Record)
+    $permissions = Get-PraValue $Record 'SharedPermissions' $null
+    if ($null -eq $permissions) { return }
+    foreach ($right in @('FullAccess', 'SendAs', 'SendOnBehalf')) {
+        $values = @(Get-PraList $permissions $right)
+        if ($values.Count -gt 5000) { '{0} holds {1} entries (more than 5000)' -f $right, $values.Count }
+        $odd = @($values | Where-Object { $_ -isnot [string] -or $_.Length -gt 320 -or $_ -notmatch '^[^\s@\x00-\x1f\x7f]+@[^\s@\x00-\x1f\x7f]+\z' })
+        if ($odd.Count) { '{0}: {1} of {2} entries do not look like a UPN (text of at most 320 characters, one @, no space or control character)' -f $right, $odd.Count, $values.Count }
+    }
+}
 
 function Assert-PraStoredRecord {
     <# One record of a backup file is complete and correctly typed (never trusted blindly). #>
@@ -2037,7 +2677,7 @@ function Import-PraBackup {
     }
     $Context.CurrentOperation = 'Read-BackupJson'
     $hashBeforeRead = Get-PraHash -Path $pathResolved
-    $data = Get-Content -LiteralPath $pathResolved -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-PraJson
+    $data = Read-PraFileText -Path $pathResolved | ConvertFrom-PraJson
     if (-not (Test-PraOrdinalIgnoreCaseEqual $data.Environment $Context.Config.Environment)) { throw "Backup of another Environment: '$($data.Environment)' (configuration: '$($Context.Config.Environment)')." }
     $version = Get-PraValue $data 'SchemaVersion' 1
     if ((-not (Test-PraOrdinalIn $version @(1, 2, 3) -IgnoreCase))) { throw "Backup schema not supported: $version" }
@@ -2047,11 +2687,16 @@ function Import-PraBackup {
     $records = @($data.Records)
     if (-not $records.Count -or $null -eq $records[0]) { throw 'Backup without any record.' }
     $seen = @{}
+    $shapeNotes = New-Object 'Collections.Generic.List[string]'
     foreach ($record in $records) {
         Assert-PraStoredRecord $record -Legacy:($version -eq 1)
         if ($version -ge 2) { Assert-PraStoredRecord $record -Planned }
         $key = ([guid]$record.ObjectGuid).ToString()
         if ($seen.ContainsKey($key)) { throw "Same GUID twice in the backup: $key" }; $seen[$key] = $true
+        foreach ($note in @(Get-PraStoredPermissionShapeWarning -Record $record)) { $shapeNotes.Add(('{0}: {1}' -f [string]$record.SamAccountName, $note)) }
+    }
+    if ($shapeNotes.Count) {
+        Write-PraLog -Context $Context -Level Warning -Message ('The backup {0} holds permission values of an unusual shape ({1} note(s)); they are kept and used as they are. First notes: {2}' -f (Split-Path -Leaf $pathResolved), $shapeNotes.Count, (@($shapeNotes | Select-Object -First 3) -join '; '))
     }
     $grant = Get-PraValue $data 'GrantSettings' $null
     if ($null -ne $grant) {
@@ -2157,7 +2802,7 @@ function Save-PraBatch {
     $snapshots = @($Plans | ForEach-Object { $_.RawSnapshot })
     $Context.CurrentOperation = 'Write-RawCapture'
     Write-PraMemoryStage -Context $Context -Stage 'RAW WRITE BEGIN' -Detail ("objects=$($snapshots.Count) file=$rawPath")
-    Write-PraRawCapture -Context $Context -LiteralPath $rawPath -Snapshots $snapshots
+    Write-PraRawCapture -Context $Context -LiteralPath $rawPath -Snapshots $snapshots -Protection (Get-PraProtection)
     Write-PraMemoryStage -Context $Context -Stage 'RAW WRITE END' -Detail ("bytes=$((Get-Item -LiteralPath $rawPath -ErrorAction Stop).Length)")
     $data = [ordered]@{
         SchemaVersion=3; RawFormat='PraDataOnlyClixml-v1'; Operation=$Operation; RunId=$Context.RunId; BatchId=$id; Environment=$Context.Config.Environment
@@ -2165,10 +2810,12 @@ function Save-PraBatch {
         RawFile=[IO.Path]::GetFileName($rawPath); RawHash=(Get-PraHash $rawPath)
         SourceBackupHash=$Context.SourceBackupHash; Records=@($Plans | ForEach-Object { $_.Record })
     }
+    $runIdentity = Get-PraRunIdentity -Context $Context
+    foreach ($identityKey in @($runIdentity.Keys)) { $data[[string]$identityKey] = [string]$runIdentity[$identityKey] }
     if ((Test-PraOrdinalEqual $Operation 'Convert')) { $data['GrantSettings'] = Get-PraGrantSettingSnapshot -Context $Context }
     $Context.CurrentOperation = 'Write-BackupJson'
     $json = $data | ConvertTo-Json -Depth 30
-    Write-PraImmutableFile $path $json
+    Write-PraImmutableFile $path $json -Protect
     $json = $null
     Write-PraImmutableFile ($path + '.sha256') (Get-PraHash $path)
     $Context.CurrentOperation = 'Validate-BackupAgainstPlan'
@@ -2182,6 +2829,7 @@ function Save-PraBatch {
     }
     $Context.BackupFiles.Add($path)
     $Context.ChangesStarted = $true
+    $Context.CreatedBatchId = $id.Substring(0, 8)
     if ((Test-PraOrdinalIn $Operation @('Convert', 'Recover'))) { $Context.BatchId = $id.Substring(0, 8) }
     $Context.JournalPath = Join-Path $directory ('Journal-' + $id + '.jsonl')
     Write-PraImmutableFile $Context.JournalPath ''
@@ -2279,6 +2927,7 @@ function Invoke-PraAdPreview {
         Write-PraAdDelta -Context $Context -Plan $plan -Stage Planned
         $plan.Previewed = $true
     }
+    Write-PraRightsFinding -Context $Context -Plans $Plans
 }
 
 function Add-PraPlanRow {
@@ -2345,14 +2994,14 @@ function Invoke-PraAdBatch {
                 if ($changed) {
                     $parameters = @{ Identity=[guid]$plan.Record.ObjectGuid; Server=$Context.Server; ErrorAction='Stop'; Confirm=$false }
                     if ($replace.Count) { $parameters.Replace = $replace }; if ($clear.Count) { $parameters.Clear = $clear.ToArray() }
-                    Invoke-PraAdWrite $Context $receipt $plan 'Set-ADUser' { Set-ADUser @parameters }
+                    Invoke-PraAdWrite $Context $receipt $plan 'Set-ADUser' { ActiveDirectory\Set-ADUser @parameters }
                     Assert-PraCurrentState $Context $plan $plan.Desired $groupState.WasMember -AcceptNewVersion
                     Write-PraJournal $Context $plan.Record.ObjectGuid 'Set-ADUser' 'Verified'
                 }
                 if ($groupState.Enabled -and (-not (Test-PraOrdinalIgnoreCaseEqual $groupState.WasMember $groupState.DesiredMember))) {
                     $parameters = @{ Identity=[guid]$groupState.GroupGuid; Members=[guid]$plan.Record.ObjectGuid; Server=$Context.Server; ErrorAction='Stop'; Confirm=$false }
-                    if ($groupState.DesiredMember) { Invoke-PraAdWrite $Context $receipt $plan 'Add-ADGroupMember' { Add-ADGroupMember @parameters }; $plan.Row.GroupAction = 'Added' }
-                    else { Invoke-PraAdWrite $Context $receipt $plan 'Remove-ADGroupMember' { Remove-ADGroupMember @parameters }; $plan.Row.GroupAction = 'Removed' }
+                    if ($groupState.DesiredMember) { Invoke-PraAdWrite $Context $receipt $plan 'Add-ADGroupMember' { ActiveDirectory\Add-ADGroupMember @parameters }; $plan.Row.GroupAction = 'Added' }
+                    else { Invoke-PraAdWrite $Context $receipt $plan 'Remove-ADGroupMember' { ActiveDirectory\Remove-ADGroupMember @parameters }; $plan.Row.GroupAction = 'Removed' }
                     $changed = $true
                 }
                 else { $plan.Row.GroupAction = if ($groupState.Enabled) { 'Preserved' } else { 'N/A' } }
@@ -2381,8 +3030,10 @@ function Invoke-PraAdBatch {
             CreatedUtc=[DateTime]::UtcNow.ToString('o')
             Records=@($Plans | ForEach-Object { [ordered]@{ ObjectGuid=$_.Record.ObjectGuid; Operation=$_.Operation; ADVerified=$true; VerifiedUsnChanged=$_.ExpectedUsnChanged } })
         }
+        $runIdentity = Get-PraRunIdentity -Context $Context
+        foreach ($identityKey in @($runIdentity.Keys)) { $state[[string]$identityKey] = [string]$runIdentity[$identityKey] }
         $statePath = Join-Path (Split-Path $receipt.Path -Parent) ('State-' + $receipt.Data.BatchId + '.json')
-        Write-PraImmutableFile $statePath ($state | ConvertTo-Json -Depth 12)
+        Write-PraImmutableFile $statePath ($state | ConvertTo-Json -Depth 12) -Protect
         Write-PraImmutableFile ($statePath + '.sha256') (Get-PraHash $statePath)
         $Context.StateFiles.Add($statePath)
         $receipt | Add-Member -NotePropertyName StatePath -NotePropertyValue $statePath
@@ -2464,10 +3115,12 @@ function Save-PraPartialProof {
         BackupFile=[IO.Path]::GetFileName($Receipt.Path); BackupHash=$Receipt.Hash; SourceBackupHash=$Context.SourceBackupHash
         CreatedUtc=[DateTime]::UtcNow.ToString('o')
     }
+    $runIdentity = Get-PraRunIdentity -Context $Context
+    foreach ($identityKey in @($runIdentity.Keys)) { $state[[string]$identityKey] = [string]$runIdentity[$identityKey] }
     if (-not $complete) { $state['Partial'] = $true; $state['PlannedCount'] = $Plans.Count }
     $state['Records'] = @($verified | ForEach-Object { [ordered]@{ ObjectGuid=$_.Record.ObjectGuid; Operation=$_.Operation; ADVerified=$true; VerifiedUsnChanged=$_.ExpectedUsnChanged } })
     $statePath = Join-Path (Split-Path $Receipt.Path -Parent) ('State-' + $Receipt.Data.BatchId + '.json')
-    Write-PraImmutableFile $statePath ($state | ConvertTo-Json -Depth 12)
+    Write-PraImmutableFile $statePath ($state | ConvertTo-Json -Depth 12) -Protect
     Write-PraImmutableFile ($statePath + '.sha256') (Get-PraHash $statePath)
     $Context.StateFiles.Add($statePath)
     $Receipt | Add-Member -NotePropertyName StatePath -NotePropertyValue $statePath -Force
@@ -2482,6 +3135,15 @@ function Save-PraPartialProof {
     Write-PraLog -Context $Context -Message ('{0} AD PROOF | {1} of {2} object(s) | {3}' -f $(if ($complete) { 'STOPPED BATCH' } else { 'PARTIAL' }), $verified.Count, $Plans.Count, $statePath) -Level Detail
 }
 
+function Get-PraProofMismatchText {
+    <# The refusal of a proof that does not match its backup: the reason, then what to do. A run that reads a transfer package says to copy the package again and compare its fingerprint; any other run says to restore the batch folder from a copy that can be trusted. #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([hashtable]$Context, [Parameter(Mandatory)][string]$Reason)
+    if ($null -ne $Context -and [bool](Get-PraValue $Context 'ReadsPackage' $false)) { return ($Reason + ' Do not use these files: copy the transfer package again from the server that wrote it and compare its fingerprint with the one that server printed (-ExpectedFingerprint).') }
+    return ($Reason + ' Do not use these files: restore the batch folder from a copy that you trust.')
+}
+
 function Import-PraProof {
     <#
     .SYNOPSIS
@@ -2493,13 +3155,13 @@ function Import-PraProof {
     #>
     [CmdletBinding()]
     param([hashtable]$Context, [string]$Path, $Source, [string]$Operation)
-    $data = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-PraJson
+    $data = Read-PraFileText -Path $Path | ConvertFrom-PraJson
     $hash = Get-PraHash $Path
     if (-not (Test-PraOrdinalIgnoreCaseEqual (Get-Content -LiteralPath ($Path + '.sha256') -Raw -ErrorAction Stop).Trim() $hash)) { throw 'AD proof (State file): SHA-256 mismatch.' }
     if ($data.SchemaVersion -ne 2 -or -not (Test-PraOrdinalEqual $data.Kind 'ADVerified') -or -not (Test-PraOrdinalIgnoreCaseEqual $data.Environment $Context.Config.Environment) -or -not (Test-PraOrdinalEqual $data.Operation $Operation)) { throw "AD proof (State file) does not match: operation $($data.Operation) instead of $Operation, or another Environment." }
     if (-not (Test-PraOrdinalEqual ([IO.Path]::GetFileName($data.BackupFile)) $data.BackupFile)) { throw 'AD proof: invalid backup path.' }
     $receipt = Import-PraBackup $Context (Join-Path (Split-Path $Path -Parent) $data.BackupFile)
-    if (-not (Test-PraOrdinalIgnoreCaseEqual $receipt.Hash $data.BackupHash) -or -not (Test-PraOrdinalEqual $receipt.Data.Operation $Operation) -or -not (Test-PraOrdinalEqual $receipt.Data.RunId $data.RunId) -or -not (Test-PraOrdinalIgnoreCaseEqual $receipt.Data.SourceBackupHash $data.SourceBackupHash)) { throw 'AD proof does not match its backup, operation or source.' }
+    if (-not (Test-PraOrdinalIgnoreCaseEqual $receipt.Hash $data.BackupHash) -or -not (Test-PraOrdinalEqual $receipt.Data.Operation $Operation) -or -not (Test-PraOrdinalEqual $receipt.Data.RunId $data.RunId) -or -not (Test-PraOrdinalIgnoreCaseEqual $receipt.Data.SourceBackupHash $data.SourceBackupHash)) { throw (Get-PraProofMismatchText -Context $Context -Reason 'The AD proof does not match its backup: the backup was changed or does not belong to this proof.') }
     $partialField = Get-PraValue $data 'Partial' $false
     if ($partialField -isnot [bool]) { throw 'AD proof: invalid Partial marker.' }
     $planned = @($receipt.Data.Records).Count
@@ -2510,7 +3172,7 @@ function Import-PraProof {
     }
     elseif (@($data.Records).Count -ne $planned) { throw 'AD proof incomplete compared with its backup.' }
     $expectedSource = if ((Test-PraOrdinalIgnoreCaseEqual $Operation 'Convert')) { $data.BackupHash } else { $data.SourceBackupHash }
-    if (-not (Test-PraOrdinalIgnoreCaseEqual $expectedSource $Source.Hash)) { throw 'AD proof built from another Convert batch.' }
+    if (-not (Test-PraOrdinalIgnoreCaseEqual $expectedSource $Source.Hash)) { throw (Get-PraProofMismatchText -Context $Context -Reason 'The AD proof does not match this Convert backup: the backup was changed after the proof was made, or the proof belongs to another Convert batch.') }
     $seen = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $sourceIndex = Get-PraRecordIndex $Source.Data.Records
     $backupIndex = Get-PraRecordIndex $receipt.Data.Records
@@ -2646,7 +3308,7 @@ function Invoke-PraAdReplication {
     $targets = @(@(Get-PraList $settings 'ReplicationTargets') | Where-Object { $_ } | Get-PraOrdinalUnique -IgnoreCase | Where-Object { -not (Test-PraOrdinalIgnoreCaseEqual $_ $source) })
     if (-not $targets.Count) {
         try {
-            $controllers = @(Invoke-PraRead $Context 'Get-ADDomainController/All' $source { Get-ADDomainController -Filter * -Server $source -ErrorAction Stop })
+            $controllers = @(Invoke-PraRead $Context 'Get-ADDomainController/All' $source { ActiveDirectory\Get-ADDomainController -Filter * -Server $source -ErrorAction Stop })
             $targets = @($controllers | Where-Object { -not [bool](Get-PraValue $_ 'IsReadOnly' $false) } | ForEach-Object { [string](Get-PraValue $_ 'HostName' '') } |
                     Where-Object { $_ -and -not (Test-PraOrdinalIgnoreCaseEqual $_ $source) } | Get-PraOrdinalUnique -IgnoreCase)
         }
@@ -2674,7 +3336,7 @@ function Invoke-PraAdReplication {
             $Context.CurrentOperation = 'Sync-ADObject'; $Context.CurrentIdentity = [string]$plan.Record.ObjectGuid
             try {
                 Write-PraLog -Context $Context -Message ("AD REPLICATE | {0} -> {1} | {2}" -f $source, $destination, $plan.Record.ObjectGuid) -Level Detail
-                Sync-ADObject -Object ([string]$plan.Record.DistinguishedName) -Source $source -Destination $destination -ErrorAction Stop | Out-Null
+                ActiveDirectory\Sync-ADObject -Object ([string]$plan.Record.DistinguishedName) -Source $source -Destination $destination -ErrorAction Stop | Out-Null
             }
             catch {
                 $failed.Add([string]$plan.Record.ObjectGuid)
@@ -2689,7 +3351,7 @@ function Invoke-PraAdReplication {
             $Context.CurrentOperation = 'Sync-ADObject'; $Context.CurrentIdentity = ''
             try {
                 Write-PraLog -Context $Context -Message ("AD REPLICATE | {0} -> {1} | licence group {2}" -f $source, $destination, $groupDn) -Level Detail
-                Sync-ADObject -Object $groupDn -Source $source -Destination $destination -ErrorAction Stop | Out-Null
+                ActiveDirectory\Sync-ADObject -Object $groupDn -Source $source -Destination $destination -ErrorAction Stop | Out-Null
             }
             catch {
                 foreach ($member in @($groupPlans | Where-Object { Test-PraOrdinalIgnoreCaseEqual ([string]$_.Record.Licensing.GroupDN) $groupDn })) { if (-not $failed.Contains([string]$member.Record.ObjectGuid)) { $failed.Add([string]$member.Record.ObjectGuid) } }
@@ -2707,7 +3369,7 @@ function Invoke-PraAdReplication {
                 $match = $false
                 try {
                     $names = @($plan.Kinds.Keys)
-                    $user = @(Get-ADUser -Identity ([guid]$plan.Record.ObjectGuid) -Properties $names -Server $destination -ErrorAction Stop)
+                    $user = @(ActiveDirectory\Get-ADUser -Identity ([guid]$plan.Record.ObjectGuid) -Properties $names -Server $destination -ErrorAction Stop)
                     if ($user.Count -eq 1) {
                         $actual = Get-PraAttributeState $user[0] $plan.Kinds
                         $match = $true
@@ -2716,7 +3378,7 @@ function Invoke-PraAdReplication {
                             $groupKey = [string]$plan.Record.Licensing.GroupGuid
                             $destinationSet = $null
                             if (-not $destinationGroups.TryGetValue($groupKey, [ref]$destinationSet)) {
-                                $group = @(Get-ADGroup -Identity ([guid]$groupKey) -Properties member -Server $destination -ErrorAction Stop)
+                                $group = @(ActiveDirectory\Get-ADGroup -Identity ([guid]$groupKey) -Properties member -Server $destination -ErrorAction Stop)
                                 $destinationSet = $null
                                 if ($group.Count -eq 1) {
                                     $destinationSet = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
@@ -3017,15 +3679,15 @@ function Invoke-PraSync {
 }
 #endregion
 
-Export-ModuleMember -Function ConvertTo-PraLdapValue, Get-PraHash, Write-PraImmutableFile, New-PraPrivateDirectory, Write-PraJournal,
-    Initialize-PraDirectory, Get-PraUser, Resolve-PraGroup, Get-PraGroupMember, Get-PraExpectedX500, Get-PraTarget, Find-PraRecoverOfBatch, Get-PraJournalTouchedObject, New-PraRow, New-PraPlan, Import-PraBackup, Invoke-PraAdPreview, Invoke-PraAdBatch,
-    Import-PraProof, Invoke-PraSync, Test-PraSyncServer, Start-PraSyncProbe, Invoke-PraAdReplication, Assert-PraReceipt, Assert-PraCloudProofObject, Test-PraStateEqual, Assert-PraFollowupState, Initialize-PraPermissionCache
+Export-ModuleMember -Function Test-PraBatchOrigin, Get-PraBatchServerFinding, Test-PraServerInDomain, ConvertTo-PraLdapValue, Get-PraHash, Write-PraImmutableFile, New-PraPrivateDirectory, Write-PraJournal,
+    Initialize-PraDirectory, Get-PraUser, Resolve-PraGroup, Get-PraGroupMember, Get-PraExpectedX500, Get-PraTarget, Find-PraRecoverOfBatch, Get-PraJournalTouchedObject, Assert-PraJournalChain, New-PraRow, New-PraPlan, Import-PraBackup, Invoke-PraAdPreview, Invoke-PraAdBatch,
+    Import-PraProof, Invoke-PraSync, Test-PraSyncServer, Start-PraSyncProbe, Invoke-PraAdReplication, Assert-PraReceipt, Assert-PraCloudProofObject, Test-PraStateEqual, Assert-PraFollowupState, Initialize-PraPermissionCache, Test-PraPlanChange
 
 # SIG # Begin signature block
 # MIImKQYJKoZIhvcNAQcCoIImGjCCJhYCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBpgom0cVRBntOI
-# EkioAbckDMhlCVJGiavNPdTPqX4LBqCCDW8wggZyMIIEWqADAgECAghkM1HTxzif
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCfUlFA5XaYFLS4
+# zxEBVqi3L234kGiGlf+5faBjPV3ZdqCCDW8wggZyMIIEWqADAgECAghkM1HTxzif
 # CDANBgkqhkiG9w0BAQsFADB8MQswCQYDVQQGEwJVUzEOMAwGA1UECAwFVGV4YXMx
 # EDAOBgNVBAcMB0hvdXN0b24xGDAWBgNVBAoMD1NTTCBDb3Jwb3JhdGlvbjExMC8G
 # A1UEAwwoU1NMLmNvbSBSb290IENlcnRpZmljYXRpb24gQXV0aG9yaXR5IFJTQTAe
@@ -3102,23 +3764,23 @@ Export-ModuleMember -Function ConvertTo-PraLdapValue, Get-PraHash, Write-PraImmu
 # A1UEAwwrU1NMLmNvbSBDb2RlIFNpZ25pbmcgSW50ZXJtZWRpYXRlIENBIFJTQSBS
 # MQIQBof4ljXihJpmCqqt2mhAWzANBglghkgBZQMEAgEFAKCBhDAYBgorBgEEAYI3
 # AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEEMBwGCisG
-# AQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBKADjnTZyR
-# PRnkwmu5Xvflmg66mb7Pw67OvlFcKa207DANBgkqhkiG9w0BAQEFAASCAgCQHpKh
-# FfWOWbzhxSdiQqrYcFLROThgz4e5puByIz39UgHYZ0Xvq5kAglVKQ4zXfrevlbDn
-# 6iBKsA4O7XwyFXilUXqedOdPr2vSlyJwHb/SenOq9rlk0LsE2edHAZBfvUlsWpVq
-# 4DeEGWHQVnoownUHHKkhCnsRgA7LXuIGcPDxDZDDwaKGZqQwBn5LGfUqpBiVMhRM
-# dfF/WKqmumKDzlY4LtN9bTj0kLkNUEjsn/MtR0U4RWpohxJgWRCqbd6nP2GpX5/F
-# bOYb3yPEEC5qDpMV5FUW+/c6r7WExrajYEjuiOLj521Scr1V+nMABCAKb4d5aCKt
-# mj0rEgYy8+2/b2ArRSFQHcva3RN6kg/jM9wyPZO++GVAZxlm+tqT4UnD34xbpp2P
-# lPc8qB1o0Mx/Kw6y70+zPDRBZ/T64t5ev1pZUFVtGv25Qb9/8ukRnkUdvHrOAX6D
-# JbEUQhlpTXZFGE/01PEnYSck+yjm1DulEmMi2yRdpDmfaarfDk7D6bOygOLHtdXE
-# jvdyrr3oSWp+6bJf/B2ujvRxXzeXBcKaQdzv9WZ2dWd1MxpzUmvZM48l9pZu2gnr
-# 8v7XyxE+wlkKql+g3USXnuk+7upHrEIVPJkyf6u39bfyk4cUon01e1HSrd6UnC+r
-# ISYWEMrnnUAwKCWZbTcv8LwQP0z4BM4ZQlCZfKGCFM0wghTJBgorBgEEAYI3AwMB
+# AQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBtwBQpp73s
+# WiLU8kD+XZXMQEu/xjAqO9gWn90Lsl5QpDANBgkqhkiG9w0BAQEFAASCAgBYNkCT
+# aN/9yp1fMMQJVg2oT3xQFqvGBsw+gPmKio6UuLtkR9CGazoV9BITJ17rBDAKDyR3
+# kN6FiI1mGGieiuJyPvYp/y8QVWz4ZXdcqnluG1QkCJgBemmbeKcrQ2zxquW42gXa
+# 3I+Shf4LjsBY+ohpF6lYz2w4Ks/ar5laq+PYGrraBWxg+T9ZFArhn/K9cTfuTPVj
+# k9BIoL+HgHOQXD85Z6xZHwfMdJbamVDy+PAS0k6c7i4Lh4/NEsqMHdNbDDj1t3OE
+# XuW75wBiZdTZZ779m1k2CTgW3gMbUHKDO4tm9SxYFa9arIJZeFtHPt2SyBA8WLls
+# k01vKfkgRUq8ZLJWMZmLus6vpGqWhFSrX9JoIgKo4E+2lA17l+DMwftpsbvjZgAF
+# /a5+54fVyosUWj7hEkOHNGwxNbPsVtDNWfZ+v5Z8Awx56c4941auu0Qhqjamkt4W
+# NclpIIXJsdk4ntHgq12G+BvAp1H6jidkZcBpli5McQ4rUydK7RPy5GCTFiM+2awp
+# TaV1gz97e/fEYJGgsXLxgsOPZ6m+5PJeTUfS5rTEWF7PhC/E4m3wwkxHC2L3EEfx
+# 0kYE7IURHbl1HhUuJUANrfeWPJgz/m6bx+KjRRgR3lhZ/9gQ3nlAY4TeeYGNKlN9
+# 728xmWriFEpTBv2oWN8zCPe9AnpO3o/AfAyc0qGCFM0wghTJBgorBgEEAYI3AwMB
 # MYIUuTCCFLUGCSqGSIb3DQEHAqCCFKYwghSiAgEDMQ0wCwYJYIZIAWUDBAIBMIGJ
 # BgsqhkiG9w0BCRABBKB6BHgwdgIBAQYMKwYBBAGCqTABAwYBMDEwDQYJYIZIAWUD
-# BAIBBQAEIOxIxuDf5K+Ss9XTWP1KGNKutFU6kZCdcgqD0SSzEDF+AggpYBD/BqT2
-# ExgPMjAyNjExMjIxMTA5MjZaMAMCAQECEE8w9ZM1t4AU4KfmO8UybIOgghGnMIIE
+# BAIBBQAEIAegIYX2TpvJ64L9pVpIvsOxUHFBjBJn9zucrW0sg9aaAgh3ZbL6GkVe
+# ARgPMjAyNjExMjcwNzQ4NDZaMAMCAQECEC9iHUyu9GMuNvAN4jhv9NCgghGnMIIE
 # 8zCCAtugAwIBAgIQVEP4N71a7hgBhHK4XNqO4zANBgkqhkiG9w0BAQsFADByMQsw
 # CQYDVQQGEwJVUzEOMAwGA1UECAwFVGV4YXMxEDAOBgNVBAcMB0hvdXN0b24xETAP
 # BgNVBAoMCFNTTCBDb3JwMS4wLAYDVQQDDCVTU0wuY29tIFRpbWVzdGFtcGluZyBJ
@@ -3217,13 +3879,13 @@ Export-ModuleMember -Function ConvertTo-PraLdapValue, Get-PraHash, Write-PraImmu
 # czEQMA4GA1UEBwwHSG91c3RvbjERMA8GA1UECgwIU1NMIENvcnAxLjAsBgNVBAMM
 # JVNTTC5jb20gVGltZXN0YW1waW5nIElzc3VpbmcgUlNBIENBIDICEFRD+De9Wu4Y
 # AYRyuFzajuMwCwYJYIZIAWUDBAIBoIIBYDAaBgkqhkiG9w0BCQMxDQYLKoZIhvcN
-# AQkQAQQwHAYJKoZIhvcNAQkFMQ8XDTI2MTEyMjExMDkyNlowKAYJKoZIhvcNAQk0
-# MRswGTALBglghkgBZQMEAgGhCgYIKoZIzj0EAwIwLwYJKoZIhvcNAQkEMSIEIOiD
-# +FXj5QUQZSFvBfN09zxQR9bU05/88/4k1lKx2K1ZMIHIBgsqhkiG9w0BCRACLzGB
+# AQkQAQQwHAYJKoZIhvcNAQkFMQ8XDTI2MTEyNzA3NDg0NlowKAYJKoZIhvcNAQk0
+# MRswGTALBglghkgBZQMEAgGhCgYIKoZIzj0EAwIwLwYJKoZIhvcNAQkEMSIEIAh+
+# xCBu1NWvxNNHuiXM5jK6O8ZciT2mq9KGS5rzrD5XMIHIBgsqhkiG9w0BCRACLzGB
 # uDCBtTCBsjCBrwQgV0/qF6r6XnxqK5sIyZixc15FCzhzykTmokygkw5j87AwgYow
 # dqR0MHIxCzAJBgNVBAYTAlVTMQ4wDAYDVQQIDAVUZXhhczEQMA4GA1UEBwwHSG91
 # c3RvbjERMA8GA1UECgwIU1NMIENvcnAxLjAsBgNVBAMMJVNTTC5jb20gVGltZXN0
 # YW1waW5nIElzc3VpbmcgUlNBIENBIDICEFRD+De9Wu4YAYRyuFzajuMwCgYIKoZI
-# zj0EAwIERjBEAiA5bIyx0gl5ry2LcRbU+bs048SB1Gsv9dVyJ81enNxIswIgPaKh
-# sJWmtuR0BO/7iOxcc7CPULhrbzazxYZ178JLvWw=
+# zj0EAwIERjBEAiBm1nO3b5HqkxNZHBC16Ko+7jYj5MT2zsLyXXuXJ1UwfAIgE/nQ
+# 2p8Glkham+AfRrOjn7F6akyZa2IK7gsTwCg2RqQ=
 # SIG # End signature block

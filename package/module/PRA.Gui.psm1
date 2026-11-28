@@ -2,32 +2,164 @@
 .SYNOPSIS
     Native WPF front-end for PRA Remote Mailbox, without directory or cloud imports.
 .DESCRIPTION
-    Every operation runs the existing CLI in its own PowerShell 7.5+ process (pwsh.exe). A completed,
+    Every operation runs the existing CLI in its own PowerShell 7.6 process (pwsh.exe). A completed,
     consistent Preview and an unchanged content fingerprint are required before typed Apply.
     Local metadata is indicative; the engine remains the authority for all backup/proof checks.
 .NOTES
     Author  : Nicolas Fabert
-    Version : 3.2.0
+    Version : 3.3.0
 #>
-#Requires -Version 7.5
+#Requires -Version 7.6
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 # >>> PRA package integrity bootstrap: identical in every runtime PowerShell file (checked by the tests).
 # It authenticates module\Test-PackageIntegrity.ps1 before running it; there is no unsigned or bypass path.
 & {
     param([Parameter(Mandatory)][string]$PackageRoot)
+    # A reparse point is judged by its tag, not by the attribute. Accepted: the cloud files of OneDrive, data deduplication and WOF (they do not redirect); refused: every tag that
+    # redirects (name-surrogate bit 0x20000000: symbolic links, junctions, mount points), every unknown tag and a tag that cannot be read. The tag is read with FindFirstFileW
+    # (dwReserved0), declared with Reflection.Emit because this runs before the engine exists; a cloud placeholder is not downloaded.
+    function Get-PathReparseTag {
+        param([Parameter(Mandatory)][string]$Path)
+        $api = [AppDomain]::CurrentDomain.GetData('PRA.FindFileApi')
+        if ($null -eq $api) {
+            $module = [Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly([Reflection.AssemblyName]::new('PraReparseTag'), [Reflection.Emit.AssemblyBuilderAccess]::Run).DefineDynamicModule('PraReparseTag')
+            $native = $module.DefineType('Native', 'Public, Abstract, Sealed')
+            foreach ($call in @(@('FindFirstFileW', [IntPtr], @([string], [IntPtr])), @('FindClose', [bool], @([IntPtr])))) {
+                $method = $native.DefinePInvokeMethod($call[0], 'kernel32.dll', $call[0], 'Public, Static, PinvokeImpl', 'Standard', $call[1], [type[]]$call[2], 'Winapi', 'Unicode')
+                $method.SetImplementationFlags('PreserveSig')
+            }
+            $api = $native.CreateType()
+            [AppDomain]::CurrentDomain.SetData('PRA.FindFileApi', $api)
+        }
+        $full = [IO.Path]::GetFullPath($Path)
+        $full = if ($full.StartsWith('\\?\', [StringComparison]::Ordinal)) { $full } elseif ($full.StartsWith('\\', [StringComparison]::Ordinal)) { '\\?\UNC\' + $full.Substring(2) } else { '\\?\' + $full }
+        $data = [Runtime.InteropServices.Marshal]::AllocHGlobal(592)
+        try {
+            $handle = $api::FindFirstFileW($full, $data)
+            if ($handle -eq [IntPtr]::new(-1)) { throw "the reparse tag cannot be read (Windows error $([Runtime.InteropServices.Marshal]::GetLastSystemError()))" }
+            [void]$api::FindClose($handle)
+            if (([Runtime.InteropServices.Marshal]::ReadInt32($data, 0) -band 0x400) -eq 0) { return $null }
+            return [uint32]([long][Runtime.InteropServices.Marshal]::ReadInt32($data, 36) -band 0xFFFFFFFFL)
+        }
+        finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($data) }
+    }
+    function Get-RefusedReparseTag {
+        param([Parameter(Mandatory)]$Item)
+        if (-not ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $null }
+        try { $tag = [long](Get-PathReparseTag $Item.FullName) } catch { return 'UNREADABLE' }
+        if (-not ($tag -band 0x20000000L) -and ((($tag -band 0xFFFF0FFFL) -eq 0x9000001AL) -or $tag -eq 0x80000013L -or $tag -eq 0x80000017L)) { return $null }
+        return $tag.ToString('X8')
+    }
+    # The publisher is accepted on the pinned thumbprint when only the certificate chain of the signature cannot be built here (an isolated server: no root, no revocation list). The
+    # signature value, the signed digest of the text, the signer and the timestamp token are checked without the chain; the chain, evaluated at the time of the timestamp, may only report an
+    # untrusted root, a partial chain or an unknown revocation status. The timestamp token must verify, cover the signature value and lie within the validity of the signer certificate, which must also be valid now. A changed
+    # text, a changed signature value, another signer, text outside the signature block, a missing or invalid timestamp or any other chain error is refused.
+    function Test-ChainOnlySignature {
+        param([Parameter(Mandatory)]$Signature, [Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Thumbprint)
+        $status = [string]$Signature.Status
+        if (-not [string]::Equals($status, 'UnknownError', [StringComparison]::Ordinal)) { return $false }
+        if ($null -eq $Signature.SignerCertificate -or -not [string]::Equals([string]$Signature.SignerCertificate.Thumbprint, $Thumbprint, [StringComparison]::Ordinal) -or $null -eq $Signature.TimeStamperCertificate) { return $false }
+        $chain = $null
+        try {
+            $source = [IO.File]::OpenRead($Path); try { $copy = New-Object IO.MemoryStream; $source.CopyTo($copy); $bytes = $copy.ToArray() } finally { $source.Dispose() }
+            if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) { return $false }
+            $text = [Text.Encoding]::UTF8.GetString($bytes)
+            $marker = '# SIG # Begin signature block'
+            $endMarker = '# SIG # End signature block'
+            $begin = $text.LastIndexOf($marker, [StringComparison]::Ordinal)
+            $end = $text.LastIndexOf($endMarker, [StringComparison]::Ordinal)
+            if ($begin -lt 2 -or $end -lt $begin) { return $false }
+            $tail = $text.Substring($end)
+            if (-not ([string]::Equals($tail, $endMarker, [StringComparison]::Ordinal) -or [string]::Equals($tail, $endMarker + "`r`n", [StringComparison]::Ordinal))) { return $false }
+            $head = $text.Substring(0, $begin)
+            $lineEnd = if ($head.EndsWith("`r`n", [StringComparison]::Ordinal)) { 2 } elseif ($head.EndsWith("`n", [StringComparison]::Ordinal)) { 1 } else { return $false }
+            $digest = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::Unicode.GetBytes($head.Substring(0, $head.Length - $lineEnd)))
+            $lines = [string[]]($text.Substring($begin + $marker.Length, $end - $begin - $marker.Length) -split "`r?`n")
+            if ($lines.Count -lt 3 -or $lines[0].Length -ne 0 -or $lines[$lines.Count - 1].Length -ne 0) { return $false }
+            $base64 = [Text.StringBuilder]::new()
+            for ($i = 1; $i -lt $lines.Count - 1; $i++) {
+                if (-not $lines[$i].StartsWith('# ', [StringComparison]::Ordinal) -or -not [regex]::IsMatch($lines[$i].Substring(2), '^[A-Za-z0-9+/=]+$')) { return $false }
+                [void]$base64.Append($lines[$i].Substring(2))
+            }
+            $cms = [Security.Cryptography.Pkcs.SignedCms]::new()
+            $cms.Decode([Convert]::FromBase64String($base64.ToString()))
+            $cms.CheckSignature($true)
+            if ($cms.SignerInfos.Count -ne 1 -or -not [string]::Equals($cms.ContentInfo.ContentType.Value, '1.3.6.1.4.1.311.2.1.4', [StringComparison]::Ordinal)) { return $false }
+            $signer = $cms.SignerInfos[0]
+            if (-not [string]::Equals($signer.DigestAlgorithm.Value, '2.16.840.1.101.3.4.2.1', [StringComparison]::Ordinal) -or -not [string]::Equals([string]$signer.Certificate.Thumbprint, $Thumbprint, [StringComparison]::Ordinal)) { return $false }
+            $content = $cms.ContentInfo.Content
+            if ($content.Length -lt 34 -or $content[$content.Length - 34] -ne 0x04 -or $content[$content.Length - 33] -ne 0x20) { return $false }
+            if (-not [Security.Cryptography.CryptographicOperations]::FixedTimeEquals([byte[]]$digest, [byte[]]$content[($content.Length - 32)..($content.Length - 1)])) { return $false }
+            $signatureValue = [byte[]]$signer.GetSignature()
+            $stamp = $null
+            foreach ($attribute in $signer.UnsignedAttributes) {
+                if ($null -ne $stamp -or -not [string]::Equals($attribute.Oid.Value, '1.3.6.1.4.1.311.3.3.1', [StringComparison]::Ordinal)) { continue }
+                foreach ($value in $attribute.Values) {
+                    $token = [Security.Cryptography.Pkcs.SignedCms]::new()
+                    $token.Decode([byte[]]$value.RawData)
+                    $token.CheckSignature($true)
+                    if (-not [string]::Equals($token.ContentInfo.ContentType.Value, '1.2.840.113549.1.9.16.1.4', [StringComparison]::Ordinal)) { return $false }
+                    $info = [System.Formats.Asn1.AsnReader]::new([byte[]]$token.ContentInfo.Content, [System.Formats.Asn1.AsnEncodingRules]::DER).ReadSequence()
+                    [void]$info.ReadInteger()
+                    [void]$info.ReadObjectIdentifier()
+                    $imprint = $info.ReadSequence()
+                    $imprintAlgorithm = $imprint.ReadSequence().ReadObjectIdentifier()
+                    $imprintHash = [byte[]]$imprint.ReadOctetString()
+                    [void]$info.ReadInteger()
+                    $genTime = $info.ReadGeneralizedTime()
+                    if ([string]::Equals($imprintAlgorithm, '2.16.840.1.101.3.4.2.1', [StringComparison]::Ordinal) -and [Security.Cryptography.CryptographicOperations]::FixedTimeEquals($imprintHash, [byte[]][Security.Cryptography.SHA256]::HashData($signatureValue))) { $stamp = $genTime.UtcDateTime; break }
+                }
+            }
+            if ($null -eq $stamp) {
+                foreach ($counter in $signer.CounterSignerInfos) {
+                    $counter.CheckSignature($true)
+                    $counterHash = $null
+                    if ([string]::Equals($counter.DigestAlgorithm.Value, '2.16.840.1.101.3.4.2.1', [StringComparison]::Ordinal)) { $counterHash = [byte[]][Security.Cryptography.SHA256]::HashData($signatureValue) }
+                    elseif ([string]::Equals($counter.DigestAlgorithm.Value, '1.3.14.3.2.26', [StringComparison]::Ordinal)) { $counterHash = [byte[]][Security.Cryptography.SHA1]::HashData($signatureValue) }
+                    if ($null -eq $counterHash) { continue }
+                    $counterDigest = $null
+                    $counterTime = $null
+                    foreach ($attribute in $counter.SignedAttributes) {
+                        if ([string]::Equals($attribute.Oid.Value, '1.2.840.113549.1.9.4', [StringComparison]::Ordinal)) { $counterDigest = [byte[]][System.Formats.Asn1.AsnReader]::new([byte[]]$attribute.Values[0].RawData, [System.Formats.Asn1.AsnEncodingRules]::DER).ReadOctetString() }
+                        elseif ([string]::Equals($attribute.Oid.Value, '1.2.840.113549.1.9.5', [StringComparison]::Ordinal)) { $counterTime = [Security.Cryptography.Pkcs.Pkcs9SigningTime]::new([byte[]]$attribute.Values[0].RawData).SigningTime.ToUniversalTime() }
+                    }
+                    if ($null -ne $counterDigest -and $null -ne $counterTime -and [Security.Cryptography.CryptographicOperations]::FixedTimeEquals($counterDigest, $counterHash)) { $stamp = $counterTime; break }
+                }
+            }
+            if ($null -eq $stamp) { return $false }
+            $stamp = [DateTime]::SpecifyKind([DateTime]$stamp, [DateTimeKind]::Utc)
+            if ($stamp -lt $signer.Certificate.NotBefore.ToUniversalTime() -or $stamp -gt $signer.Certificate.NotAfter.ToUniversalTime()) { return $false }
+            if ([DateTime]::UtcNow -lt $signer.Certificate.NotBefore.ToUniversalTime() -or [DateTime]::UtcNow -gt $signer.Certificate.NotAfter.ToUniversalTime()) { return $false }
+            $chain = [Security.Cryptography.X509Certificates.X509Chain]::new()
+            $chain.ChainPolicy.RevocationMode = [Security.Cryptography.X509Certificates.X509RevocationMode]::Offline
+            $chain.ChainPolicy.VerificationTime = $stamp
+            $chain.ChainPolicy.ExtraStore.AddRange($cms.Certificates)
+            [void]$chain.Build($signer.Certificate)
+            $allowed = [Security.Cryptography.X509Certificates.X509ChainStatusFlags]::UntrustedRoot -bor [Security.Cryptography.X509Certificates.X509ChainStatusFlags]::PartialChain -bor [Security.Cryptography.X509Certificates.X509ChainStatusFlags]::OfflineRevocation -bor [Security.Cryptography.X509Certificates.X509ChainStatusFlags]::RevocationStatusUnknown
+            foreach ($element in $chain.ChainStatus) { if (([int]$element.Status -band (-bnot [int]$allowed)) -ne 0) { return $false } }
+            return $true
+        }
+        catch { return $false }
+        finally { if ($null -ne $chain) { $chain.Dispose() } }
+    }
     $verifier = [IO.Path]::GetFullPath([IO.Path]::Combine($PackageRoot, 'module', 'Test-PackageIntegrity.ps1'))
     $cursor = $verifier
     while ($cursor) {
         $item = Microsoft.PowerShell.Management\Get-Item -LiteralPath $cursor -Force -ErrorAction Stop
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Package integrity: reparse point: $cursor" }
+        $refused = Get-RefusedReparseTag $item
+        if ($refused) { throw "Package integrity: reparse point that is not accepted (tag 0x$refused): $cursor" }
         $cursor = [IO.Path]::GetDirectoryName($cursor)
     }
     $signature = Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $verifier -ErrorAction Stop
     if (-not [string]::Equals([string]$signature.Status, 'Valid', [StringComparison]::Ordinal) -or $null -eq $signature.SignerCertificate -or
         -not [string]::Equals([string]$signature.SignerCertificate.Thumbprint, '0F28E442889F17B5F4D251E8F96E7CC6E2C9C6D6', [StringComparison]::Ordinal) -or
         $null -eq $signature.TimeStamperCertificate) {
-        throw 'Package integrity: verifier must have the trusted, timestamped owner signature.'
+        if (-not (Test-ChainOnlySignature -Signature $signature -Path $verifier -Thumbprint '0F28E442889F17B5F4D251E8F96E7CC6E2C9C6D6')) { throw 'Package integrity: verifier must have the trusted, timestamped owner signature.' }
+        if ($null -eq [AppDomain]::CurrentDomain.GetData('PRA.ChainOnlyWarned')) {
+            [AppDomain]::CurrentDomain.SetData('PRA.ChainOnlyWarned', $true)
+            Microsoft.PowerShell.Utility\Write-Warning 'Package integrity: the certificate chain of the publisher cannot be built on this computer (no trusted root certificate or no revocation list, as on an isolated server). The signature is valid, the publisher is the expected one, the file is intact and the signature is timestamped, so the package starts. Install the publisher root certificate on this computer to remove this warning.'
+        }
     }
     & $verifier -Root $PackageRoot
 } ([IO.Path]::GetDirectoryName($PSScriptRoot))
@@ -246,7 +378,7 @@ function Get-PraGuiBatchCore {
     $core = [pscustomobject]@{ Stamp=$stamp; Operation='?'; BatchId=''; Error=''; Data=$null; Schema=0; Problem=$null }
     # An answer about the content is kept; a failure to read the file (a lock, a sharing violation, a missing right) is not: the next refresh reads it again.
     try {
-        try { $text = [IO.File]::ReadAllText($Path) } catch { $core.Error = $_.Exception.Message; return $core }
+        try { $text = Read-PraFileText -Path $Path } catch { $core.Error = $_.Exception.Message; return $core }
         $data = $text | ConvertFrom-PraJson
         $core.Operation = [string](Get-PraGuiValue $data 'Operation' '?')
         $core.BatchId = [string](Get-PraGuiValue $data 'BatchId' ((Split-Path (Split-Path $Path -Parent) -Leaf) -replace '^(Batch|Finalize)-',''))
@@ -334,6 +466,11 @@ function Read-PraGuiState {
     $state = [pscustomobject]@{ Root=$Root; ConfigPath=$ConfigPath; Config=$null; ConfigError=''; Batches=@(); OtherEnvironment=@(); BatchError='' }
     try { $state.Config = Import-PraConfiguration -Path $ConfigPath -Root $Root -ScopeOverride $ScopeOverride -DeferScopeCheck }
     catch { $state.ConfigError=$_.Exception.Message; return $state }
+    try {
+        $storage = $state.Config.Storage
+        Enable-PraProtection (New-PraProtection -Mode ([string](Get-PraGuiValue $storage 'Protect' 'Off')) -CertificateThumbprint ([string](Get-PraGuiValue $storage 'CertificateThumbprint' '')) -KeyFile ([string](Get-PraGuiValue $storage 'KeyFile' '')))
+    }
+    catch { Write-Verbose $_.Exception.Message }
     $folder = [string]$state.Config.Storage.BackupFolder
     if (-not (Test-Path -LiteralPath $folder)) { $state.BatchError='Backup folder not present yet: '+$folder; return $state }
     try {
@@ -405,9 +542,13 @@ function Get-PraGuiGuard {
         foreach ($file in @(Get-ChildItem -LiteralPath $moduleFolder -Recurse -File -ErrorAction Stop |
             Where-Object { Test-GuiOrdinalIn $_.Extension @('.psm1','.psd1','.ps1','.dll','.xaml') -IgnoreCase })) { $files.Add($file.FullName) }
     }
-    foreach ($path in @($state.Config.Scope.CsvPath, $state.Config.SharedMailbox.CsvPath)) { if ($path) { $files.Add([string]$path) } }
-    if ((Test-GuiOrdinal $state.Config.Scope.Mode 'Csv' -IgnoreCase) -and (Test-GuiOrdinal $Request.Action 'Convert' -IgnoreCase) -and (Test-GuiOrdinalIn $Request.Phase @('AD','Both') -IgnoreCase) -and -not $Request.Identity) {
+    $usesScopeCsv = (Test-GuiOrdinal $state.Config.Scope.Mode 'Csv' -IgnoreCase) -and (Test-GuiOrdinal $Request.Action 'Convert' -IgnoreCase) -and (Test-GuiOrdinalIn $Request.Phase @('AD','Both') -IgnoreCase) -and -not $Request.Identity
+    if ($usesScopeCsv -and $state.Config.Scope.CsvPath) {
+        $files.Add([string]$state.Config.Scope.CsvPath)
         $null=@(Read-PraTargetCsv -Path $state.Config.Scope.CsvPath)
+    }
+    if ((Test-GuiOrdinal ([string](Get-PraGuiValue $state.Config.SharedMailbox 'PermissionSource' '')) 'Csv' -IgnoreCase) -and $state.Config.SharedMailbox.CsvPath) {
+        $files.Add([string]$state.Config.SharedMailbox.CsvPath)
     }
     $batch = Resolve-PraGuiBatch $Request.Batch (Get-PraGuiBatchType $Request.Action $Request.Phase) $state
     if ($batch) {
@@ -417,7 +558,7 @@ function Get-PraGuiGuard {
         }
         if ((Test-GuiOrdinalIn $Request.Action @('Convert','Recover') -IgnoreCase) -and (Test-GuiOrdinal $Request.Phase 'Cloud' -IgnoreCase)) {
             $proofPath = Join-Path $batch.Folder ('State-'+$batch.Data.BatchId+'.json')
-            $proof = [IO.File]::ReadAllText($proofPath) | ConvertFrom-PraJson
+            $proof = Read-PraFileText -Path $proofPath | ConvertFrom-PraJson
             if (-not (Test-GuiOrdinal (Get-PraGuiValue $proof 'Kind' '') 'ADVerified') -or -not (Test-GuiOrdinal (Get-PraGuiValue $proof 'Operation' '') $Request.Action) -or
                 -not (Test-GuiOrdinal (Get-PraGuiValue $proof 'Environment' '') $state.Config.Environment -IgnoreCase) -or
                 -not (Test-GuiOrdinal (ConvertTo-PraGuiHash ([IO.File]::ReadAllText($proofPath+'.sha256'))) (Get-PraGuiFileHash $proofPath) -IgnoreCase)) { throw 'Missing, invalid or mismatched AD proof.' }
@@ -773,9 +914,9 @@ function Initialize-PraGuiTheme {
     Add-Type -AssemblyName PresentationFramework,PresentationCore,WindowsBase,System.Xaml
     $app=[Windows.Application]::Current
     if (-not $app) { $app=New-Object Windows.Application; $app.ShutdownMode=[Windows.ShutdownMode]::OnExplicitShutdown }
-    # ThemeMode (native Fluent theme) exists on .NET 9+, i.e. PowerShell 7.5+. There is no other window theme.
+    # ThemeMode (native Fluent theme) exists on .NET 10, i.e. PowerShell 7.6. There is no other window theme.
     $property=[Windows.Application].GetProperty('ThemeMode')
-    if (-not $property) { throw 'The window requires the native Fluent theme of PowerShell 7.5+ (.NET 9).' }
+    if (-not $property) { throw 'The window requires the native Fluent theme of PowerShell 7.6 (.NET 10).' }
     $dark=(Test-GuiOrdinal $Theme 'Dark' -IgnoreCase)
     if ((Test-GuiOrdinal $Theme 'System' -IgnoreCase)) {
         $setting=Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -ErrorAction SilentlyContinue
@@ -1070,10 +1211,44 @@ function Complete-PraGuiSyncCheck {
     Update-PraGuiView
 }
 
+function Add-PraGuiFolderLight {
+    <# One light for who can change or read the folders of the tool (the check of the engine, read only). Amber with the command that removes the rights; it never blocks anything. The answer is kept until -Refresh. #>
+    param([switch]$Refresh)
+    $g=$script:Gui; $d=$g.Detect
+    if (-not $g.FolderProbe -or -not $d -or -not $g.State -or -not $g.State.Config) { return }
+    if ($Refresh -or $null -eq $g.FolderResult) {
+        try { $g.FolderResult=& $g.FolderProbe $g.Root $g.State.Config } catch { $g.FolderResult=$null; return }
+    }
+    $result=$g.FolderResult
+    $findings=@($result.Findings)
+    $name='Folder permissions'
+    if (-not $findings.Count) { $light=[ordered]@{ Name=$name; Status='Ok'; Detail=('Only SYSTEM, Administrators, this account and the accounts you accepted can change the {0} folders and files checked.' -f $result.Checked) } }
+    else { $light=[ordered]@{ Name=$name; Status='Warn'; Detail=('{0} folder(s) or file(s) can be changed or read by other accounts (the log of a run lists them). To remove the rights, for example: {1}. Nothing is blocked unless the setting Protected folders is on.' -f $findings.Count,[string]$findings[0].Fix) } }
+    Add-Member -InputObject $d -NotePropertyName Lights -NotePropertyValue @(@($d.Lights) + $light) -Force
+}
+
+function Test-PraGuiProbesOff {
+    <# True when the configuration turns the network tests of the Setup page off (Console.NetworkProbes = Off, in any letter case). #>
+    $g=$script:Gui
+    if (-not $g -or -not $g.State -or -not $g.State.Config) { return $false }
+    return (Test-GuiOrdinal ([string](Get-PraGuiValue (Get-PraGuiValue $g.State.Config 'Console' @{}) 'NetworkProbes' 'Auto')) 'Off' -IgnoreCase)
+}
+
 function Add-PraGuiSyncLight {
     <# Replaces the Entra Connect light by the real answer (checking, ready, or why the synchronisation will not be possible). Nothing is blocked: the engine stops by itself before any AD change. #>
     $g=$script:Gui; $d=$g.Detect
-    if (-not $g.SyncProbe -or -not $d -or -not $d.AD -or -not $g.State -or -not $g.State.Config) { return }
+    if (-not $d -or -not $d.AD -or -not $g.State -or -not $g.State.Config) { return }
+    if (Test-PraGuiProbesOff) {
+        # The remote command to the Entra Connect server is not sent: the light says so and the run checks before it changes anything.
+        Stop-PraGuiSyncCheck
+        $server=[string]$g.State.Config.EntraConnect.Server
+        if ([bool]$g.State.Config.EntraConnect.Sync -and $server) {
+            $off=[ordered]@{ Name=$script:GuiSyncLight; Status='Info'; Detail=('Not tested from this window (Console.NetworkProbes is Off). The run checks that this account can use {0} before it changes anything.' -f $server) }
+            Add-Member -InputObject $d -NotePropertyName Lights -NotePropertyValue @(foreach ($item in @($d.Lights)) { if (Test-GuiOrdinal ([string]$item.Name) $script:GuiSyncLight) { $off } else { $item } }) -Force
+        }
+        return
+    }
+    if (-not $g.SyncProbe) { return }
     $settings=$g.State.Config.EntraConnect
     $server=[string]$settings.Server
     if (-not [bool]$settings.Sync -or -not $server) { Stop-PraGuiSyncCheck; return }
@@ -1091,6 +1266,13 @@ function Add-PraGuiSyncLight {
 function Add-PraGuiNetworkLight {
     <# Adds the Microsoft 365 light and settles the role, once the programs are installed (the light is absent when the cloud cannot run anyway: the page stays short). #>
     $g=$script:Gui; $d=$g.Detect
+    if ($d -and $d.Cloud -and (Test-PraGuiProbesOff)) {
+        # No request is sent to Microsoft 365: the light says so, and the role stays what the installed programs allow.
+        Stop-PraGuiNetworkCheck
+        $off=[ordered]@{ Name=$script:GuiNetLight; Status='Info'; Detail='Not tested (Console.NetworkProbes is Off in the configuration). The cloud part of a run needs this server to reach Microsoft 365.' }
+        Add-Member -InputObject $d -NotePropertyName Lights -NotePropertyValue @(@($d.Lights) + $off) -Force
+        return
+    }
     if (-not $g.NetProbe -or -not $d -or -not $d.Cloud) { return }
     if (-not $g.NetResult -and -not $g.NetJob) { Start-PraGuiNetworkCheck }
     $state=if ($g.NetJob) { 'Checking' } else { [string]$g.NetResult.State }
@@ -1119,7 +1301,10 @@ $script:GuiChoices = [ordered]@{
     Source=@('Single','Scope','Ou','Group','Csv')
 }
 # The run settings that can differ from the configuration file (Source, Identity, Ou, Group, Csv and CheckUpn belong to the task, not to the settings).
-$script:GuiSettingKeys = @('Env','Dc','Scope','Signin','Tenant','Org','AppId','Thumb','ExpPhase','ExpMax','ExpExpect','ExpOnce','Repl','ExpConfig')
+$script:GuiSettingKeys = @('Env','Dc','Scope','Signin','Tenant','Org','AppId','Thumb','ExpPhase','ExpMax','ExpExpect','ExpOnce','ReqOrig','ReqMatch','ReqDomain','ReqLive','ReqAuth','Repl','Req','ExpConfig')
+# The settings that are a checkbox, and the configuration key each one overrides for a run.
+$script:GuiCheckKeys = @('ExpOnce','Repl','Req','ReqOrig','ReqMatch','ReqDomain','ReqLive','ReqAuth')
+$script:GuiTransferKeys = [ordered]@{ ReqOrig=@('Transfer','RequireLocalOriginal'); ReqMatch=@('Transfer','RequireConfigMatch'); ReqDomain=@('Transfer','RequireSameDomain'); ReqLive=@('Retention','RequireLiveCheck'); ReqAuth=@('Transfer','RequireAuthentication') }
 $script:GuiActionTitle = @{ Convert='Move mailboxes to Exchange Online'; Recover='Roll back a conversion'; Finalize='Complete a rollback'; Check='Check a mailbox' }
 $script:GuiActionWord = @{ Convert='CONVERT'; Recover='RECOVER'; Finalize='FINALIZE' }
 
@@ -1133,7 +1318,7 @@ function Get-PraGuiField {
         }
         return [string]$script:GuiChoices[$Key][0]
     }
-    if ((Test-GuiOrdinalIn $Key @('ExpOnce','Repl') -IgnoreCase)) { return [bool]$c[('F_'+$Key)].IsChecked }
+    if ((Test-GuiOrdinalIn $Key $script:GuiCheckKeys -IgnoreCase)) { return [bool]$c[('F_'+$Key)].IsChecked }
     return ([string]$c[('F_'+$Key)].Text).Trim()
 }
 
@@ -1148,7 +1333,7 @@ function Set-PraGuiField {
                 if ($radio) { $radio.IsChecked=(Test-GuiOrdinal $choice $Value -IgnoreCase) }
             }
         }
-        elseif ((Test-GuiOrdinalIn $Key @('ExpOnce','Repl') -IgnoreCase)) { $c[('F_'+$Key)].IsChecked=[bool]$Value }
+        elseif ((Test-GuiOrdinalIn $Key $script:GuiCheckKeys -IgnoreCase)) { $c[('F_'+$Key)].IsChecked=[bool]$Value }
         else { $c[('F_'+$Key)].Text=[string]$Value }
     } finally { $g.Updating-- }
 }
@@ -1157,12 +1342,13 @@ function Set-PraGuiDefault {
     <# The default of every run setting is the value of the configuration file (what the file says is what the run does unless the operator changes it). #>
     $g=$script:Gui
     $cfg=$g.State.Config
-    if (-not $cfg) { $g.Defaults=@{ Env=''; Dc=''; Scope='All'; Signin='Wam'; Tenant=''; Org=''; AppId=''; Thumb=''; ExpPhase='Auto'; ExpMax='0'; ExpExpect='Provisioned'; ExpOnce=$false; Repl=$false; ExpConfig='' }; return }
+    if (-not $cfg) { $g.Defaults=@{ Env=''; Dc=''; Scope='All'; Signin='Wam'; Tenant=''; Org=''; AppId=''; Thumb=''; ExpPhase='Auto'; ExpMax='0'; ExpExpect='Provisioned'; ExpOnce=$false; Repl=$false; Req=$false; ReqOrig=$false; ReqMatch=$false; ReqDomain=$false; ReqLive=$false; ReqAuth=$false; ExpConfig='' }; return }
     $cert=[bool]$cfg.Cloud.AppId -and [bool]$cfg.Cloud.CertificateThumbprint
     $g.Defaults=@{
         Env=[string]$cfg.Environment; Dc=[string]$cfg.DomainController; Scope='All'; Signin=$(if ($cert) { 'Cert' } else { 'Wam' })
         Tenant=[string]$cfg.Cloud.TenantId; Org=[string]$cfg.Cloud.Organization; AppId=[string]$cfg.Cloud.AppId; Thumb=[string]$cfg.Cloud.CertificateThumbprint
-        ExpPhase='Auto'; ExpMax='0'; ExpExpect='Provisioned'; ExpOnce=$false; Repl=[bool]$cfg.Directory.ForceReplication; ExpConfig=''
+        ExpPhase='Auto'; ExpMax='0'; ExpExpect='Provisioned'; ExpOnce=$false; Repl=[bool]$cfg.Directory.ForceReplication; Req=[bool]$cfg.Security.RequireProtectedFolders; ExpConfig=''
+        ReqOrig=[bool]$cfg.Transfer.RequireLocalOriginal; ReqMatch=[bool]$cfg.Transfer.RequireConfigMatch; ReqDomain=[bool]$cfg.Transfer.RequireSameDomain; ReqLive=[bool]$cfg.Retention.RequireLiveCheck; ReqAuth=[bool]$cfg.Transfer.RequireAuthentication
     }
 }
 
@@ -1176,7 +1362,7 @@ function Test-PraGuiModified {
     $g=$script:Gui
     if (-not $g.Defaults) { return $false }
     $value=Get-PraGuiField $Key; $default=$g.Defaults[$Key]
-    if ((Test-GuiOrdinalIn $Key @('ExpOnce','Repl') -IgnoreCase)) { return [bool]$value -ne [bool]$default }
+    if ((Test-GuiOrdinalIn $Key $script:GuiCheckKeys -IgnoreCase)) { return [bool]$value -ne [bool]$default }
     return -not (Test-GuiOrdinal ([string]$value) ([string]$default) -IgnoreCase)
 }
 
@@ -1204,6 +1390,13 @@ function Get-PraGuiOverride {
     }
     if ($cloud.Count) { $override.Cloud=$cloud }
     if ([bool](Get-PraGuiField 'Repl') -ne [bool]$d.Repl) { $override.Directory=@{ ForceReplication=[bool](Get-PraGuiField 'Repl') } }
+    if ([bool](Get-PraGuiField 'Req') -ne [bool]$d.Req) { $override.Security=@{ RequireProtectedFolders=[bool](Get-PraGuiField 'Req') } }
+    foreach ($checkKey in $script:GuiTransferKeys.Keys) {
+        if (-not $g.Controls.ContainsKey('F_'+$checkKey) -or [bool](Get-PraGuiField $checkKey) -eq [bool]$d[$checkKey]) { continue }
+        $section=[string]$script:GuiTransferKeys[$checkKey][0]
+        if (-not $override.ContainsKey($section)) { $override[$section]=@{} }
+        $override[$section][[string]$script:GuiTransferKeys[$checkKey][1]]=[bool](Get-PraGuiField $checkKey)
+    }
     return $override
 }
 
@@ -1472,13 +1665,18 @@ function Test-PraGuiBatchSyncCompleted {
 }
 
 function Test-PraGuiBatchImported {
-    <# True when the batch came from a transfer package imported on this server: the engine leaves <Storage.BackupFolder>\Imported\<batch id>.txt, and the package may still wait in the Inbox. #>
+    <# True when the batch came from a transfer package imported on this server: the import leaves <Storage.BackupFolder>\Imported\<batch id>.txt and a Package verified marker, and the package may still wait in the Inbox. #>
     param($Item)
     try {
         $root=[string]$script:Gui.State.Config.Storage.BackupFolder
         if (-not $root) { return $false }
         $id=([string]$Item.BatchId).ToLowerInvariant()
         if (Test-Path -LiteralPath (Join-Path (Join-Path $root 'Imported') ($id+'.txt')) -PathType Leaf) { return $true }
+        $verifiedPath=Join-Path (Join-Path $root 'Imported') ($id+'.verified.json')
+        if (Test-Path -LiteralPath $verifiedPath -PathType Leaf) {
+            $marker=[IO.File]::ReadAllText($verifiedPath) | ConvertFrom-PraJson
+            if (Test-GuiOrdinal ([string](Get-PraGuiValue $marker 'Origin' '')) 'Package') { return $true }
+        }
         $package=Get-PraTransferPackageName -Kind Convert -Environment ([string]$Item.Environment) -BatchId ([string]$Item.BatchId)
         return (Test-Path -LiteralPath (Join-Path (Join-Path $root 'Inbox') $package) -PathType Leaf)
     } catch { return $false }
@@ -1516,7 +1714,7 @@ function Get-PraGuiPartialText {
     param([string]$ProofPath)
     try {
         if (-not (Test-Path -LiteralPath $ProofPath -PathType Leaf)) { return '' }
-        $proof=[IO.File]::ReadAllText($ProofPath) | ConvertFrom-PraJson
+        $proof=Read-PraFileText -Path $ProofPath | ConvertFrom-PraJson
         if ((Get-PraGuiValue $proof 'Partial' $false) -ne $true) { return '' }
         return 'Partial: {0} of {1} converted' -f @(Get-PraGuiValue $proof 'Records' @()).Count,(Get-PraGuiValue $proof 'PlannedCount' '?')
     } catch { return '' }
@@ -1542,7 +1740,7 @@ function Read-PraGuiPhaseHeader {
                 } finally { $stream.Dispose() }
                 $token=([IO.File]::ReadAllText($sidecar).Trim() -split '\s+')[0]
                 if (Test-GuiOrdinal $token $digest -IgnoreCase) {
-                    $text=[Text.Encoding]::UTF8.GetString($buffer,0,$read).TrimStart([char]0xFEFF)
+                    $text=if (Test-PraProtectedFile -Path $Path) { $clearHead=Read-PraFileHead -Path $Path -Length 65536; $read=$(if ($clearHead.Length -lt 65536) { 0 } else { $buffer.Length }); $clearHead } else { [Text.Encoding]::UTF8.GetString($buffer,0,$read).TrimStart([char]0xFEFF) }
                     $cut=$text.IndexOf(',"Omitted":',[StringComparison]::Ordinal)
                     if ($cut -lt 0) { $cut=$text.IndexOf(',"Objects":',[StringComparison]::Ordinal) }
                     $json=if ($cut -gt 0) { $text.Substring(0,$cut)+'}' } elseif ($read -lt $buffer.Length) { $text } else { '' }
@@ -1743,6 +1941,7 @@ function Invoke-PraGuiDetection {
     $g.Detect=& $g.Probe $request
     Add-PraGuiNetworkLight
     Add-PraGuiSyncLight
+    Add-PraGuiFolderLight -Refresh:$Refresh
     $g.LightRows.Clear()
     foreach ($light in @($g.Detect.Lights)) { $g.LightRows.Add((New-PraGuiRow @{ Name=[string]$light.Name; Status=[string]$light.Status; Detail=[string]$light.Detail })) }
 }
@@ -1804,7 +2003,7 @@ function Update-PraGuiSettingsView {
             $c.RoleText.Text=$(if (Test-PraGuiNetworkDown) { 'Nothing can run here until Microsoft 365 can be reached from this server: see the red light below.' } else { 'Nothing can run here until the red lights below are fixed.' })
         }
     }
-    $labels=[ordered]@{ Env='Environment'; Dc='Domain controller'; Scope='Mailbox scope'; Signin='Sign-in'; Tenant='Tenant ID'; Org='Organization'; AppId='Application ID'; Thumb='Certificate'; ExpPhase='Phase'; ExpMax='Max objects'; ExpExpect='Expected state'; ExpOnce='Check once'; Repl='AD replication' }
+    $labels=[ordered]@{ Env='Environment'; Dc='Domain controller'; Scope='Mailbox scope'; Signin='Sign-in'; Tenant='Tenant ID'; Org='Organization'; AppId='Application ID'; Thumb='Certificate'; ExpPhase='Phase'; ExpMax='Max objects'; ExpExpect='Expected state'; ExpOnce='Check once'; ReqOrig='Original kept here'; ReqMatch='Configuration match'; ReqDomain='Same domain and tenant'; ReqLive='Live retention check'; ReqAuth='Shared secret required'; Repl='AD replication'; Req='Protected folders' }
     $names=New-Object 'Collections.Generic.List[string]'
     foreach ($key in $labels.Keys) {
         if (-not (Test-PraGuiModified $key)) { continue }
@@ -1835,6 +2034,48 @@ function Get-PraGuiCommandPreview {
     } catch { return 'Not ready: ' + $_.Exception.Message }
 }
 
+function Get-PraGuiPackageSelection {
+    <# The objects that the imported package of a batch row is for (Identity and Scope), read from the verified marker that the import left; $null when the row has none. #>
+    param($Row)
+    $g=$script:Gui
+    if (-not $Row -or -not $g.State -or -not $g.State.Config -or -not [string]$Row.Path) { return $null }
+    try { return (Get-PraImportSelection -BackupFolder ([string]$g.State.Config.Storage.BackupFolder) -FolderPath (Split-Path ([string]$Row.Path) -Parent)) } catch { return $null }
+}
+
+function Get-PraGuiRunSelection {
+    <# The objects that the run of the window takes from the package of the picked batch. The kind of the package is tied to the run: a Convert package for the cloud phase of a Convert, a Recover package for the cloud phase of a Recover, a Finalize package for the Finalize action; nothing for a rollback of the AD side, for the finish of a batch or for a batch of another kind. One rule for the request, the line under the list and the summary. #>
+    $g=$script:Gui
+    $row=$g.SelectedBatch; $action=$g.Action
+    if (-not $row -or -not $action) { return $null }
+    $phase=Get-PraGuiPhase
+    $finish=(Test-GuiOrdinal $action 'Convert' -IgnoreCase) -and (Test-GuiOrdinal $g.Mode 'Continue' -IgnoreCase) -and (Test-PraGuiFinishRow $row)
+    $kind=''; $operation=''
+    if ((Test-GuiOrdinal $action 'Convert' -IgnoreCase) -and (Test-GuiOrdinal $phase 'Cloud' -IgnoreCase) -and -not $finish) { $kind='Convert'; $operation='Convert' }
+    elseif ((Test-GuiOrdinal $action 'Recover' -IgnoreCase) -and (Test-GuiOrdinal $g.Mode 'Continue' -IgnoreCase) -and (Test-GuiOrdinal $phase 'Cloud' -IgnoreCase)) { $kind='Recover'; $operation='Recover' }
+    elseif ((Test-GuiOrdinal $action 'Finalize' -IgnoreCase)) { $kind='Finalize'; $operation='RecoverFinalize' }
+    if (-not $kind) { return $null }
+    $selection=Get-PraGuiPackageSelection $row
+    if (-not $selection) { return $null }
+    if ((Test-GuiOrdinal ([string]$selection.Kind) $kind -IgnoreCase) -and (Test-GuiOrdinal ([string]$row.Operation) $operation -IgnoreCase)) { return $selection }
+    return $null
+}
+function Get-PraGuiSelectionText {
+    <# What a selection says in words: the account, or the scope. #>
+    param($Selection)
+    if ([string]$Selection.Identity) { return ('only {0}' -f [string]$Selection.Identity) }
+    if (Test-GuiOrdinal ([string]$Selection.Scope) 'UsersOnly' -IgnoreCase) { return 'the users of the batch only' }
+    if (Test-GuiOrdinal ([string]$Selection.Scope) 'SharedOnly' -IgnoreCase) { return 'the shared mailboxes of the batch only' }
+    return 'the whole batch'
+}
+
+function Update-PraGuiSelectionInfo {
+    <# The line under the batch list that says which objects the picked package is for: the run uses them, and they cannot be changed here. #>
+    $g=$script:Gui
+    if (-not $g.Controls.ContainsKey('SelectionInfo')) { return }
+    $selection=Get-PraGuiRunSelection
+    $g.Controls.SelectionInfo.Text=$(if ($selection) { 'This package was made for ' + (Get-PraGuiSelectionText $selection) + ': the run uses exactly these objects, and they are not changed here.' } else { '' })
+}
+
 function Get-PraGuiWindowRequest {
     param([string]$Mode='Preview')
     $g=$script:Gui
@@ -1853,6 +2094,10 @@ function Get-PraGuiWindowRequest {
         $batch=[string]$row.Path
     }
     $identity=''; $ou=''; $csv=''; $group=''
+    $scope=Get-PraGuiField 'Scope'
+    # The objects that the package of the picked batch is for: they are the ones of the run, and the window's scope does not apply to them.
+    $fromPackage=Get-PraGuiRunSelection
+    if ($fromPackage) { $identity=[string]$fromPackage.Identity; $scope=$(if ($fromPackage.Scope) { [string]$fromPackage.Scope } else { 'All' }) }
     if ((Test-GuiOrdinal $action 'Check' -IgnoreCase)) { $identity=Get-PraGuiField 'CheckUpn' }
     elseif ((Test-GuiOrdinal $action 'Convert' -IgnoreCase) -and (Test-GuiOrdinalIn $phase @('AD','Both') -IgnoreCase) -and -not $finish) {
         switch (Get-PraGuiField 'Source') {
@@ -1865,7 +2110,7 @@ function Get-PraGuiWindowRequest {
     $once=[bool](Get-PraGuiField 'ExpOnce') -and ((Test-GuiOrdinal $action 'Check' -IgnoreCase) -or ((Test-GuiOrdinalIn $action @('Convert','Recover') -IgnoreCase) -and (-not (Test-GuiOrdinal $phase 'AD' -IgnoreCase))))
     $pass=if ((Test-GuiOrdinal $action 'Finalize' -IgnoreCase)) { 'AD' } else { $phase }
     $acceptRetention=$g.Controls.ContainsKey('F_AcceptRetention') -and [bool]$g.Controls['F_AcceptRetention'].IsChecked
-    return New-PraGuiRequest -Action $action -Mode $Mode -Phase $pass -Batch $batch -Identity $identity -SearchBase $ou -CsvPath $csv -Group $group -Scope (Get-PraGuiField 'Scope') -MaxObjects $limit -Expect (Get-PraGuiField 'ExpExpect') -Once $once -Finish $finish -AcceptRetentionRisk $acceptRetention
+    return New-PraGuiRequest -Action $action -Mode $Mode -Phase $pass -Batch $batch -Identity $identity -SearchBase $ou -CsvPath $csv -Group $group -Scope $scope -MaxObjects $limit -Expect (Get-PraGuiField 'ExpExpect') -Once $once -Finish $finish -AcceptRetentionRisk $acceptRetention
 }
 
 function Test-PraGuiTaskReady {
@@ -1897,6 +2142,7 @@ function Update-PraGuiEnvLock {
     }
     elseif ($null -ne $g.EnvSaved) { Set-PraGuiField 'Env' $g.EnvSaved; $g.EnvSaved=$null; $g.EnvLock=$null }
     else { $g.EnvLock=$null }
+    Update-PraGuiSelectionInfo
 }
 
 function Get-PraGuiBatchFilter {
@@ -1933,6 +2179,7 @@ function Update-PraGuiBatchList {
         $c.BatchFilterBar.Visibility=Get-PraGuiVisibility ($entries.Count -gt 0)
         Update-PraGuiEnvLock
     } finally { $g.Updating-- }
+    Update-PraGuiSelectionInfo
     $folder=if ($g.State.Config) { [string]$g.State.Config.Storage.BackupFolder } else { '' }
     $c.BatchEmpty.Text=$(
         if ($entries.Count -eq 0) { 'Nothing found in {0}. Import a transfer package, or copy a batch folder there and click Reload.' -f $folder }
@@ -2025,10 +2272,15 @@ function Update-PraGuiVerifyView {
     $c.ConfirmBox.IsEnabled=($null -ne $g.Pending) -and -not $g.Run
     $c.ConfirmText.Text=$(if ($word) { "To start, type $word in the box (capitals or not). This avoids a run started by a stray click." } else { '' })
     $c.ConfirmTick.Visibility=$(if ($g.Pending -and $word -and (Test-PraGuiConfirmed)) { 'Visible' } else { 'Hidden' })
-    $source=if ($g.SelectedBatch) { ('Batch ' + [string]$g.SelectedBatch.BatchId) } elseif ((Test-GuiOrdinal $action 'Check' -IgnoreCase)) { Get-PraGuiField 'CheckUpn' } elseif ((Test-GuiOrdinal $action 'Convert' -IgnoreCase)) { Get-PraGuiSourceSummary } else { '' }
+    $packageSelection=Get-PraGuiRunSelection
+    $source=if ($g.SelectedBatch) { ('Batch ' + [string]$g.SelectedBatch.BatchId + $(if ($packageSelection) { ', ' + (Get-PraGuiSelectionText $packageSelection) } else { '' })) } elseif ((Test-GuiOrdinal $action 'Check' -IgnoreCase)) { Get-PraGuiField 'CheckUpn' } elseif ((Test-GuiOrdinal $action 'Convert' -IgnoreCase)) { Get-PraGuiSourceSummary } else { '' }
     $changed=@($script:GuiSettingKeys | Where-Object { -not ((Test-GuiOrdinal $_ 'Env' -IgnoreCase) -and $g.EnvLock) -and -not ((Test-GuiOrdinalIn $_ @('AppId','Thumb') -IgnoreCase) -and (-not (Test-GuiOrdinal (Get-PraGuiField 'Signin') 'Cert' -IgnoreCase))) -and (Test-PraGuiModified $_) }).Count
     $replicationLine=if ((Test-GuiOrdinalIn $action @('Convert','Recover','Finalize') -IgnoreCase) -and [bool](Get-PraGuiField 'Repl')) { "`nActive Directory replication before the sync: on" } else { '' }
-    $c.UsedText.Text="Environment: $(Get-PraGuiField 'Env')`nDomain controller: $(if (Get-PraGuiField 'Dc') { Get-PraGuiField 'Dc' } else { 'chosen automatically' })`nObjects: $source`nMailbox scope: $(Get-PraGuiField 'Scope')`nSign-in: $(if ((Test-GuiOrdinal (Get-PraGuiField 'Signin') 'Cert' -IgnoreCase)) { 'Certificate' } else { 'Interactive (WAM)' })$replicationLine" +
+    if ((Test-GuiOrdinalIn $action @('Convert','Recover','Finalize') -IgnoreCase) -and [bool](Get-PraGuiField 'Req')) { $replicationLine+="`nProtected folders required: on (an Apply stops before it writes if a folder is exposed)" }
+    if ((Test-GuiOrdinalIn $action @('Recover','Finalize') -IgnoreCase) -and $g.Controls.ContainsKey('F_ReqOrig')) {
+        foreach ($checkKey in $script:GuiTransferKeys.Keys) { if ([bool](Get-PraGuiField $checkKey)) { $replicationLine+=("`n{0} required: on" -f ([string]@{ ReqOrig='Original kept here'; ReqMatch='Configuration match'; ReqDomain='Same domain and tenant'; ReqLive='Live retention check'; ReqAuth='Shared secret required' }[$checkKey])) } }
+    }
+    $c.UsedText.Text="Environment: $(Get-PraGuiField 'Env')`nDomain controller: $(if (Get-PraGuiField 'Dc') { Get-PraGuiField 'Dc' } else { 'chosen automatically' })`nObjects: $source`nMailbox scope: $(if ($packageSelection) { if ($packageSelection.Scope) { [string]$packageSelection.Scope } else { 'All' } } else { Get-PraGuiField 'Scope' })`nSign-in: $(if ((Test-GuiOrdinal (Get-PraGuiField 'Signin') 'Cert' -IgnoreCase)) { 'Certificate' } else { 'Interactive (WAM)' })$replicationLine" +
         $(if ($changed) { "`n`n" + (ConvertTo-PraGuiPlural $changed 'value differs' 'values differ') + ' from the configuration file, for this run only.' } else { '' })
     $phase=Get-PraGuiPhase
     if (-not ($g.Run -and (Test-GuiOrdinal $g.Run.Request.Mode 'Preview' -IgnoreCase))) {
@@ -2658,7 +2910,7 @@ function Add-PraGuiEngineOutput {
 function Remove-PraGuiCsvGuard {
     <# The server CSV neutralises a leading = + - @ TAB or CR with an apostrophe (spreadsheet formula injection). The grid shows the value, not the guard. #>
     param([AllowEmptyString()][string]$Value)
-    if ($Value -cmatch "^'[=+\-@\t\r]") { return $Value.Substring(1) }
+    if ($Value -cmatch "^'(?:[=+\-@\t\r]|\s+[=+\-@])") { return $Value.Substring(1) }
     return $Value
 }
 
@@ -2931,9 +3183,14 @@ function Get-PraGuiPackageInfo {
 }
 
 function Get-PraGuiPackageCommand {
-    param([string]$Root, [string]$ConfigPath, [string]$Path, [string]$ResultPath, [string]$Environment, [string]$BackupFolder, [switch]$Import)
+    param([string]$Root, [string]$ConfigPath, [string]$Path, [string]$ResultPath, [string]$Environment, [string]$BackupFolder, [switch]$Import, [string[]]$Check = @(), [string]$KeyFile = '', [string]$TenantId = '', [string]$ProtectMode = '', [string]$ProtectKeyFile = '', [string]$ProtectThumbprint = '')
     $tokens=@('-NoProfile','-NonInteractive','-STA','-File',(Join-Path $Root 'module\PRA.Gui.Directory.ps1'),'-ConfigPath',$ConfigPath,'-ResultPath',$ResultPath,'-PackagePath',$Path,'-Environment',$Environment)
-    if ($Import) { $tokens+=@('-BackupFolder',$BackupFolder,'-Import') }
+    if ($ProtectMode) { $tokens+=@('-ProtectMode',$ProtectMode) }
+    if ($ProtectKeyFile) { $tokens+=@('-ProtectKeyFile',$ProtectKeyFile) }
+    if ($ProtectThumbprint) { $tokens+=@('-ProtectThumbprint',$ProtectThumbprint) }
+    if ($Import) { $tokens+=@('-BackupFolder',$BackupFolder,'-Import') + @($Check | ForEach-Object { '-' + $_ }) }
+    if ($Import -and $KeyFile) { $tokens+=@('-KeyFile',$KeyFile) }
+    if ($Import -and $TenantId) { $tokens+=@('-TenantId',$TenantId) }
     return [pscustomobject]@{ FilePath=(Get-PraGuiEngine); Arguments=(@($tokens | ForEach-Object { ConvertTo-PraGuiNativeArgument $_ }) -join ' ') }
 }
 
@@ -2953,7 +3210,14 @@ function Start-PraGuiNextPackageJob {
     Initialize-PraPrivateFolder (Join-Path $g.Root 'logs'); Initialize-PraPrivateFolder $folder
     $base=Join-Path $folder ('pkg-'+[guid]::NewGuid().ToString('N'))
     $import=(Test-GuiOrdinal $work.Mode 'Import')
-    $command=Get-PraGuiPackageCommand -Root $g.Root -ConfigPath $g.ConfigPath -Path ([string]$work.Path) -ResultPath ($base+'.json') -Environment ([string]$config.Environment) -BackupFolder ([string]$config.Storage.BackupFolder) -Import:$import
+    # The settings that decide the checks of an import are the ones of the window (the checkboxes follow the configuration file until they are changed).
+    $checks=@()
+    foreach ($pair in @(@('ReqDomain','RequireSameDomain'),@('ReqAuth','RequireAuthentication'))) {
+        $value=if ($g.Controls.ContainsKey('F_'+$pair[0])) { [bool](Get-PraGuiField $pair[0]) } else { [bool]($config.Transfer.($pair[1])) }
+        if ($value) { $checks+=$pair[1] }
+    }
+    if ([bool]$config.Transfer.Authenticate -or (Test-GuiOrdinalIn 'RequireAuthentication' $checks)) { $checks+='Authenticate' }
+    $command=Get-PraGuiPackageCommand -Root $g.Root -ConfigPath $g.ConfigPath -Path ([string]$work.Path) -ResultPath ($base+'.json') -Environment ([string]$config.Environment) -BackupFolder ([string]$config.Storage.BackupFolder) -Import:$import -Check $checks -KeyFile ([string]$config.Transfer.KeyFile) -TenantId ([string]$config.Cloud.TenantId) -ProtectMode ([string](Get-PraGuiValue $config.Storage 'Protect' 'Off')) -ProtectKeyFile ([string](Get-PraGuiValue $config.Storage 'KeyFile' '')) -ProtectThumbprint ([string](Get-PraGuiValue $config.Storage 'CertificateThumbprint' ''))
     $child=Start-PraGuiChildProcess $command $g.Root ($base+'.events.jsonl')
     $g.PkgJob=@{ Mode=[string]$work.Mode; Path=[string]$work.Path; Key=[string]$work.Key; Then=$work.Then; Process=$child.Process; Output=$child.Output; Errors=$child.Errors; ResultPath=($base+'.json'); Clock=[Diagnostics.Stopwatch]::StartNew() }
     $g.Timer.Start()
@@ -2964,6 +3228,7 @@ function Start-PraGuiPackageImport {
     param([string]$Path, [scriptblock]$Then)
     $g=$script:Gui
     if (-not $g.State -or -not $g.State.Config) { throw 'The configuration is not valid: fix it first.' }
+    if (([bool]$g.State.Config.Transfer.Authenticate -or [bool]$g.State.Config.Transfer.RequireAuthentication) -and -not [string]$g.State.Config.Transfer.KeyFile) { Add-PraGuiLine 'The shared secret is on and no Transfer.KeyFile is set: the window cannot ask for a passphrase, so the .auth file of the package cannot be checked here. Set Transfer.KeyFile in the configuration file (a key file made with -NewAuthKeyFile), or import the package with the command line.' 'Warn' }
     [void]$g.PkgQueue.Insert(0,@{ Mode='Import'; Path=$Path; Key=''; Then=$Then })
     Set-PraGuiBusy $true
     Add-PraGuiLine ('Importing {0}: checksums first, then extraction in a staging folder (the window stays responsive).' -f (Split-Path $Path -Leaf))
@@ -3004,7 +3269,11 @@ function Complete-PraGuiImport {
         }
         if ($g.SelectedBatch) { break }
     }
+    foreach ($line in @(Get-PraGuiValue $Result 'Lines' @())) { Add-PraGuiLine ([string](Get-PraGuiValue $line 'Text' '')) $(if (Test-GuiOrdinal ([string](Get-PraGuiValue $line 'Status' 'Info')) 'Warn') { 'Warn' } else { 'Info' }) }
     Add-PraGuiLine ('Package {0} imported: {1} folder(s) verified in {2}' -f (Split-Path $Job.Path -Leaf),$folders.Count,$folder) 'Ok'
+    $importedSelection=Get-PraGuiValue $Result 'Selection' $null
+    if ($importedSelection -and [string](Get-PraGuiValue $importedSelection 'Note' '')) { Add-PraGuiLine ('The package carries a selection that this version does not read in full ({0}): what cannot be read is ignored.' -f [string](Get-PraGuiValue $importedSelection 'Note' '')) 'Warn' }
+    if ($importedSelection -and ([string](Get-PraGuiValue $importedSelection 'Identity' '') -or ([string](Get-PraGuiValue $importedSelection 'Scope' '') -and -not (Test-GuiOrdinal ([string](Get-PraGuiValue $importedSelection 'Scope' '')) 'All' -IgnoreCase)))) { Add-PraGuiLine ('The package was made for {0}: the run uses exactly these objects.' -f (Get-PraGuiSelectionText ([pscustomobject]@{ Identity=[string](Get-PraGuiValue $importedSelection 'Identity' ''); Scope=[string](Get-PraGuiValue $importedSelection 'Scope' '') }))) 'Info' }
     Reset-PraGuiPreview
     Update-PraGuiView
     if ($Job.Then) { & $Job.Then ($null -ne $g.SelectedBatch) }
@@ -3112,6 +3381,11 @@ function Update-PraGuiNext {
         }
         $stepNumber=0
         foreach ($line in $syncLines) { $stepNumber++; Add-PraGuiNextStep $stepNumber ([string]$line) }
+        $sentIdentity=[string](Get-PraGuiValue $r 'transferPackageIdentity' ''); $sentScope=[string](Get-PraGuiValue $r 'transferPackageScope' '')
+        if ($sentIdentity -or $sentScope) {
+            $stepNumber++
+            Add-PraGuiNextStep $stepNumber ('This package was made for {0}. The console of the {1} server reads that from the package when you import it and uses exactly these objects; on the command line, give the same option (the command above carries it).' -f (Get-PraGuiSelectionText ([pscustomobject]@{ Identity=$sentIdentity; Scope=$sentScope })), $target)
+        }
         Add-PraGuiNextStep ($stepNumber+1) "Copy the two files $packageLeaf and $packageLeaf.sha256 to the $target server, both into the same folder, anywhere you like. The .zip carries everything the next part needs; the .sha256 file lets the tool check it. Do not rename them."
         Add-PraGuiNextStep ($stepNumber+2) "On the $target server, open this console (Invoke-PraRemoteMailbox.ps1 -Gui)."
         Add-PraGuiNextStep ($stepNumber+3) "Choose $taskName, $continue. Or drop both files in $inbox : the package is listed by itself."
@@ -3159,9 +3433,18 @@ function Assert-PraGuiUnder {
     param([string]$Path, [string]$Folder)
     if (-not $Path) { return '' }
     if (-not $Folder) { throw 'The configuration is not valid: nothing is opened.' }
-    $full=[IO.Path]::GetFullPath($Path); $root=[IO.Path]::GetFullPath($Folder).TrimEnd('\')+'\'
+    # The physical locations are compared (junctions, symbolic links, SUBST and 8.3 names resolved), as the engine does for its own folders.
+    try { $full=Get-PraPhysicalPath $Path; $root=(Get-PraPhysicalPath $Folder).TrimEnd('\')+'\' }
+    catch { throw ('Refused: {0} cannot be resolved to its physical location, so nothing is opened.' -f $Path) }
     if (-not $full.StartsWith($root,[StringComparison]::OrdinalIgnoreCase)) { throw ('Refused: {0} is not inside {1}.' -f $full,$root.TrimEnd('\')) }
     return $full
+}
+
+function Get-PraGuiExplorerArgument {
+    <# The argument of Explorer for a file: /select with the path quoted (a Windows path holds no quote), or, when the path holds a comma that /select cannot take, the folder of the file. #>
+    param([string]$Path)
+    if ($Path.Contains(',')) { return ('"{0}"' -f (Split-Path $Path -Parent)) }
+    return ('/select,"{0}"' -f $Path)
 }
 
 function Open-PraGuiPath {
@@ -3169,8 +3452,9 @@ function Open-PraGuiPath {
     if (-not $Path) { return }
     if (-not (Test-Path -LiteralPath $Path)) { throw "File/folder missing: $Path" }
     if ($Select -and (Test-Path -LiteralPath $Path -PathType Leaf)) {
-        # Explorer opens the folder with the file selected (an archive is never opened or run).
-        $null=[Diagnostics.Process]::Start('explorer.exe',('/select,"{0}"' -f $Path))
+        # Explorer opens the folder with the file selected (an archive is never opened or run). The program is the one of the Windows folder, never found through the search path.
+        # A comma cannot be quoted for /select: the folder of such a file is opened without selecting it.
+        $null=[Diagnostics.Process]::Start((Join-Path $env:SystemRoot 'explorer.exe'),(Get-PraGuiExplorerArgument $Path))
         return
     }
     if ($Folder -and (Test-Path -LiteralPath $Path -PathType Leaf)) { $Path=Split-Path $Path -Parent }
@@ -3181,7 +3465,7 @@ function Open-PraGuiPath {
     try { $null=[Diagnostics.Process]::Start($info) }
     catch {
         # A configuration file without an associated editor opens in Notepad.
-        if (Test-GuiOrdinal $extension '.psd1' -IgnoreCase) { $null=[Diagnostics.Process]::Start('notepad.exe',('"{0}"' -f $Path)) } else { throw }
+        if (Test-GuiOrdinal $extension '.psd1' -IgnoreCase) { $null=[Diagnostics.Process]::Start((Join-Path $env:SystemRoot 'System32\notepad.exe'),('"{0}"' -f $Path)) } else { throw }
     }
 }
 
@@ -3559,7 +3843,7 @@ function New-PraGuiXmlNamespace {
 function New-PraGuiWindow {
     <# Constructs and binds the window without ShowDialog and without starting an operation. -PrerequisiteProbe replaces the real detection (tests, screenshots); with it, Microsoft 365 is not tested unless -NetworkProbe (a task per host) is given too; the Entra Connect check is likewise made only with -SyncProbe. #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$Root, [string]$ConfigPath='', [string]$Version='', [ValidateSet('System','Light','Dark')][string]$Theme='System', [scriptblock]$PrerequisiteProbe, [scriptblock]$IdentityProbe, [scriptblock]$GroupProbe, [scriptblock]$NetworkProbe, [double]$NetworkSeconds=3, [scriptblock]$SyncProbe, [double]$SyncSeconds=20)
+    param([Parameter(Mandatory)][string]$Root, [string]$ConfigPath='', [string]$Version='', [ValidateSet('System','Light','Dark')][string]$Theme='System', [scriptblock]$PrerequisiteProbe, [scriptblock]$IdentityProbe, [scriptblock]$GroupProbe, [scriptblock]$NetworkProbe, [double]$NetworkSeconds=3, [scriptblock]$SyncProbe, [double]$SyncSeconds=20, [scriptblock]$FolderProbe)
     if ((-not (Test-GuiOrdinal ([Threading.Thread]::CurrentThread.GetApartmentState()) 'STA' -IgnoreCase))) { throw 'WPF requires an STA host (pwsh.exe -STA).' }
     if ($script:Gui -and $script:Gui.Run) { throw 'Cannot replace a window while its engine is running.' }
     if ($script:Gui -and $script:Gui.Form.IsVisible) { throw 'A PRA window is already open in this host.' }
@@ -3580,8 +3864,9 @@ function New-PraGuiWindow {
     $probe=if ($PrerequisiteProbe) { $PrerequisiteProbe } else { { param($Request) Get-PraGuiPrerequisite @Request } }
     $netProbe=if ($NetworkProbe) { $NetworkProbe } elseif ($PrerequisiteProbe) { $null } else { { param($HostName,$Seconds) Start-PraGuiHttpsProbe $HostName $Seconds } }
     $syncProbe=if ($SyncProbe) { $SyncProbe } elseif ($PrerequisiteProbe) { $null } else { { param($Server,$Seconds) Start-PraSyncProbe -Server $Server -TimeoutSeconds ([int][Math]::Max(5,[Math]::Ceiling($Seconds))) } }
+    $folderProbe=if ($FolderProbe) { $FolderProbe } elseif ($PrerequisiteProbe) { $null } else { { param($Root,$Config) Get-PraFolderExposure -Root $Root -Config $Config } }
     $script:Gui=@{
-        Form=$form; Controls=$controls; Timer=$timer; Root=[IO.Path]::GetFullPath($Root); ConfigPath=$ConfigPath; InitialConfigPath=$ConfigPath
+        FolderProbe=$folderProbe; FolderResult=$null; Form=$form; Controls=$controls; Timer=$timer; Root=[IO.Path]::GetFullPath($Root); ConfigPath=$ConfigPath; InitialConfigPath=$ConfigPath
         PkgCache=@{}; PkgQueue=(New-Object 'Collections.Generic.List[object]'); PkgJob=$null
         State=$null; Run=$null; OuLookup=$null; IdLookup=$null; IdentityProbe=$IdentityProbe; GroupProbe=$GroupProbe; Pending=$null; LastResult=$null; LastRun=$null; Model=$null; Updating=1; InTick=$false; Page=1
         Action=''; Mode='New'; SelectedBatch=$null; BatchFilter=''; EnvLock=$null; EnvSaved=$null; Defaults=$null; Detect=$null; Probe=$probe; NetProbe=$netProbe; NetSeconds=$NetworkSeconds; NetJob=$null; NetResult=$null
@@ -3635,6 +3920,8 @@ function New-PraGuiWindow {
     $c.F_ExpOnce.Add_Checked({ Invoke-PraGuiChange }); $c.F_ExpOnce.Add_Unchecked({ Invoke-PraGuiChange })
     $c.F_AcceptRetention.Add_Checked({ Invoke-PraGuiChange }); $c.F_AcceptRetention.Add_Unchecked({ Invoke-PraGuiChange })
     $c.F_Repl.Add_Checked({ Invoke-PraGuiChange }); $c.F_Repl.Add_Unchecked({ Invoke-PraGuiChange })
+    $c.F_Req.Add_Checked({ Invoke-PraGuiChange }); $c.F_Req.Add_Unchecked({ Invoke-PraGuiChange })
+    foreach ($checkKey in $script:GuiTransferKeys.Keys) { $c[('F_'+$checkKey)].Add_Checked({ Invoke-PraGuiChange }); $c[('F_'+$checkKey)].Add_Unchecked({ Invoke-PraGuiChange }) }
     # The identity is looked up when the field loses the focus or Enter is pressed; typing again clears the answer.
     $c.F_Identity.Add_TextChanged({ if ($script:Gui.Updating -eq 0) { Set-PraGuiIdentityInfo '' } })
     $c.F_Identity.Add_LostFocus({ if ($script:Gui.Updating -eq 0 -and $script:Gui.Page -eq 2) { try { Start-PraGuiIdentityLookup } catch { Set-PraGuiIdentityInfo $_.Exception.Message 'Warn' } } })
@@ -3717,8 +4004,8 @@ Export-ModuleMember -Function Show-PraGui,Remove-PraGuiOldLog,New-PraGuiWindow,N
 # SIG # Begin signature block
 # MIImKgYJKoZIhvcNAQcCoIImGzCCJhcCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCD05cgf+YH0YuMD
-# a6anLidHB+LvUN6i9HMKaUWo32pQAqCCDW8wggZyMIIEWqADAgECAghkM1HTxzif
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAyKvU8gUzoEcnp
+# w7HOcwDFL6ggjSKTP1gCSkmaT6YaKaCCDW8wggZyMIIEWqADAgECAghkM1HTxzif
 # CDANBgkqhkiG9w0BAQsFADB8MQswCQYDVQQGEwJVUzEOMAwGA1UECAwFVGV4YXMx
 # EDAOBgNVBAcMB0hvdXN0b24xGDAWBgNVBAoMD1NTTCBDb3Jwb3JhdGlvbjExMC8G
 # A1UEAwwoU1NMLmNvbSBSb290IENlcnRpZmljYXRpb24gQXV0aG9yaXR5IFJTQTAe
@@ -3795,23 +4082,23 @@ Export-ModuleMember -Function Show-PraGui,Remove-PraGuiOldLog,New-PraGuiWindow,N
 # A1UEAwwrU1NMLmNvbSBDb2RlIFNpZ25pbmcgSW50ZXJtZWRpYXRlIENBIFJTQSBS
 # MQIQBof4ljXihJpmCqqt2mhAWzANBglghkgBZQMEAgEFAKCBhDAYBgorBgEEAYI3
 # AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEEMBwGCisG
-# AQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCC6jkREAdsP
-# 9AvCQwBQwlMjxymFIeSCaxbpXTElC5RtgjANBgkqhkiG9w0BAQEFAASCAgCJYGcA
-# FjZeTeIB6pGm7ZFdS39OlBWKj7dmt889AnAslVrQRlG5PpC9AQnt1HlhunO2pae3
-# OV6fI4HDtSBElUIL5FOuvK9Gtouh4DYbu1VI4rj6FpMcjyMIstLMrhNDzxutttoR
-# Vt+45IbcN/V9+zMbeJtxvqUIIF7b1uyw4BLP9wOtCYQDZOu71h4jxHQFTwVs5WYW
-# lwXGtP8wjmwFXS21Jj+m5S5Vq94BeXp+6ICdSbVg1lggN6lkagxHEsFRlZDpBR1b
-# Cbtxe6Qy1fB2zNrtkgklFhO8psRYi1KcTL3B85BG7kaqsat8Aw/IcXDdkKm+LlYi
-# tozyOnZShd83HaOk3ONHc7WHj/fIFrwrjv1bJ82TyL3Z9d0SmTrz3bPZHZK+6MyJ
-# +px19XjJsvvSgIpQ20zdwAxNG+iPQ8060E/ymvR8J4TKtiIkOLm8VrhfcFDcAG7A
-# TSvvZLmy84pyHdJ0512lTiQ1KmL1mkg7gvDX+4E4E5Mx6o2ROcaOGcvvbg91rI9L
-# eMpkMyMwQJsRIJ6+c5KKxpUI/ey2pPtxcLXQ/qrJME2TrW9rD5I0kqanhBnoZPFE
-# MbqrePY5QEPFwOJbX9FA1b4JGeaszDbDbsqWEcAujmr2EAZ1FLp6ge1yRl1L/hmn
-# YUdqwVePze515JCqIvMfhWy2ROg/fNz+JU5VzqGCFM4wghTKBgorBgEEAYI3AwMB
+# AQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBHfi5sJc19
+# NLcafCX4s5vHgb8VpUuqNtugO+GjEHmhLTANBgkqhkiG9w0BAQEFAASCAgBV3gPS
+# ecMzjQTkLTZMEmlbM5sCRXLWgPw5qjJiDjR4khSAmMEHbAK6WAAc1NCNCDRjFHGv
+# WlnAAoEhhGwlOK20WzI1g5jCub0fuDqyR57v/PkaKkb2h5RRXA6RluOfzXs8elXm
+# 4JMPnOkcJQEP3gLAFZHwI/25nmF41MyzLdrZw3PaKlMXMwwXnkGZy1FeiBT8hD1S
+# d5fQngHVJnpJtjS4sRp3zDXNaNtt3G/AHHgDZBj3Tr1ZVGJnPJpKXBFqis8up9iK
+# AWJRDhX+RU1mvkSsmZtEK9R69I0tbrc+h0IfFOKmRDHk4Ms4KokxVFznaTk1eZb6
+# o3dVVfqU9ux4/Jj3OQsF9MT3OE/TXfxxsFe439dHKNHLsFyyqvThQ33ksUubzmsx
+# sfPTmARZXlzVVFWEvRTBxzO3QOIgKVFGr5zciFjb9gLTvF/zr6sT5uW/Api4OWDg
+# ckqtXf1lM6fBvtR9LuJQLYh1oZhV9KPcjz1k8uBVsQkodqVHp1UJlR7/4u69Kzs7
+# zltQBCf8DwiGlvWCI5uoAm0McemUMOEK9C/Zh4THhhwlZTCp6M+xIJltwJCI7GZ4
+# JGOqCKtzjVtgtAY+r/DpXdjHmoYzqk7D8PILgZd0kx4zDvUqnfdWTsJ2+vmyHS/u
+# HJydK6qOs+bTMTFqGWqkb+39q7CywiMiJzGF86GCFM4wghTKBgorBgEEAYI3AwMB
 # MYIUujCCFLYGCSqGSIb3DQEHAqCCFKcwghSjAgEDMQ0wCwYJYIZIAWUDBAIBMIGJ
 # BgsqhkiG9w0BCRABBKB6BHgwdgIBAQYMKwYBBAGCqTABAwYBMDEwDQYJYIZIAWUD
-# BAIBBQAEIP5xzjzjo9N5w0DdkREO6ckmN96no92WrLGCN9JjTAWaAghwSTsDlagY
-# 3BgPMjAyNjExMjIyMTEyMTZaMAMCAQECEFtMu8J/ITiodkoWwb0FdkOgghGnMIIE
+# BAIBBQAEIDzq2FIGvUxk1koIty3Yn2uOQWke9TToKmM+KYmq3oo5AghrAwU+rkWP
+# ERgPMjAyNjExMjgxNDMxNTJaMAMCAQECEAXB8AQWhdrcx/JakkxPnVOgghGnMIIE
 # 8zCCAtugAwIBAgIQVEP4N71a7hgBhHK4XNqO4zANBgkqhkiG9w0BAQsFADByMQsw
 # CQYDVQQGEwJVUzEOMAwGA1UECAwFVGV4YXMxEDAOBgNVBAcMB0hvdXN0b24xETAP
 # BgNVBAoMCFNTTCBDb3JwMS4wLAYDVQQDDCVTU0wuY29tIFRpbWVzdGFtcGluZyBJ
@@ -3910,13 +4197,13 @@ Export-ModuleMember -Function Show-PraGui,Remove-PraGuiOldLog,New-PraGuiWindow,N
 # czEQMA4GA1UEBwwHSG91c3RvbjERMA8GA1UECgwIU1NMIENvcnAxLjAsBgNVBAMM
 # JVNTTC5jb20gVGltZXN0YW1waW5nIElzc3VpbmcgUlNBIENBIDICEFRD+De9Wu4Y
 # AYRyuFzajuMwCwYJYIZIAWUDBAIBoIIBYDAaBgkqhkiG9w0BCQMxDQYLKoZIhvcN
-# AQkQAQQwHAYJKoZIhvcNAQkFMQ8XDTI2MTEyMjIxMTIxNlowKAYJKoZIhvcNAQk0
-# MRswGTALBglghkgBZQMEAgGhCgYIKoZIzj0EAwIwLwYJKoZIhvcNAQkEMSIEIM+d
-# tUbCRvfalsTJFkQ+rH1++299CQ1Ov/Wn9q298IVXMIHIBgsqhkiG9w0BCRACLzGB
+# AQkQAQQwHAYJKoZIhvcNAQkFMQ8XDTI2MTEyODE0MzE1MlowKAYJKoZIhvcNAQk0
+# MRswGTALBglghkgBZQMEAgGhCgYIKoZIzj0EAwIwLwYJKoZIhvcNAQkEMSIEID37
+# 09xYqHalXvOpIP1jzdvmXkAa0byisoH6dZaI/uMEMIHIBgsqhkiG9w0BCRACLzGB
 # uDCBtTCBsjCBrwQgV0/qF6r6XnxqK5sIyZixc15FCzhzykTmokygkw5j87AwgYow
 # dqR0MHIxCzAJBgNVBAYTAlVTMQ4wDAYDVQQIDAVUZXhhczEQMA4GA1UEBwwHSG91
 # c3RvbjERMA8GA1UECgwIU1NMIENvcnAxLjAsBgNVBAMMJVNTTC5jb20gVGltZXN0
 # YW1waW5nIElzc3VpbmcgUlNBIENBIDICEFRD+De9Wu4YAYRyuFzajuMwCgYIKoZI
-# zj0EAwIERzBFAiEA0F9XdnM+lbi5Kka3Y1ZlC2qJAR+eL4do7tfEYuN10ZYCIHZF
-# +VQrPcFV2zCfW4QAB1KVcLIAaTFXtZY+8c3Wkw8L
+# zj0EAwIERzBFAiA3JlUsOUa8+yUj5qFD3LHedWw8lUCMC27Zq5Y/MgSUiQIhAP/8
+# oi5kH9Hcjtt0XF+EdE7ifySiNaicYmGEymmcmHPT
 # SIG # End signature block

@@ -1,4 +1,4 @@
-﻿#Requires -Version 7.5
+﻿#Requires -Version 7.6
 # Synthetic only: no AD, Exchange, Graph, network or production configuration.
 BeforeAll {
     $script:GuiEvidence=Join-Path $PSScriptRoot ('evidence\gui-'+[guid]::NewGuid().ToString('N'))
@@ -310,6 +310,9 @@ Describe 'Remote GUI local metadata and content guards' {
         $wrong=New-GuiTestBatch $runtime 'Recover'
         $state=Read-PraGuiState $runtime.Root $runtime.Config
         { Resolve-PraGuiBatch $wrong.Path 'RecoverFinalize' $state } | Should -Throw
+        $cloudBatch=New-GuiTestBatch $runtime 'Convert'
+        Write-GuiTestFile $runtime.Config "@{Environment='GuiSynthetic'; Scope=@{Mode='Csv';CsvPath='.\missing-on-cloud-server.csv'};Licensing=@{Enabled=`$false};EntraConnect=@{Sync=`$false}}"
+        Get-PraGuiGuard $runtime.Root $runtime.Config (New-PraGuiRequest -Action Convert -Phase Cloud -Batch $cloudBatch.Path) | Should -Not -BeNullOrEmpty
     }
 }
 
@@ -992,9 +995,9 @@ exit 0
                 $box = { param($text) [pscustomobject]@{ Text = $text } }
                 $radio = { param($on) [pscustomobject]@{ IsChecked = $on } }
                 $script:Gui = @{
-                    Defaults = @{ Env = 'PROD'; Dc = 'dc01.example.invalid'; Tenant = 'contoso.onmicrosoft.com'; Org = 'Contoso.onmicrosoft.com'; AppId = 'AAAA'; Thumb = 'ABCDEF'; Repl = $false }
+                    Defaults = @{ Env = 'PROD'; Dc = 'dc01.example.invalid'; Tenant = 'contoso.onmicrosoft.com'; Org = 'Contoso.onmicrosoft.com'; AppId = 'AAAA'; Thumb = 'ABCDEF'; Repl = $false; Req = $false }
                     Controls = @{ F_Env = (& $box 'prod'); F_Dc = (& $box 'DC01.EXAMPLE.INVALID'); F_Tenant = (& $box 'CONTOSO.ONMICROSOFT.COM'); F_Org = (& $box 'contoso.onmicrosoft.com')
-                        F_AppId = (& $box 'aaaa'); F_Thumb = (& $box 'abcdef'); F_Repl = (& $radio $false); S_Signin_Cert = (& $radio $true); S_Signin_Wam = (& $radio $false) } }
+                        F_AppId = (& $box 'aaaa'); F_Thumb = (& $box 'abcdef'); F_Repl = (& $radio $false); F_Req = (& $radio $false); S_Signin_Cert = (& $radio $true); S_Signin_Wam = (& $radio $false) } }
                 $same = Get-PraGuiOverride
                 $modifiedEnv = Test-PraGuiModified 'Env'
                 $script:Gui.Controls.F_Env.Text = 'OTHER'
@@ -2238,6 +2241,9 @@ Describe 'Release 3.2.0 - the console continues a partial batch, or a batch whos
         $package = & (Get-Module PRA.Gui) { param($Item) Get-PraTransferPackageName -Kind Convert -Environment $Item.Environment -BatchId $Item.BatchId } $inbox
         Write-GuiTestFile (Join-Path $backups ('Inbox\' + $package)) 'synthetic package'
         $items['inbox'] = $inbox
+        $verifiedOnly = & $makeBatch 'plain' $false
+        Write-GuiTestJson (Join-Path $backups ('Imported\' + $verifiedOnly.BatchId + '.verified.json')) @{ Origin = 'Package'; Path = $verifiedOnly.Folder }
+        $items['verified'] = $verifiedOnly
         $reasons = & (Get-Module PRA.Gui) {
             param($Items, $Folder)
             $saved = $script:Gui
@@ -2254,9 +2260,9 @@ Describe 'Release 3.2.0 - the console continues a partial batch, or a batch whos
             finally { $script:Gui = $saved }
         } $items $backups
         foreach ($sync in $false, $true) {
-            foreach ($kind in 'plain', 'partial', 'failed', 'inbox') {
+            foreach ($kind in 'plain', 'partial', 'failed', 'inbox', 'verified') {
                 foreach ($role in 'Cloud', 'AD', 'Both') {
-                    $name = if ($kind -eq 'inbox') { 'inbox' } else { $kind + '-True' }
+                    $name = if ($kind -in 'inbox', 'verified') { $kind } else { $kind + '-True' }
                     $reasons[$role + '-' + $sync + '-' + $name] | Should -Not -Match 'finish it here' -Because ('imported batch, role ' + $role + ', sync ' + $sync + ', ' + $kind)
                 }
             }
@@ -2937,5 +2943,360 @@ Describe 'Release 3.2.0 - the console does not keep a batch journal open after i
         finally { Remove-Variable PraGuiJournalCase -Scope Global -ErrorAction SilentlyContinue }
         $completed | Should -BeTrue
         { [IO.File]::Open($journal, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None).Dispose() } | Should -Not -Throw -Because 'the engine appends to this journal'
+    }
+}
+
+Describe 'Release 3.3.0 - console: the paths it opens, the spreadsheet guard, and the lights that the configuration and the exposure check decide (production Gui module, synthetic)' -Tag 'Release330B' {
+    BeforeAll {
+        $script:NewOpenRoot = {
+            $root = Join-Path $script:GuiEvidence ('open-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+            foreach ($folder in 'logs', 'outside') { $null = New-Item -ItemType Directory -Path (Join-Path $root $folder) -Force }
+            Write-GuiTestFile (Join-Path $root 'logs\a.log') 'a'
+            Write-GuiTestFile (Join-Path $root 'logs\b,c.log') 'b'
+            Write-GuiTestFile (Join-Path $root 'outside\secret.log') 's'
+            $root
+        }
+    }
+    It 'compares physical locations: a file inside the folder is opened (in any letter case, with a comma), a junction that leaves the folder is refused' {
+        $root = & $script:NewOpenRoot
+        $logs = Join-Path $root 'logs'
+        $junction = Join-Path $logs 'link'
+        $null = New-Item -ItemType Junction -Path $junction -Target (Join-Path $root 'outside')
+        try {
+            $check = { param($Path, $Folder) InModuleScope PRA.Gui -Parameters @{ Path = $Path; Folder = $Folder } { param($Path, $Folder) Assert-PraGuiUnder $Path $Folder } }
+            (& $check (Join-Path $logs 'a.log') $logs) | Should -BeExactly (Join-Path $logs 'a.log')
+            (& $check (Join-Path $logs 'A.LOG') $logs.ToUpperInvariant()) | Should -BeLike '*a.log'
+            (& $check (Join-Path $logs 'b,c.log') $logs) | Should -BeExactly (Join-Path $logs 'b,c.log')
+            (& $check '' $logs) | Should -BeExactly ''
+            { & $check (Join-Path $junction 'secret.log') $logs } | Should -Throw '*Refused*is not inside*'
+            { & $check (Join-Path $root 'outside\secret.log') $logs } | Should -Throw '*Refused*is not inside*'
+            { & $check (Join-Path $logs 'a.log') '' } | Should -Throw '*nothing is opened*'
+        }
+        finally { [IO.Directory]::Delete($junction) }
+    }
+    It 'starts Explorer and Notepad from the Windows folder, and opens the folder of a file whose path holds a comma instead of selecting it' {
+        (InModuleScope PRA.Gui { Get-PraGuiExplorerArgument 'C:\Data\a.log' }) | Should -BeExactly '/select,"C:\Data\a.log"'
+        (InModuleScope PRA.Gui { Get-PraGuiExplorerArgument 'C:\Data\b,c.log' }) | Should -BeExactly '"C:\Data"'
+        $text = [IO.File]::ReadAllText($script:GuiModule)
+        $text | Should -Not -Match "Process\]::Start\('(explorer|notepad)\.exe'"
+        $text | Should -Match "Join-Path \`$env:SystemRoot 'explorer\.exe'"
+        $text | Should -Match "Join-Path \`$env:SystemRoot 'System32\\notepad\.exe'"
+    }
+    It 'removes the guard of a formula that the CSV of the engine puts after leading spaces, and only that' {
+        foreach ($case in @(@("'=cmd", '=cmd'), @("' +1", ' +1'), @("'  `t@sum", "  `t@sum"), @("'plain", "'plain"), @('=cmd', '=cmd'))) {
+            (InModuleScope PRA.Gui -Parameters @{ Value = $case[0] } { param($Value) Remove-PraGuiCsvGuard $Value }) | Should -BeExactly $case[1]
+        }
+    }
+    It 'does not send a request to Microsoft 365 or to the Entra Connect server when Console.NetworkProbes is Off, in any letter case, and says so in the lights' -ForEach @(@{ Value = 'Off' }, @{ Value = 'oFF' }, @{ Value = 'OFF' }) {
+        $result = InModuleScope PRA.Gui -Parameters @{ Value = $Value } {
+            param($Value)
+            $saved = $script:Gui
+            try {
+                $detect = [pscustomobject]@{ Lights = @([ordered]@{ Name = 'Entra Connect sync'; Status = 'Ok'; Detail = 'configured' }); AD = $true; Cloud = $true; Role = 'Both' }
+                $probe = { throw 'a probe was started' }
+                $script:Gui = @{ State = @{ Config = @{ Console = @{ NetworkProbes = $Value }; EntraConnect = @{ Sync = $true; Server = 'sync.contoso.invalid' } } }; Detect = $detect; NetProbe = $probe; SyncProbe = $probe; NetJob = $null; NetResult = $null; SyncJob = $null; SyncResult = $null }
+                Add-PraGuiNetworkLight
+                Add-PraGuiSyncLight
+                [pscustomobject]@{ Off = (Test-PraGuiProbesOff); Lights = @($detect.Lights | ForEach-Object { $_.Name + '|' + $_.Status + '|' + $_.Detail }) }
+            }
+            finally { $script:Gui = $saved }
+        }
+        $result.Off | Should -BeTrue
+        ($result.Lights -join "`n") | Should -BeLike '*Entra Connect sync|Info|Not tested from this window (Console.NetworkProbes is Off)*sync.contoso.invalid*'
+        ($result.Lights -join "`n") | Should -BeLike '*Microsoft 365 reachable|Info|Not tested (Console.NetworkProbes is Off*'
+    }
+    It 'keeps the tests of Auto: nothing is skipped, and a missing Console section means Auto' {
+        $off = InModuleScope PRA.Gui {
+            $saved = $script:Gui
+            try {
+                $script:Gui = @{ State = @{ Config = @{ Console = @{ NetworkProbes = 'Auto' } } } }; $a = Test-PraGuiProbesOff
+                $script:Gui = @{ State = @{ Config = @{ Environment = 'X' } } }; $b = Test-PraGuiProbesOff
+                $script:Gui = $null; $c = Test-PraGuiProbesOff
+                @($a, $b, $c)
+            }
+            finally { $script:Gui = $saved }
+        }
+        @($off | Where-Object { $_ }).Count | Should -Be 0
+    }
+    It 'adds one light for the folder permissions: green when nothing is exposed, amber with the command that removes the rights, asked once until Refresh' {
+        $lights = InModuleScope PRA.Gui {
+            $saved = $script:Gui
+            try {
+                $calls = [pscustomobject]@{ Count = 0 }
+                $answer = [pscustomobject]@{ Findings = @([pscustomobject]@{ Fix = 'icacls "C:\PRA\Backups" /remove:g *S-1-5-32-545' }); Checked = 5 }
+                $clean = [pscustomobject]@{ Findings = @(); Checked = 5 }
+                $detect = [pscustomobject]@{ Lights = @(); AD = $true; Cloud = $true; Role = 'Both' }
+                $script:Gui = @{ State = @{ Config = @{ Environment = 'X' } }; Root = 'C:\PRA'; Detect = $detect; FolderResult = $null; FolderProbe = { param($Root, $Config) $calls.Count++; $answer }.GetNewClosure() }
+                Add-PraGuiFolderLight; Add-PraGuiFolderLight
+                $first = @($detect.Lights | ForEach-Object { $_.Name + '|' + $_.Status + '|' + $_.Detail })
+                $script:Gui.FolderProbe = { param($Root, $Config) $calls.Count++; $clean }.GetNewClosure()
+                $detect2 = [pscustomobject]@{ Lights = @(); AD = $true; Cloud = $true; Role = 'Both' }; $script:Gui.Detect = $detect2
+                Add-PraGuiFolderLight -Refresh
+                [pscustomobject]@{ First = $first; Calls = $calls.Count; Second = @($detect2.Lights | ForEach-Object { $_.Name + '|' + $_.Status }) }
+            }
+            finally { $script:Gui = $saved }
+        }
+        $lights.First.Count | Should -Be 2
+        $lights.First[0] | Should -BeLike 'Folder permissions|Warn|*icacls "C:\PRA\Backups" /remove:g *S-1-5-32-545*Nothing is blocked*'
+        $lights.Calls | Should -Be 2
+        $lights.Second | Should -Be @('Folder permissions|Ok')
+    }
+    It 'has a checkbox for Security.RequireProtectedFolders like the other run settings: a key, a row, a reset, a default from the configuration file and an override' {
+        $text = [IO.File]::ReadAllText($script:GuiModule)
+        $text | Should -Match "GuiSettingKeys = @\('Env'.*'Repl','Req','ExpConfig'\)"
+        $text | Should -Match 'Req=\[bool\]\$cfg\.Security\.RequireProtectedFolders'
+        $text | Should -Match 'override\.Security=@\{ RequireProtectedFolders='
+        $xaml = [IO.File]::ReadAllText((Join-Path $script:GuiProjectRoot 'module\PRA.Gui.xaml'))
+        foreach ($name in 'Row_Req', 'M_Req', 'R_Req', 'F_Req') { $xaml | Should -Match ('x:Name="' + $name + '"') }
+    }
+    It 'follows the configuration file for the checkbox, marks it when it differs and passes the override to the engine (real window, synthetic probes)' {
+        $runtime = New-GuiTestRoot
+        Write-GuiTestFile $runtime.Config "@{Environment='GuiSynthetic'; Scope=@{Mode='Auto'}; Licensing=@{Enabled=`$false}; EntraConnect=@{Sync=`$true;Server='sync.contoso.invalid'}; Execution=@{Phase='AD'}; Console=@{NetworkProbes='oFf'}; Security=@{RequireProtectedFolders=`$true}}"
+        $probe = Join-Path $runtime.Root 'req-probe.ps1'
+        Write-GuiTestFile $probe @'
+param($Common,$Gui,$Root,$Config)
+$ErrorActionPreference='Stop'
+Import-Module $Common -Force
+Import-Module $Gui -Force
+function Pump([int]$Milliseconds=60){
+ $frame=New-Object Windows.Threading.DispatcherFrame
+ $pump=New-Object Windows.Threading.DispatcherTimer
+ $pump.Interval=[timespan]::FromMilliseconds($Milliseconds);$pump.Tag=$frame
+ $pump.Add_Tick({param($s)$s.Tag.Continue=$false;$s.Stop()})
+ $pump.Start();[Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+function Click($Window,[string]$Name){ $Window.Controls[$Name].RaiseEvent((New-Object Windows.RoutedEventArgs ([Windows.Controls.Button]::ClickEvent))) }
+$detect={ param($Request) [pscustomobject]@{ Lights=@([ordered]@{Name='RSAT ActiveDirectory';Status='Ok';Detail='synthetic'},[ordered]@{Name='Entra Connect sync';Status='Ok';Detail='configured'}); AD=$true; Cloud=$true; Role='Both' } }
+$net={ param($HostName,$Seconds) throw 'a network probe was started' }
+$folders={ param($Root,$Config) [pscustomobject]@{ Findings=@([pscustomobject]@{ Fix='icacls "C:\PRA" /remove:g *S-1-1-0' }); Checked=3 } }
+$g=New-PraGuiWindow -Root $Root -ConfigPath $Config -Version 'Synthetic' -PrerequisiteProbe $detect -NetworkProbe $net -SyncProbe $net -FolderProbe $folders
+$g.Form.Show()
+try {
+ $c=$g.Controls
+ Pump 200
+ if(-not $c.F_Req.IsChecked){throw 'The checkbox does not follow Security.RequireProtectedFolders of the configuration file'}
+ if($c.M_Req.Visibility -ne 'Collapsed'){throw 'The checkbox is marked as modified although it is the value of the file'}
+ $names=@($g.LightRows | ForEach-Object { [string]$_.Name+'|'+[string]$_.Status })
+ if($names -notcontains 'Folder permissions|Warn'){throw ('No amber light for the folders: '+($names -join ';'))}
+ if($names -notcontains 'Microsoft 365 reachable|Info'){throw ('Probes Off: no light that says so: '+($names -join ';'))}
+ Click $g 'BtnChange'
+ $c.F_Req.IsChecked=$false; Pump 100
+ if($c.M_Req.Visibility -ne 'Visible'){throw 'A changed checkbox is not marked'}
+ $override=& (Get-Module PRA.Gui) { Get-PraGuiOverride }
+ if($override.Security.RequireProtectedFolders -ne $false -or $override.Count -ne 1){throw 'The override does not carry the checkbox'}
+ Click $g 'R_Req'; Pump 100
+ if(-not $c.F_Req.IsChecked -or $c.M_Req.Visibility -ne 'Collapsed'){throw 'Reset did not restore the value of the file'}
+ if((& (Get-Module PRA.Gui) { Get-PraGuiOverride }).Count -ne 0){throw 'An override remains after Reset'}
+ [Console]::WriteLine('GUI-REQ-PASS')
+} finally {$g.Form.Close()}
+'@
+        $tokens = @('-NoProfile', '-NonInteractive', '-STA', '-File', $probe, '-Common', $script:GuiCommon, '-Gui', $script:GuiModule, '-Root', $runtime.Root, '-Config', $runtime.Config)
+        $info = New-Object Diagnostics.ProcessStartInfo
+        $info.FileName = (Join-Path $PSHOME 'pwsh.exe'); $info.Arguments = (@($tokens | ForEach-Object { ConvertTo-PraGuiNativeArgument $_ }) -join ' ')
+        $info.UseShellExecute = $false; $info.CreateNoWindow = $true; $info.RedirectStandardOutput = $true; $info.RedirectStandardError = $true
+        $process = [Diagnostics.Process]::Start($info)
+        $out = $process.StandardOutput.ReadToEndAsync(); $err = $process.StandardError.ReadToEndAsync()
+        try {
+            $process.WaitForExit(120000) | Should -BeTrue
+            $process.ExitCode | Should -Be 0 -Because ($out.Result + $err.Result)
+            $out.Result | Should -Match 'GUI-REQ-PASS'
+        }
+        finally { $process.Dispose() }
+    }
+    It 'has a checkbox for each setting of the transfer checks and of the live retention check: it follows the configuration file, is marked when it differs, and passes the override to the engine (real window, synthetic probes)' -Tag 'Release330C' {
+        $text = [IO.File]::ReadAllText($script:GuiModule)
+        $text | Should -Match "GuiSettingKeys = @\('Env'.*'ReqOrig','ReqMatch','ReqDomain','ReqLive','ReqAuth','Repl','Req','ExpConfig'\)"
+        $xaml = [IO.File]::ReadAllText((Join-Path $script:GuiProjectRoot 'module\PRA.Gui.xaml'))
+        foreach ($key in 'ReqOrig', 'ReqMatch', 'ReqDomain', 'ReqLive', 'ReqAuth') { foreach ($prefix in 'Row_', 'M_', 'R_', 'F_') { $xaml | Should -Match ('x:Name="' + $prefix + $key + '"') } }
+        $runtime = New-GuiTestRoot
+        Write-GuiTestFile $runtime.Config "@{Environment='GuiSynthetic'; Scope=@{Mode='Auto'}; Licensing=@{Enabled=`$false}; EntraConnect=@{Sync=`$true;Server='sync.contoso.invalid'}; Execution=@{Phase='AD'}; Console=@{NetworkProbes='oFf'}; Transfer=@{RequireLocalOriginal=`$true;RequireSameDomain=`$true}; Retention=@{RequireLiveCheck=`$true}}"
+        $probe = Join-Path $runtime.Root 'transfer-probe.ps1'
+        Write-GuiTestFile $probe @'
+param($Common,$Gui,$Root,$Config)
+$ErrorActionPreference='Stop'
+Import-Module $Common -Force
+Import-Module $Gui -Force
+function Pump([int]$Milliseconds=60){
+ $frame=New-Object Windows.Threading.DispatcherFrame
+ $pump=New-Object Windows.Threading.DispatcherTimer
+ $pump.Interval=[timespan]::FromMilliseconds($Milliseconds);$pump.Tag=$frame
+ $pump.Add_Tick({param($s)$s.Tag.Continue=$false;$s.Stop()})
+ $pump.Start();[Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+function Click($Window,[string]$Name){ $Window.Controls[$Name].RaiseEvent((New-Object Windows.RoutedEventArgs ([Windows.Controls.Button]::ClickEvent))) }
+$detect={ param($Request) [pscustomobject]@{ Lights=@([ordered]@{Name='RSAT ActiveDirectory';Status='Ok';Detail='synthetic'}); AD=$true; Cloud=$true; Role='Both' } }
+$net={ param($HostName,$Seconds) throw 'a network probe was started' }
+$folders={ param($Root,$Config) [pscustomobject]@{ Findings=@(); Checked=3 } }
+$g=New-PraGuiWindow -Root $Root -ConfigPath $Config -Version 'Synthetic' -PrerequisiteProbe $detect -NetworkProbe $net -SyncProbe $net -FolderProbe $folders
+$g.Form.Show()
+try {
+ $c=$g.Controls
+ Pump 200
+ if(-not $c.F_ReqOrig.IsChecked -or $c.F_ReqMatch.IsChecked -or -not $c.F_ReqDomain.IsChecked -or -not $c.F_ReqLive.IsChecked){throw 'The checkboxes do not follow the configuration file'}
+ foreach($name in 'M_ReqOrig','M_ReqMatch','M_ReqDomain','M_ReqLive'){ if($c[$name].Visibility -ne 'Collapsed'){throw ($name+' is marked as modified although it is the value of the file')} }
+ Click $g 'BtnChange'
+ $c.F_ReqOrig.IsChecked=$false; $c.F_ReqMatch.IsChecked=$true; $c.F_ReqLive.IsChecked=$false; Pump 100
+ foreach($name in 'M_ReqOrig','M_ReqMatch','M_ReqLive'){ if($c[$name].Visibility -ne 'Visible'){throw ($name+' is not marked') } }
+ if($c.M_ReqDomain.Visibility -ne 'Collapsed'){throw 'An unchanged checkbox is marked'}
+ $override=& (Get-Module PRA.Gui) { Get-PraGuiOverride }
+ if($override.Transfer.RequireLocalOriginal -ne $false -or $override.Transfer.RequireConfigMatch -ne $true -or $override.Transfer.ContainsKey('RequireSameDomain') -or $override.Retention.RequireLiveCheck -ne $false -or $override.Count -ne 2){throw 'The override does not carry the checkboxes'}
+ Click $g 'R_ReqOrig'; Click $g 'R_ReqMatch'; Click $g 'R_ReqLive'; Pump 100
+ if((& (Get-Module PRA.Gui) { Get-PraGuiOverride }).Count -ne 0){throw 'An override remains after Reset'}
+ [Console]::WriteLine('GUI-TRANSFER-PASS')
+} finally {$g.Form.Close()}
+'@
+        $tokens = @('-NoProfile', '-NonInteractive', '-STA', '-File', $probe, '-Common', $script:GuiCommon, '-Gui', $script:GuiModule, '-Root', $runtime.Root, '-Config', $runtime.Config)
+        $info = New-Object Diagnostics.ProcessStartInfo
+        $info.FileName = (Join-Path $PSHOME 'pwsh.exe'); $info.Arguments = (@($tokens | ForEach-Object { ConvertTo-PraGuiNativeArgument $_ }) -join ' ')
+        $info.UseShellExecute = $false; $info.CreateNoWindow = $true; $info.RedirectStandardOutput = $true; $info.RedirectStandardError = $true
+        $process = [Diagnostics.Process]::Start($info)
+        $out = $process.StandardOutput.ReadToEndAsync(); $err = $process.StandardError.ReadToEndAsync()
+        try {
+            $process.WaitForExit(120000) | Should -BeTrue
+            $process.ExitCode | Should -Be 0 -Because ($out.Result + $err.Result)
+            $out.Result | Should -Match 'GUI-TRANSFER-PASS'
+        }
+        finally { $process.Dispose() }
+    }
+}
+
+
+Describe 'Release 3.3.0 - the console fills and fixes the objects of an imported package, and its next step names them (synthetic folders, window probe)' -Tag 'Release330G' {
+    It 'passes the identity and the scope that the package of the picked rollback was made for, shows them under the list, and leaves a batch without them as it was' {
+        $runtime = New-GuiTestRoot
+        $backups = Join-Path $runtime.Root 'Backups'
+        $byIdentity = New-GuiTestBatch -Runtime $runtime -Operation 'Recover'
+        Write-PraVerifiedMarker -BackupFolder $backups -FolderPath $byIdentity.Folder -Origin Package -Sha256 'x' -Auth Valid -Selection ([pscustomobject]@{ Identity = "O$([char]0x2019)Brien"; Scope = ''; Kind = 'Recover' })
+        $byScope = New-GuiTestBatch -Runtime $runtime -Operation 'Recover'
+        Write-PraVerifiedMarker -BackupFolder $backups -FolderPath $byScope.Folder -Origin Package -Sha256 'x' -Auth Valid -Selection ([pscustomobject]@{ Identity = ''; Scope = 'SharedOnly'; Kind = 'Recover' })
+        # A Convert batch whose marker records a selection of the kind Recover (no run takes it), a Convert batch whose marker records one of the kind Convert, and a Finalize batch whose marker records one of the kind Finalize.
+        $convertBatch = New-GuiTestBatch -Runtime $runtime
+        Write-PraVerifiedMarker -BackupFolder $backups -FolderPath $convertBatch.Folder -Origin Package -Sha256 'x' -Auth Valid -Selection ([pscustomobject]@{ Identity = 'wrong'; Scope = 'SharedOnly'; Kind = 'Recover' })
+        $convertOwn = New-GuiTestBatch -Runtime $runtime
+        Write-PraVerifiedMarker -BackupFolder $backups -FolderPath $convertOwn.Folder -Origin Package -Sha256 'x' -Auth Valid -Selection ([pscustomobject]@{ Identity = 'convert-user'; Scope = ''; Kind = 'Convert' })
+        $finalizeOwn = New-GuiTestBatch -Runtime $runtime -Operation 'RecoverFinalize'
+        Write-PraVerifiedMarker -BackupFolder $backups -FolderPath $finalizeOwn.Folder -Origin Package -Sha256 'x' -Auth Valid -Selection ([pscustomobject]@{ Identity = 'finalize-user'; Scope = ''; Kind = 'Finalize' })
+        $plain = New-GuiTestBatch -Runtime $runtime -Operation 'Recover'
+        Write-PraVerifiedMarker -BackupFolder $backups -FolderPath $plain.Folder -Origin Package -Sha256 'x' -Auth Valid
+        $probe = Join-Path $runtime.Root 'wpf-probe-selection.ps1'
+        Write-GuiTestFile $probe @'
+param($Common,$Gui,$Root,$Config,$IdentityId,$ScopeId,$PlainId,$ConvertId,$OwnId,$FinalizeId)
+$ErrorActionPreference='Stop'
+Import-Module $Common -Force
+Import-Module $Gui -Force
+function Pump([int]$Milliseconds=60){
+ $frame=New-Object Windows.Threading.DispatcherFrame
+ $pump=New-Object Windows.Threading.DispatcherTimer
+ $pump.Interval=[timespan]::FromMilliseconds($Milliseconds);$pump.Tag=$frame
+ $pump.Add_Tick({param($s)$s.Tag.Continue=$false;$s.Stop()})
+ $pump.Start();[Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+function Click($Window,[string]$Name){ $Window.Controls[$Name].RaiseEvent((New-Object Windows.RoutedEventArgs ([Windows.Controls.Button]::ClickEvent))) }
+function RowOf($Window,[string]$Id){ return ,@($Window.BatchRows | Where-Object { $_.BatchId -ceq $Id })[0] }
+$detect={ param($Request) [pscustomobject]@{ Lights=@([ordered]@{Name='RSAT ActiveDirectory';Status='Ok';Detail='synthetic'}); AD=$true; Cloud=$true; Role='Both' } }
+$g=New-PraGuiWindow -Root $Root -ConfigPath $Config -Version 'Synthetic' -PrerequisiteProbe $detect
+$g.Form.Show()
+try {
+ $c=$g.Controls
+ Click $g 'BtnNext'
+ $c.T_Recover.IsChecked=$true; Pump 80
+ $c.Mode_Continue.IsChecked=$true; Pump 80
+ Click $g 'BtnReload'; Pump 80
+ $g.BatchFilter='All'; & (Get-Module PRA.Gui) { Update-PraGuiBatchList }; Pump 80
+ $rowIdentity=RowOf $g $IdentityId; $rowScope=RowOf $g $ScopeId; $rowPlain=RowOf $g $PlainId
+ if(-not $rowIdentity -or -not $rowScope -or -not $rowPlain -or -not $rowIdentity.Selectable){throw ('Rows: '+$g.BatchRows.Count)}
+ # a package made for one object: the identity is the object, the scope is All, and the text under the list says so
+ $c.BatchList.SelectedItem=$rowIdentity; Pump 80
+ $request=& (Get-Module PRA.Gui) { Get-PraGuiWindowRequest 'Preview' }
+ $apostrophe="O$([char]0x2019)Brien"
+ if($request.Action -cne 'Recover' -or $request.Phase -cne 'Cloud' -or $request.Identity -cne $apostrophe -or $request.Scope -cne 'All'){throw ('Identity request: '+($request | ConvertTo-Json -Compress))}
+ if($c.SelectionInfo.Text -cne ('This package was made for only '+$apostrophe+': the run uses exactly these objects, and they are not changed here.')){throw ('Info: '+$c.SelectionInfo.Text)}
+ if($c.CmdLine.Text -cnotmatch "'-Identity' 'O.{1,2}Brien'" -or $c.CmdLine.Text -cnotmatch "'-Scope' 'All'"){throw ('Command: '+$c.CmdLine.Text)}
+ & (Get-Module PRA.Gui) { Update-PraGuiVerifyView }
+ if($c.UsedText.Text -cnotmatch ('only '+[regex]::Escape($apostrophe)) -or $c.UsedText.Text -cnotmatch 'Mailbox scope: All'){throw ('Used: '+$c.UsedText.Text)}
+ # a package made for a scope: the scope is the one of the package, whatever the window says, and no identity
+ $c.BatchList.SelectedItem=$rowScope; Pump 80
+ $request=& (Get-Module PRA.Gui) { Get-PraGuiWindowRequest 'Preview' }
+ if($request.Identity -or $request.Scope -cne 'SharedOnly'){throw ('Scope request: '+($request | ConvertTo-Json -Compress))}
+ if($c.SelectionInfo.Text -cnotmatch 'the shared mailboxes of the batch only'){throw ('Scope info: '+$c.SelectionInfo.Text)}
+ # a batch whose package named nothing: the window decides, as before
+ $c.BatchList.SelectedItem=$rowPlain; Pump 80
+ $request=& (Get-Module PRA.Gui) { Get-PraGuiWindowRequest 'Preview' }
+ if($request.Identity -or $request.Scope -cne (& (Get-Module PRA.Gui) { Get-PraGuiField 'Scope' })){throw ('Plain request: '+($request | ConvertTo-Json -Compress))}
+ if($c.SelectionInfo.Text){throw ('Plain info: '+$c.SelectionInfo.Text)}
+ # the Convert batch that the Recover package brought along is not the batch of the package: the selection of the Recover is not applied to it, in a rollback list or in the cloud part of a Convert
+ $c.Mode_New.IsChecked=$true; Pump 80
+ $g.BatchFilter='All'; & (Get-Module PRA.Gui) { Update-PraGuiBatchList }; Pump 80
+ $rowConvert=RowOf $g $ConvertId
+ if(-not $rowConvert){throw 'The Convert batch is not listed for a rollback'}
+ $c.BatchList.SelectedItem=$rowConvert; Pump 80
+ $request=& (Get-Module PRA.Gui) { Get-PraGuiWindowRequest 'Preview' }
+ if($request.Identity -or $request.Scope -cne (& (Get-Module PRA.Gui) { Get-PraGuiField 'Scope' })){throw ('Rollback of the Convert batch: '+($request | ConvertTo-Json -Compress))}
+ if($c.SelectionInfo.Text){throw ('Convert batch info: '+$c.SelectionInfo.Text)}
+ & (Get-Module PRA.Gui) { Update-PraGuiVerifyView }
+ if($c.UsedText.Text -cmatch 'wrong|shared mailboxes of the batch only'){throw ('Convert batch used: '+$c.UsedText.Text)}
+ # a rollback (the AD side of a Recover) of a batch whose marker records a selection of the kind Convert uses the selection of the window
+ $rowOwn=RowOf $g $OwnId
+ if(-not $rowOwn){throw 'The Convert batch with a Convert selection is not listed for a rollback'}
+ $c.BatchList.SelectedItem=$rowOwn; Pump 80
+ $request=& (Get-Module PRA.Gui) { Get-PraGuiWindowRequest 'Preview' }
+ if($request.Action -cne 'Recover' -or $request.Phase -ceq 'Cloud' -or $request.Identity -or $request.Scope -cne (& (Get-Module PRA.Gui) { Get-PraGuiField 'Scope' })){throw ('Rollback of a batch with a Convert selection: '+($request | ConvertTo-Json -Compress))}
+ if($c.SelectionInfo.Text){throw ('Rollback info: '+$c.SelectionInfo.Text)}
+ & (Get-Module PRA.Gui) { Update-PraGuiVerifyView }
+ if($c.UsedText.Text -cmatch 'convert-user'){throw ('Rollback used: '+$c.UsedText.Text)}
+ $c.T_Convert.IsChecked=$true; Pump 80
+ $c.Mode_Continue.IsChecked=$true; Pump 80
+ Click $g 'BtnReload'; Pump 80
+ $g.BatchFilter='All'; & (Get-Module PRA.Gui) { Update-PraGuiBatchList }; Pump 80
+ $rowConvert=RowOf $g $ConvertId
+ $c.BatchList.SelectedItem=$rowConvert; Pump 80
+ $request=& (Get-Module PRA.Gui) { Get-PraGuiWindowRequest 'Preview' }
+ if($request.Action -cne 'Convert' -or $request.Phase -cne 'Cloud' -or $request.Identity -or $request.Scope -cne (& (Get-Module PRA.Gui) { Get-PraGuiField 'Scope' })){throw ('Cloud part of the Convert batch: '+($request | ConvertTo-Json -Compress))}
+ if($c.SelectionInfo.Text){throw ('Convert cloud info: '+$c.SelectionInfo.Text)}
+ # the cloud part of the Convert batch whose marker records a selection of the kind Convert takes it
+ $rowOwn=RowOf $g $OwnId
+ $c.BatchList.SelectedItem=$rowOwn; Pump 80
+ $request=& (Get-Module PRA.Gui) { Get-PraGuiWindowRequest 'Preview' }
+ if($request.Action -cne 'Convert' -or $request.Phase -cne 'Cloud' -or $request.Identity -cne 'convert-user' -or $request.Scope -cne 'All'){throw ('Cloud part with a Convert selection: '+($request | ConvertTo-Json -Compress))}
+ if($c.SelectionInfo.Text -cnotmatch 'only convert-user'){throw ('Convert cloud own info: '+$c.SelectionInfo.Text)}
+ # the Finalize action: a Finalize batch whose marker records a selection of the kind Finalize takes it
+ Click $g 'BtnReload'; Pump 80
+ if(-not $g.HasFinalize -or $c.T_Finalize.Visibility -ne 'Visible'){throw 'The Finalize tile is not offered'}
+ $c.T_Finalize.IsChecked=$true; Pump 80
+ $g.BatchFilter='All'; & (Get-Module PRA.Gui) { Update-PraGuiBatchList }; Pump 80
+ $rowFinalize=RowOf $g $FinalizeId
+ if(-not $rowFinalize -or $rowFinalize.Operation -cne 'RecoverFinalize'){throw 'The Finalize batch is not listed'}
+ $c.BatchList.SelectedItem=$rowFinalize; Pump 80
+ $request=& (Get-Module PRA.Gui) { Get-PraGuiWindowRequest 'Preview' }
+ if($request.Action -cne 'Finalize' -or $request.Identity -cne 'finalize-user' -or $request.Scope -cne 'All'){throw ('Finalize request: '+($request | ConvertTo-Json -Compress))}
+ if($c.SelectionInfo.Text -cnotmatch 'only finalize-user'){throw ('Finalize info: '+$c.SelectionInfo.Text)}
+ & (Get-Module PRA.Gui) { Update-PraGuiVerifyView }
+ if($c.UsedText.Text -cnotmatch 'only finalize-user'){throw ('Finalize used: '+$c.UsedText.Text)}
+ # the next step of the console that wrote the package names the objects
+ $package='C:\Synthetic\PRA-GuiSynthetic-Recover-490cc62e-for-Cloud.zip'
+ $result=[pscustomobject]@{ kind='result'; status='Pending'; exitCode=2; action='Recover'; mode='Apply'; phase='AD'; success=0; error=0; pending=1; skipped=0; planned=0; total=1; issues=@(); batchId='490cc62e'
+   nextSteps=@('Copy these two files ...',('.\Invoke-PraRemoteMailbox.ps1 -Action Recover -Phase Cloud -Mode Apply -Batch ''PRA-GuiSynthetic-Recover-490cc62e-for-Cloud.zip'' -Identity '''+$apostrophe.Replace([string][char]0x2019,[string][char]0x2019+[char]0x2019)+'''')); transferPackage=$package; transferPackageKind='Recover'; transferPackageIdentity=$apostrophe; transferPackageScope=''; logFile=''; htmlReport=''; globalReport='' }
+ $g.LastResult=$result
+ $g.LastRun=[pscustomobject]@{ Result=$result; Request=[ordered]@{Action='Recover';Phase='AD'}; StartedAt=[datetime]::Now; Valid=$true; Issue=''; ExitCode=2; Base='' }
+ & (Get-Module PRA.Gui) { Update-PraGuiNext }
+ $texts=@($g.NextRows | ForEach-Object Text)
+ if(@($texts | Where-Object { $_ -ceq ('This package was made for only '+$apostrophe+'. The console of the cloud server reads that from the package when you import it and uses exactly these objects; on the command line, give the same option (the command above carries it).') }).Count -ne 1){throw ('Next steps: '+($texts -join ' || '))}
+ $result.transferPackageIdentity=''; $result.transferPackageScope=''
+ & (Get-Module PRA.Gui) { Update-PraGuiNext }
+ if(@($g.NextRows | Where-Object { $_.Text -cmatch 'This package was made for' }).Count){throw 'A package that names no object has no such step'}
+} finally { $g.Form.Close() }
+[Console]::WriteLine('SELECTION-PASS')
+'@
+        $tokens = @('-NoProfile', '-NonInteractive', '-STA', '-File', $probe, '-Common', $script:GuiCommon, '-Gui', $script:GuiModule, '-Root', $runtime.Root, '-Config', $runtime.Config, '-IdentityId', $byIdentity.Id, '-ScopeId', $byScope.Id, '-PlainId', $plain.Id, '-ConvertId', $convertBatch.Id, '-OwnId', $convertOwn.Id, '-FinalizeId', $finalizeOwn.Id)
+        $info = New-Object Diagnostics.ProcessStartInfo
+        $info.FileName = (Join-Path $PSHOME 'pwsh.exe'); $info.Arguments = (@($tokens | ForEach-Object { ConvertTo-PraGuiNativeArgument $_ }) -join ' ')
+        $info.UseShellExecute = $false; $info.CreateNoWindow = $true; $info.RedirectStandardOutput = $true; $info.RedirectStandardError = $true
+        $process = [Diagnostics.Process]::Start($info)
+        $out = $process.StandardOutput.ReadToEndAsync(); $err = $process.StandardError.ReadToEndAsync()
+        try {
+            $process.WaitForExit(300000) | Should -BeTrue
+            $process.ExitCode | Should -Be 0 -Because ($out.Result + $err.Result)
+            $out.Result | Should -Match 'SELECTION-PASS'
+        } finally { $process.Dispose() }
     }
 }

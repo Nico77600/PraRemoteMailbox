@@ -4,6 +4,23 @@ All notable changes of PRA Remote Mailbox. Author: Nicolas Fabert. Versions foll
 a MAJOR version changes the command line or the configuration file, a MINOR version adds a feature,
 a PATCH version fixes a defect. The backup formats have their own version (see the guide, annex D).
 
+## 3.3.0 — 2026-11-27
+
+**PowerShell 7.6 is now required.** Windows PowerShell 5.1 and PowerShell 7.5 are refused before any code runs: install PowerShell 7.6 LTS before replacing the package folder. Files written by older versions are still read, every new setting is optional, and a new check warns before it refuses.
+
+### Added
+- Transfer packages: the fingerprint of a package (`-ExpectedFingerprint`), a comparison of a Finalize with the originals kept on the AD server, tenant and domain recorded in new files, and an optional shared secret (`Transfer.Authenticate`, a `.auth` file). Refusals exist only behind the `Transfer.Require...` settings or `-ExpectedFingerprint`.
+- Optional protection of backups and packages at rest (`Storage.Protect`: AES-256-GCM, with a certificate, a key file or a passphrase).
+- `-Action Cleanup`: lists the finished batches, the old logs and the reports, and deletes them only after you type a word.
+- The Preview of the AD part reads the permissions of each object and warns when your account is likely to be refused.
+- Windows events for each Apply and each safety override (`Logging.WindowsEvents`), the overrides recorded in the log, the summary and the report, the account in every journal line, and an optional hash chain of the journal (`Logging.JournalChain`).
+- A package signed by the owner starts on an isolated server, without the public root certificate, with one warning, also kept in the log and the report of the run, while the signing certificate is valid.
+- Start-up checks that warn: the versions and paths in use, who can write or read the folders of the tool (`Security.RequireProtectedFolders` makes an Apply refuse), and what the run will use.
+- Optional strict settings, off by default: `Retention.RequireLiveCheck` (a Recover never reads a retention proof; Exchange Online must answer in the run) and `Logging.RequireJournalChain` (a Recover stops when the chain of the batch journal is broken). `Console.NetworkProbes = 'Off'` stops the network tests of the Setup page, for an Active Directory server that must stay isolated.
+- The Exchange Online child process starts from its standard input, without a temporary script (`Exo.ChildStart`), and from a script file with `-ExecutionPolicy Bypass` for itself only under the `AllSigned` execution policy, after the tool checked the Microsoft signature of the installed module, with a clear error when a Group Policy enforces it; the HTML reports carry a Content-Security-Policy; an optional UTC offset in the text log (`Logging.TimestampOffset`).
+- Guides: the quick rights, then the exact list; the versions; hardening; the data the tool writes and how to keep and delete it; removal; the network connections; the events; SECURITY.md with the supported versions, the verification of a release and the renewal of the signing certificate.
+- Repository: CI on PowerShell 7.6 with pinned tools, a monthly dependency watch, a bill of materials and a source comparison for each release.
+
 ## 3.2.0 — 2026-11-22
 
 ### Added
@@ -229,7 +246,7 @@ addressed in 2.0.0. No defect of the backup/proof engine was found.
 
 ### Validation
 
-- Test gate on VMLLM (Windows PowerShell 5.1, Pester 6.0.0, PSScriptAnalyzer 1.25.0): **279 / 279 passed**,
+- Test gate on OPS01 (Windows PowerShell 5.1, Pester 6.0.0, PSScriptAnalyzer 1.25.0): **279 / 279 passed**,
   0 analyzer error (evidence `tests\evidence\gate\v2.0.0-release`). The 61 tests of the removed path options
   of 1.3.6 are replaced by tests of `-Batch` and of the confirmation (1.3.6: 325 tests).
 - Lab campaign 2026-09-30 / 2026-10-01 on a lab Active Directory domain + a Microsoft 365 test tenant (real AD, Entra Connect and

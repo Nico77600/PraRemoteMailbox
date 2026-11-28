@@ -1,10 +1,10 @@
 ﻿---
 title: PRA Remote Mailbox
 subtitle: User guide
-version: 3.2.0
+version: 3.3.0
 author: Nicolas Fabert
-updated: 2026-11-22
-runtime: PowerShell 7.5+ (engine and window)
+updated: 2026-11-27
+runtime: PowerShell 7.6 (engine and window)
 safety: Backup before every change
 ---
 
@@ -147,12 +147,28 @@ Tick every box before you begin. If you cannot tick a box, stop and ask.
 - [ ] My administrator gave me the rights in the list below.
 - [ ] The tool folder is on the server, and the files are unblocked (see the yellow box at the top).
 - [ ] There is a **safe place for the backups**: a disk that is not lost with the server.
+- [ ] Only the people who run the tool can read the backups, the logs and the reports.
+- [ ] With two servers, both servers show the same time.
 - [ ] I know the **test person**: one real person who agrees to be moved first.
 - [ ] I know who to call if I am stuck. Name and phone number: ____________________
 
 ### Ask your administrator for these rights
 
-You do not need to understand this list. Give it to your administrator. Each line is a right that the tool needs. The exact technical table is in the [reference guide, chapter 4](PraRemoteMailbox-Guide.md#permissions). The reference guide is the file `PraRemoteMailbox-Guide.html`, in the same `docs` folder as this guide.
+You do not need to understand these lists. Give them to your administrator. There are two lists. The **quick list** works fast, but it gives more than the tool needs. The **exact list** gives only what the tool needs. The exact technical table is in the [reference guide, chapter 4](PraRemoteMailbox-Guide.md#permissions). The reference guide is the file `PraRemoteMailbox-Guide.html`, in the same `docs` folder as this guide.
+
+**The quick list.** Use it to try the tool, or for a first run. These rights are not required. The exact list below is enough. Review them after the test.
+
+| Where | Ask for |
+|---|---|
+| **The company directory** (Active Directory) | The wizard **Delegate Control** on the folder of the people to move. The right to **write all properties**. The right to **read all properties** and to **read permissions**. The right to change the members of the licence group. |
+| **The Entra Connect server** | Your account in the group **Administrators** of that server. |
+| **Microsoft 365, sign-in by a person** | The role **Global Reader**. The permission **User.Read.All**, accepted once by an administrator. |
+| **Exchange Online, sign-in by a person** | The role **Exchange Administrator**. |
+| **Exchange Online and Microsoft 365, no person present** | An application with a certificate. The two permissions **User.Read.All** and **Exchange.ManageAsApp**. The role **Exchange Administrator** for the application. |
+
+Give the directory rights on the folder of the people to move. Never give them on the whole company directory.
+
+**The exact list.** Use it for the real day. Each line is a right that the tool needs.
 
 | Where | Ask for | Why the tool needs it |
 |---|---|---|
@@ -241,7 +257,10 @@ Here is what each light checks.
 | **Cloud modules** | The programs that talk to the cloud. One is for the cloud mail (Exchange Online). One reads people in Microsoft 365 (Microsoft Graph). Green says the versions found, for example *Exchange Online 3.10.1, Microsoft Graph 2.41.1*. If the light is red, its text says what is missing and gives the commands to run. |
 | **Entra Connect sync** | The way to send the changes to the cloud. Grey means "not used". When the sync is done on another server, the console tries it **with your account** (a few seconds). Orange means that it will not work: read the text, it says why. |
 | **Sign-in** | How the tool signs in to Microsoft 365. |
+| **Folder permissions** | Can other people change or read the folders of the tool? These are the tool, the settings, the backups, the logs and the reports. Orange gives the line that closes the door. Give it to your administrator. It never stops you. |
 | **Microsoft 365 reachable** | Can this server reach Microsoft 365 through the Internet? The console tries for 3 seconds. This light shows only when the cloud programs are installed. If the connection is blocked, the text says so in plain words (firewall or proxy) and keeps the technical message for your administrator. |
+
+Your administrator can turn the network tests off in the settings file (`NetworkProbes` set to `Off`). Then the lights **Microsoft 365 reachable** and **Entra Connect sync** say *Not tested*. Nothing is sent from this server. The tool checks again before it changes anything.
 
 **If a light is red:** read the red text inside it. It says what is missing. Ask your administrator to fix it. Then press **Check again**.
 
@@ -404,7 +423,7 @@ Use this path when **no single server** reaches both Active Directory and Micros
 
 **What the cloud server needs.** Check this list before you start:
 
-- PowerShell 7.5 or newer.
+- PowerShell 7.6 (the long-term support version of PowerShell 7). Windows PowerShell 5.1 and PowerShell 7.5 or older are refused before anything starts.
 - The program **ExchangeOnlineManagement**, version 3.10.1 or newer.
 - The programs **Microsoft.Graph.Authentication** and **Microsoft.Graph.Users**, version 2.41.1 or newer. Both must be in the same version.
 - The same signed tool folder as on the directory server, with its files unblocked.
@@ -433,6 +452,7 @@ Press **What next? →**. The page shows the **name of the package**. The tool m
 1. Press **Open folder**. The folder with the file opens.
 2. **Copy these two files** to the cloud server, into the same folder. They are the `.zip` file and the `.zip.sha256` file. Use a USB key, a shared folder, or any way your company allows. Do not rename them. Without the `.sha256` file, the cloud server refuses the package.
 3. Keep the files. Do not delete them on the first server.
+4. If the way you carry the files is not safe, call the person at the other server. Read to them the **fingerprint** of the package. It is 20 letters and digits, like `3FA9-C21B-07DE-55A0-91C4`. The run of the first server shows it, and its **Next steps** repeat it with the command for the other server: that command already carries the fingerprint (`-ExpectedFingerprint`), so the other server refuses any other package. The cloud server shows the same fingerprint. If they differ, do not go on.
 
 **If not:** if the page says **Pending**, this is **normal**. It means: "The directory part is done. The cloud part remains." It is not an error.
 
@@ -503,7 +523,7 @@ On a directory server of a two-server rollback, the pink pill at the bottom says
 
 **If not:** a red number means the tool refuses something. Read the reason. Stop and ask.
 
-**The retention check.** A rollback removes the cloud mailboxes. Before that, the Preview checks that your retention policy holds each one. Read the yellow lines of the Preview. If a mailbox is **not held**, the rollback is **refused**. It is also refused if the tool **could not check**. Nothing is changed. The **Next steps** say why and give the commands. Ask the person who looks after retention to fix the policy. Then press **Preview** again. On the page **Task**, one box lets a rollback go on anyway. It works for **one** run only. Tick it only if you accept that these mailboxes are removed without the hold of the policy. The run lists them in its warnings.
+**The retention check.** A rollback removes the cloud mailboxes. Before that, the Preview checks that your retention policy holds each one. Read the yellow lines of the Preview. If a mailbox is **not held**, the rollback is **refused**. It is also refused if the tool **could not check**. Nothing is changed. The **Next steps** say why and give the commands. Ask the person who looks after retention to fix the policy. Then press **Preview** again. On the page **Task**, one box lets a rollback go on anyway. It works for **one** run only. Tick it only if you accept that these mailboxes are removed without the hold of the policy. The run lists them in its warnings. A rollback that is already finished does not need this: when every object is already back as it was, the tool says that there is nothing to check and goes on. As soon as one object is still to restore, all of them are checked.
 
 ### 3 · Wait and read
 
@@ -543,7 +563,7 @@ On two servers, a rollback has three parts. Each part gives a file to the next o
 
 The **Next steps** page of the directory server told you to choose *Continue an existing batch*. On the cloud server, this choice is called **Continue a rollback (cloud part)**.
 
-**Do:** press **Import package…** and pick the Recover package. You can also put the file in the folder `Backups\Inbox` of this server. Then it is already in the list. The package shows **Checksums verified**. Click its line.
+**Do:** press **Import package…** and pick the Recover package. You can also put the file in the folder `Backups\Inbox` of this server. Then it is already in the list. The package shows **Checksums verified**. Click its line. If the first server rolled back only some of the mailboxes (one account, or only the shared mailboxes), the package says so: a line under the list names them, and the console uses exactly these objects for the run. You do not type them again, and you cannot change them here.
 
 ![The list with the Recover package selected. Number 1: the line of the package. Number 2: the pink pill Phase: Cloud. Number 3: the button to continue](images/console-task-rollback-package-light.png)
 
@@ -653,6 +673,17 @@ On two servers, the **last** server writes a **global report**. It follows each 
 
 The page opens fast, even with thousands of people. The totals are at the top. The people are in a list. Type a name in the search box, or pick **failed** or **pending** in the filter. Click a person to see the **journey**: what each server did, step by step, and the result. The errors and warnings are at the bottom, in pages. Next to the page there are three CSV files. Open them in Excel. One has a line per person. One has a line per step. One has a line per error or warning. **Nothing is left out.** A limit may leave something out, but this is rare. Then a card at the top says so. Its title is **Not everything was kept**. It tells you what is missing, how many, and where to find the full log.
 
+### Keep the files safe
+
+The tool writes **private data**. The backups hold every detail of every person you moved. The reports show who can read each shared mailbox.
+
+- Keep the folders `Backups`, `logs` and `reports` on a protected disk. Only the people who run the tool may read them.
+- Do not put them on a shared folder that other people can read.
+- Keep each backup until the rollback is finished and checked. The backup is the only way back.
+- Then ask your administrator to archive or delete them. The command `-Action Cleanup` shows what can be deleted. It deletes nothing until you type the word **CLEANUP**.
+- Delete the copies on USB keys and shared folders too.
+- Your company is responsible for this data. Follow its own rules for personal data.
+
 <!-- icon: lifebuoy -->
 ## 7. When something goes wrong
 
@@ -663,6 +694,25 @@ Find what you **see** in the left column. The middle column says what it **means
 | I see this | It means | Do this |
 |---|---|---|
 | A **light is red** on **Setup** | A program or a way to sign in is missing on this server. | Read the red text. Ask your administrator to fix it. Press **Check again**. If the server only does one part, a red light for the other part is normal. |
+| *Security.RequireProtectedFolders is on and … location(s) are not protected* | Your administrator asked the tool to stop when other people can change or read its folders, and they can. **Nothing was changed.** | Give the message to your administrator: it names the folders and the commands that close them. The run can start again once they are done. |
+| An orange line *The package differs from the originals kept on this server …* | The package that came back is not the same as the files this server kept when it sent them. It may have been changed on the way. The tool goes on, unless your administrator asked it to refuse. | Do not go on if you are not sure. Copy the package again from the other server. Read the **fingerprint** (twenty letters and digits, like *3FA9-C21B-07DE-55A0-91C4*) to the person on the other server by phone: it must be the same. |
+| *The AD proof does not match this Convert backup* (or *its backup*) | The backup or the package was changed after the other server made it, or it belongs to another batch. When this happens while a package is read, the tool takes back what it had unpacked. | Do not use these files. Copy the package again from the other server and compare the fingerprint. |
+| *Transfer package: the folder … already exists and is different from the package* | A folder of the same batch is already in the `Backups` folder and is not the package you gave. **Nothing was changed.** | Read the **Next steps**: they name the folder and give a `Move-Item` command that puts it aside (nothing is deleted). Run it, then run the same command again. |
+| *The fingerprint of this package is …, not the one given with -ExpectedFingerprint* | The package is not the one the other server announced. **Nothing was imported.** | Copy the package again from the other server. Ask what its fingerprint is. |
+| An orange line *… records another tenant than this run knows* (or *another domain*) | A file was made for another company account or another directory. | Stop and ask. You may be on the wrong server or the wrong settings file. |
+| An orange line *The batch changes the membership of the licence group …* | The batch names a licence group that is not the one in your settings file. | Stop and ask. Your administrator reads the group with the command in the message. |
+| An orange line *… has no .auth file* or *does NOT match* | Your administrator turned on the shared secret, and the file next to the package is missing or wrong. | Copy the `.auth` file with the package, **three files** together. If it still does not match, stop and ask. |
+| The **Next steps** say *A proof is dated in the future: the clocks of the two servers differ* | The time of the two servers is not the same. The tool refuses a proof that comes from the future. **Nothing was changed.** | Ask your administrator to give both servers the same time source. Then run the **Check** again on the cloud server. |
+| An orange line *The retention proof stood in for a live answer …* | The directory server could not ask Microsoft 365 itself, so it used the file of the cloud server. | Read it to your administrator. It is allowed, but a live answer is better. |
+| *Retention.RequireLiveCheck is on: …* | Your administrator asked that the directory server asks Microsoft 365 itself, and it could not. **Nothing was changed.** | Ask your administrator to set the sign-in of this server. |
+| An orange line *Folder permissions: …* | Other people can change or read a folder of the tool. The tool goes on. | Give the line to your administrator. It holds the command that closes the door. |
+| *The file '…' is protected and this run cannot read it* | Your administrator turned on the protection of the backups and packages. This server or this account does not have the key (a certificate, a key file or a passphrase). **Nothing was changed.** | Give the message to your administrator: it names the file and the key it needs. Do not copy the file again, it is not damaged. |
+| *The file '…' was changed or damaged (its authentication tag does not match)* | A protected file is not the one that was written. It is refused. | Copy the file again from the other server. If it stays the same, stop and ask. |
+| An orange line *N object(s) are likely to be refused by Active Directory when this is applied* | The Preview read the permissions of these people in the directory. Your account may be refused when it writes them. **Nothing was changed.** | Give the line to your administrator. It holds the command that shows the permissions of the first person. The run is not stopped: the real run stops at the first refusal. |
+| An orange line *N file(s) cannot be compared with the originals kept on this server* | The files of the package are protected and this server cannot open them. It cannot tell whether they are the same as the files it kept. They are **not** known to differ. | Ask your administrator to give this server the key. |
+| An orange line *No Windows event is written in this run …* | Your administrator did not yet register the place where the tool records each Apply in the Windows event log. The tool goes on. | Give the line to your administrator. It holds the command, to run once as administrator. |
+| An orange line *The chain of the journal … is broken* | The seal of the journal of a batch, if your administrator turned it on, does not match: a line was changed, cut or removed. The tool goes on, unless your administrator asked it to refuse. | Do not go on if you are unsure: give the line to your administrator. |
+| An orange line *Package integrity: the certificate chain of the publisher cannot be built* | This computer cannot check the certificate of the publisher (no Internet, as on an isolated server). The signature itself is valid, so the tool starts. The run also writes the warning in its log, its summary and its report. | Nothing to do. Your administrator can install the publisher certificate to remove the line. |
 | The button **Choose a task** is **grey** | A needed light is red, or the settings file is wrong. | Fix the red light. If a message talks about the settings file, open the file and look at the line named. |
 | The **sign-in window does not open** | The tool opens its own window for Microsoft. It may hide behind another window. | Look at the Windows taskbar for a black window named *PRA Remote Mailbox - cloud sign-in*. Click it. Sign in. Do not close it. |
 | *Microsoft Graph: found … The tool needs both in one same version 2.41.1 or later* | The Microsoft 365 programs on this server are too old, or not in the same version. **Nothing was changed.** | Ask your administrator to run the command written in the message. Press **Check again**. |
@@ -749,7 +799,7 @@ The run does three things: it opens the batch, it runs the sync again, and it ma
 | **Report** | The web page that lists what was done. |
 | **Phase** | One part of the work: the directory part (**AD**), the cloud part (**Cloud**), or both together (**Both**). The **Task** page shows it in a pink pill, **Phase: …**, at the bottom, in the card **What will happen on this server**. |
 | **Console** | The window of this tool, with five pages. |
-| **PowerShell 7** | The program where you type commands, in a dark window with white letters. The tool needs version 7.5 or newer. |
+| **PowerShell 7** | The program where you type commands, in a dark window with white letters. The tool needs version 7.6. |
 | **Certificate** | A digital key that lets a program sign in with nobody present. It has an end date. |
 | **WAM** | The Windows window that signs you in to Microsoft. |
 | **Environment** | A short name for this company, such as `PROD`. It must be the same on every server. |

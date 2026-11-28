@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Documentation tests for PRA Remote Mailbox 3.2.0 (offline; reads the repository files only: no AD, Exchange, Graph or network).
+    Documentation tests for PRA Remote Mailbox 3.3.0 (offline; reads the repository files only: no AD, Exchange, Graph or network).
 .DESCRIPTION
     Keeps the README, the user guide and the reference guide honest:
       - every picture they use exists, has an alternative text, is in the integrity inventory, and no picture is left unused;
@@ -11,9 +11,9 @@
       - the "Start here" part of the user guide keeps short sentences and common words (a simple readability measure).
 .NOTES
     Author  : Nicolas Fabert
-    Version : 3.2.0
+    Version : 3.3.0
 #>
-#Requires -Version 7.5
+#Requires -Version 7.6
 
 BeforeAll {
     . (Join-Path $PSScriptRoot 'IntegrityFixture.ps1')
@@ -131,7 +131,12 @@ Describe 'No private name in the documents' {
     ) {
         $text = Read-Doc $Path
         $text = [regex]::Replace($text, 'data:image/png;base64,[A-Za-z0-9+/=]+', 'data:image')
-        $text | Should -Not -Match '(?i)nfabert|REDMOND|DESKTOP-[A-Z0-9]|C:\\Users\\|\\AppData\\|scratchpad|Temp\\claude'
+        $generic = 'Administrator', 'SYSTEM', 'WORKGROUP', 'runner', 'runneradmin'
+        $local = foreach ($value in $env:USERNAME, $env:USERDOMAIN, [IO.Path]::GetTempPath().TrimEnd('\')) {
+            if (-not [string]::IsNullOrWhiteSpace($value) -and $value.Length -ge 4 -and $value -notin $generic) { [regex]::Escape($value) }
+        }
+        $pattern = '(?i)' + ((@('DESKTOP-[A-Z0-9]', 'C:\\Users\\', '\\AppData\\') + @($local)) -join '|')
+        $text | Should -Not -Match $pattern
     }
 }
 
@@ -303,6 +308,77 @@ Describe 'Readability of the user guide' {
     It 'names the buttons of the console exactly (bold)' {
         foreach ($button in 'Choose a task', 'Continue to verification', 'Preview', 'Convert the mailboxes', 'Roll back the mailboxes', 'Finalize the rollback', 'Check the mailbox', 'Import package', 'Open report', 'Open folder', 'Check again', 'What next?') {
             $script:UserGuide | Should -Match ('\*\*' + [regex]::Escape($button)) -Because "the button $button must be named like in the console"
+        }
+    }
+}
+
+Describe 'Release 3.3.0 - the security guidance of the documents (repository files)' -Tag 'Release330f' {
+    BeforeAll {
+        $script:Security = Read-Doc 'SECURITY.md'
+        $script:Changelog = Read-Doc 'CHANGELOG.md'
+        $script:Public = [ordered]@{ 'README.md' = $script:Readme; 'package\README.md' = $script:PackageReadme; 'user guide' = $script:UserGuide; 'reference guide' = $script:Guide; 'SECURITY.md' = $script:Security; 'CHANGELOG.md' = $script:Changelog }
+    }
+    It 'says plainly, for the transfer package and for the retention proof, that the checksums do not prove who made the file' {
+        $script:Guide | Should -Match '(?s)### Carrying a package or a proof between the servers.*detect \*\*damage and careless edits\*\*.*\*\*not\*\* prove \*\*who made\*\* the package or the proof'
+        $script:Guide | Should -Match 'The `\.sha256` file is an integrity check, not a proof of origin'
+        $script:Guide | Should -Match '(?s)A procedure that fits any channel \(recommended, never required\).*-ExpectedFingerprint'
+    }
+    It 'writes every icacls command that grants a right with SIDs, never with account names' {
+        foreach ($name in $script:Public.Keys) {
+            foreach ($line in ($script:Public[$name] -split "`n" | Where-Object { $_ -match 'icacls\s' -and $_ -match '/grant' })) {
+                $principals = @([regex]::Matches($line, '"(\*[^":]+):') | ForEach-Object { $_.Groups[1].Value })
+                $principals.Count | Should -BeGreaterThan 0 -Because "$name : $line"
+                foreach ($principal in $principals) { $principal | Should -Match '^\*(S-1-\d|\$\{)' -Because "$name names an account instead of a SID: $line" }
+                $line | Should -Not -Match '"[A-Za-z][^"*:]*:\(' -Because "$name : $line"
+            }
+        }
+    }
+    It 'gives the quick rights first, as never required, then the exact list, and keeps the delegation on the OUs in scope' {
+        $guide = $script:Guide
+        $quick = $guide.IndexOf('#### Rights that work quickly (a rehearsal or a first run)')
+        $exact = $guide.IndexOf('#### The exact list (least privilege)')
+        $active = $guide.IndexOf('#### Active Directory (account that runs the phases AD, Both and Finalize)')
+        $quick | Should -BeGreaterThan 0
+        $exact | Should -BeGreaterThan $quick
+        $active | Should -BeGreaterThan $exact
+        $guide.Substring($quick, $exact - $quick) | Should -Match '\*\*never required\*\*'
+        $guide.Substring($quick, $exact - $quick) | Should -Match 'never on the root of the domain'
+        $script:UserGuide.IndexOf('**The quick list.**') | Should -BeLessThan $script:UserGuide.IndexOf('**The exact list.**')
+    }
+    It 'says what the tool writes, what it deletes itself, how long to keep it and who is the controller of the data' {
+        $script:Guide | Should -Match '(?s)### Data handling.*every attribute of every object of the batch.*two security descriptors'
+        $script:Guide | Should -Match 'Keep a batch until the rollback is finished \*\*and verified\*\*'
+        $script:Guide | Should -Match '`logs\\gui` folder of the window after 30 days'
+        $script:Guide | Should -Match 'the \*\*controller\*\* of the data'
+        $script:Readme | Should -Match 'controller of the data'
+    }
+    It 'documents the runtime versions, the execution policy, the network connections, the removal and the events with their exit codes' {
+        $script:Guide | Should -Match '(?s)### Versions.*7\.6 LTS.*14 November 2028.*10 November 2026'
+        $script:Guide | Should -Match '### Execution policy, publisher trust and application control'
+        $script:Guide | Should -Match '(?s)### Network connections.*POWERSHELL_UPDATECHECK.*POWERSHELL_TELEMETRY_OPTOUT'
+        $script:Guide | Should -Match '### Removing the tool'
+        $script:Guide | Should -Match '(?s)\*\*Where the records are, and how to forward them\.\*\*.*EventID=4100'
+        $script:Guide | Should -Match '### Clocks'
+        $script:Guide | Should -Match '### Accounts and their life cycle'
+    }
+    It 'gives SECURITY.md the supported versions, the way to report, the thumbprint, the verification, the renewal and the rule on contributions' {
+        $script:Security | Should -Match '(?m)^## Supported versions'
+        $script:Security | Should -Match 'Only the \*\*latest release\*\* receives fixes'
+        $script:Security | Should -Match 'Report a vulnerability'
+        $script:Security | Should -Match '0F28E442889F17B5F4D251E8F96E7CC6E2C9C6D6'
+        $script:Security | Should -Match 'gh attestation verify'
+        $script:Security | Should -Match '(?m)^## Signing certificate renewal'
+        $script:Security | Should -Match 'RSA key of 3072 bits or more, or an ECDSA P-384 key'
+        $script:Security | Should -Match 'pull requests included, are not accepted'
+        $pin = Get-Content -LiteralPath (Join-Path $script:Repo '.github\ci-pins.json') -Raw | ConvertFrom-Json
+        $script:Security | Should -Match ([regex]::Escape($pin.signingCertificate.thumbprint))
+    }
+    It 'puts the 3.3.0 entry first in the change log and states the PowerShell 7.6 requirement before the lists' {
+        $script:Changelog | Should -Match '(?s)^# Changelog.*?\n## 3\.3\.0 — \d{4}-\d{2}-\d{2}\n\n\*\*PowerShell 7\.6 is now required\.\*\*.*?\n### Added\n.*?\n## 3\.2\.0 '
+    }
+    It 'carries no internal work item identifier in the public documents' {
+        foreach ($name in $script:Public.Keys) {
+            $script:Public[$name] | Should -Not -Match '\b(?:P[0-9]{2}|OD[0-9]{1,2}|OQ[0-9]{1,2})\b' -Because $name
         }
     }
 }
