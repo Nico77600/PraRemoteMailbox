@@ -22183,29 +22183,36 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
     }
     It 'reads the real signatures of Microsoft files, and a changed copy is refused (real Authenticode, the module installed on this computer)' {
         . ([scriptblock]::Create($script:PolicyFunctions))
-        $installed = $null
+        $installed = $null; $psdRel = 'ExchangeOnlineManagement.psd1'; $psmRel = 'netCore\ExchangeOnlineManagement.psm1'
         foreach ($root in @((Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'PowerShell\Modules'), (Join-Path $env:ProgramFiles 'PowerShell\Modules'), (Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules'))) {
             $folder = Join-Path $root 'ExchangeOnlineManagement'
             if (-not (Test-Path -LiteralPath $folder)) { continue }
             foreach ($versionFolder in Get-ChildItem -LiteralPath $folder -Directory | Sort-Object { try { [version]$_.Name } catch { [version]'0.0' } } -Descending) {
-                if ((Test-Path -LiteralPath (Join-Path $versionFolder.FullName 'ExchangeOnlineManagement.psd1')) -and (Test-Path -LiteralPath (Join-Path $versionFolder.FullName 'netCore\ExchangeOnlineManagement.psm1'))) { $installed = $versionFolder.FullName; break }
+                if ((Test-Path -LiteralPath (Join-Path $versionFolder.FullName $psdRel)) -and (Test-Path -LiteralPath (Join-Path $versionFolder.FullName $psmRel))) { $installed = $versionFolder.FullName; break }
             }
             if ($installed) { break }
         }
-        if (-not $installed) { Set-ItResult -Skipped -Because 'ExchangeOnlineManagement is not installed on this computer'; return }
+        if (-not $installed) {
+            $fallback = Join-Path $PSHOME 'Modules\PSDiagnostics'
+            if ((Test-Path -LiteralPath (Join-Path $fallback 'PSDiagnostics.psd1')) -and (Test-Path -LiteralPath (Join-Path $fallback 'PSDiagnostics.psm1'))) {
+                $installed = $fallback; $psdRel = 'PSDiagnostics.psd1'; $psmRel = 'PSDiagnostics.psm1'
+            }
+        }
+        if (-not $installed) { Set-ItResult -Skipped -Because 'no Microsoft-signed PowerShell module is installed on this computer'; return }
         $copy = Join-Path $script:Tree ('real-module-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
-        $null = New-Item -ItemType Directory -Path (Join-Path $copy 'netCore') -Force
-        Copy-Item -LiteralPath (Join-Path $installed 'ExchangeOnlineManagement.psd1') -Destination $copy
-        Copy-Item -LiteralPath (Join-Path $installed 'netCore\ExchangeOnlineManagement.psm1') -Destination (Join-Path $copy 'netCore')
+        $psmDir = Split-Path (Join-Path $copy $psmRel) -Parent
+        $null = New-Item -ItemType Directory -Path $psmDir -Force
+        Copy-Item -LiteralPath (Join-Path $installed $psdRel) -Destination (Join-Path $copy $psdRel)
+        Copy-Item -LiteralPath (Join-Path $installed $psmRel) -Destination (Join-Path $copy $psmRel)
         $good = Test-PraExoModuleSignature -ModuleBase $copy
         $good.Ok | Should -BeTrue -Because (@($good.Problems) -join '; ')
         $good.Checked | Should -Be 2
-        $changed = Join-Path $copy 'netCore\ExchangeOnlineManagement.psm1'
+        $changed = Join-Path $copy $psmRel
         [IO.File]::WriteAllText($changed, ("# changed`r`n" + [IO.File]::ReadAllText($changed)), (New-Object Text.UTF8Encoding($true)))
         $bad = Test-PraExoModuleSignature -ModuleBase $copy
         $bad.Ok | Should -BeFalse
-        @($bad.Problems)[0] | Should -BeExactly 'netCore\ExchangeOnlineManagement.psm1: HashMismatch'
-        $fact = Get-PraFileSignatureFact -Path (Join-Path $installed 'ExchangeOnlineManagement.psd1')
+        @($bad.Problems)[0] | Should -BeExactly ($psmRel + ': HashMismatch')
+        $fact = Get-PraFileSignatureFact -Path (Join-Path $installed $psdRel)
         $fact.Status | Should -BeExactly 'Valid'
         $fact.Root | Should -Match '^[0-9A-F]{40}$'
         (Get-PraFileSignatureFact -Path (Join-Path $script:Tree 'no-such-file.psm1')).Status | Should -BeExactly 'Unreadable'

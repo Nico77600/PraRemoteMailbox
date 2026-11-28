@@ -805,18 +805,29 @@ Describe 'Release 3.3.0 - an isolated server: the publisher is accepted on the p
         [IO.File]::WriteAllText($noFinalLineEnd, $text.TrimEnd("`r", "`n"), (New-Object Text.UTF8Encoding($true)))
         (& $script:ChainRoot $noFinalLineEnd (& $script:ChainStatus 'UnknownError')) | Should -BeTrue -Because 'the final line end is optional'
     }
-    It 'accepts the eleven files signed and timestamped for 3.2.0 when only the chain cannot be built' -Skip:(-not [bool](Get-Command git -ErrorAction SilentlyContinue)) {
+    It 'accepts the eleven owner-signed and timestamped files when only the chain cannot be built' {
         $names = 'Invoke-PraRemoteMailbox.ps1', 'PraRemoteMailbox.psd1', 'PraRemoteMailbox.psm1', 'PackageIntegrity.psd1', 'module/PRA.Common.psm1', 'module/PRA.Directory.psm1', 'module/PRA.Backup.psm1', 'module/PRA.Cloud.psm1',
             'module/PRA.Gui.psm1', 'module/PRA.Gui.Directory.ps1', 'module/Test-PackageIntegrity.ps1'
+        $hasGit = [bool](Get-Command git -ErrorAction SilentlyContinue)
         $checked = 0
         foreach ($name in $names) {
-            $copy = Join-Path $script:ChainWork ('v320-' + ($name -replace '[\\/]', '-'))
-            $git = Start-Process -FilePath git -ArgumentList @('-C', $script:Repo, 'show', ('v3.2.0:package/' + $name)) -RedirectStandardOutput $copy -NoNewWindow -Wait -PassThru -RedirectStandardError (Join-Path $script:ChainWork 'git.err')
-            if ($git.ExitCode -ne 0) { Set-ItResult -Skipped -Because 'the tag v3.2.0 is not in this clone'; return }
-            $real = Get-AuthenticodeSignature -LiteralPath $copy
-            if ($null -eq $real.SignerCertificate -or $null -eq $real.TimeStamperCertificate) { Set-ItResult -Skipped -Because 'the signed copy has no readable signature on this computer'; return }
+            $candidate = Join-Path $script:Source ($name.Replace('/', '\'))
+            $real = Get-AuthenticodeSignature -LiteralPath $candidate
+            $target = $null
+            if ($null -ne $real.SignerCertificate -and $real.SignerCertificate.Thumbprint -ceq $global:PraIntegrity.Signer -and $null -ne $real.TimeStamperCertificate) {
+                $target = $candidate
+            }
+            elseif ($hasGit) {
+                $copy = Join-Path $script:ChainWork ('v320-' + ($name -replace '[\\/]', '-'))
+                $git = Start-Process -FilePath git -ArgumentList @('-C', $script:Repo, 'show', ('v3.2.0:package/' + $name)) -RedirectStandardOutput $copy -NoNewWindow -Wait -PassThru -RedirectStandardError (Join-Path $script:ChainWork 'git.err')
+                if ($git.ExitCode -eq 0) {
+                    $real = Get-AuthenticodeSignature -LiteralPath $copy
+                    if ($null -ne $real.SignerCertificate -and $null -ne $real.TimeStamperCertificate) { $target = $copy }
+                }
+            }
+            if (-not $target) { Set-ItResult -Skipped -Because 'neither the current signed files nor the v3.2.0 tag are present in this clone'; return }
             $stub = [pscustomobject]@{ Status = 'UnknownError'; SignerCertificate = $real.SignerCertificate; TimeStamperCertificate = $real.TimeStamperCertificate }
-            (& $script:ChainRoot $copy $stub $global:PraIntegrity.Signer) | Should -BeTrue -Because $name
+            (& $script:ChainRoot $target $stub $global:PraIntegrity.Signer) | Should -BeTrue -Because $name
             $checked++
         }
         $checked | Should -Be 11
