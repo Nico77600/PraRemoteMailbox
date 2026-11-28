@@ -21996,9 +21996,11 @@ Export-ModuleMember -Function *
         @{ Name = 'the identifier of a format file that the policy refuses'; Build = { [System.Management.Automation.ErrorRecord]::new([Exception]::new('x'), 'FormatXmlUpdateException,Microsoft.PowerShell.Commands.ImportModuleCommand', [System.Management.Automation.ErrorCategory]::InvalidOperation, $null) }; Expect = $true }
         @{ Name = 'the identifier of a type file that the policy refuses'; Build = { [System.Management.Automation.ErrorRecord]::new([Exception]::new('x'), 'TypesXmlUpdateException', [System.Management.Automation.ErrorCategory]::InvalidOperation, $null) }; Expect = $true }
         @{ Name = 'the category SecurityError'; Build = { [System.Management.Automation.ErrorRecord]::new([Exception]::new('x'), 'AnyId', [System.Management.Automation.ErrorCategory]::SecurityError, $null) }; Expect = $true }
+        @{ Name = 'an unwrapped policy UnauthorizedAccessException rethrown via InnerException'; Build = { [System.Management.Automation.ErrorRecord]::new([UnauthorizedAccessException]::new('File tmpEXO.psm1 cannot be loaded. See about_Execution_Policies at https://go.microsoft.com/fwlink/?LinkID=135170.'), 'File tmpEXO.psm1 cannot be loaded. See about_Execution_Policies', [System.Management.Automation.ErrorCategory]::OperationStopped, $null) }; Expect = $true }
         @{ Name = 'the words of the message only'; Build = { [System.Management.Automation.ErrorRecord]::new([Exception]::new('File C:\x.psm1 cannot be loaded because it is not digitally signed. UnauthorizedAccess PSSecurityException'), 'AnyId', [System.Management.Automation.ErrorCategory]::NotSpecified, $null) }; Expect = $false }
         @{ Name = 'a French message and no identifier'; Build = { [System.Management.Automation.ErrorRecord]::new([Exception]::new('Le fichier n''est pas signe numeriquement'), 'AnyId', [System.Management.Automation.ErrorCategory]::NotSpecified, $null) }; Expect = $false }
         @{ Name = 'an ordinary access denied'; Build = { [System.Management.Automation.ErrorRecord]::new([UnauthorizedAccessException]::new('Access to the path is denied.'), 'System.UnauthorizedAccessException', [System.Management.Automation.ErrorCategory]::PermissionDenied, $null) }; Expect = $false }
+        @{ Name = 'an ordinary rethrown UnauthorizedAccessException'; Build = { [System.Management.Automation.ErrorRecord]::new([UnauthorizedAccessException]::new('Access to the path is denied.'), 'Access to the path is denied.', [System.Management.Automation.ErrorCategory]::OperationStopped, $null) }; Expect = $false }
         @{ Name = 'an identifier that only starts like it'; Build = { [System.Management.Automation.ErrorRecord]::new([Exception]::new('x'), 'UnauthorizedAccessError', [System.Management.Automation.ErrorCategory]::NotSpecified, $null) }; Expect = $false }
     ) {
         . ([scriptblock]::Create($script:PolicyFunctions))
@@ -22007,11 +22009,12 @@ Export-ModuleMember -Function *
     It 'recognises the real refusal of an unsigned module by AllSigned in a real process, in any Windows language (<Culture>), and nothing else' -ForEach @(@{ Culture = 'en-US' }, @{ Culture = 'fr-FR' }) {
         $script = "[Threading.Thread]::CurrentThread.CurrentUICulture = [Globalization.CultureInfo]::GetCultureInfo('$Culture')`n" + $script:SecurityText + @'
 
-$import = 'none'; $missing = 'none'; $words = 'none'
+$import = 'none'; $unwrapped = 'none'; $missing = 'none'; $words = 'none'
 try { Import-Module ExchangeOnlineManagement -ErrorAction Stop; $import = 'imported' } catch { $import = [string](Test-PraExoSecurityError $_) }
+try { try { Import-Module ExchangeOnlineManagement -ErrorAction Stop } catch { if ($_.Exception.InnerException) { throw $_.Exception.InnerException } else { throw } }; $unwrapped = 'imported' } catch { $unwrapped = [string](Test-PraExoSecurityError $_) }
 try { $null = [IO.File]::OpenRead('C:\no\such\folder\at-all.txt') } catch { $missing = [string](Test-PraExoSecurityError $_) }
 try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSecurityError $_) }
-[Console]::Out.WriteLine('RESULT import=' + $import + ' missing=' + $missing + ' words=' + $words)
+[Console]::Out.WriteLine('RESULT import=' + $import + ' unwrapped=' + $unwrapped + ' missing=' + $missing + ' words=' + $words)
 '@ + "`n"
         $before = @($env:PSExecutionPolicyPreference, $env:PSModulePath)
         try {
@@ -22035,7 +22038,7 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
         }
         finally { $env:PSExecutionPolicyPreference = $before[0]; $env:PSModulePath = $before[1] }
         $text | Should -Match 'RESULT import=' -Because ($text + $err.Result)
-        $text | Should -Match 'RESULT import=True missing=False words=False' -Because 'the unsigned module is refused by the policy (security exception, UnauthorizedAccess, SecurityError); a missing file and the words of a message are not'
+        $text | Should -Match 'RESULT import=True unwrapped=True missing=False words=False' -Because 'the unsigned module is refused by the policy (including when rethrown via InnerException); a missing file and the words of a message are not'
     }
     It 'allows the second start after a refusal by the policy, which is not a start that never ran, and still never after a connection, a timeout or a file start' -ForEach @(
         @{ Mode = 'Stdin'; Attempt = 0; Attempts = 2; Started = $true; Connected = $false; TimedOut = $false; Policy = $true; Expect = $true }
@@ -22214,6 +22217,8 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
         Get-PraExoErrorDetail -ErrorRecord $wrapped | Should -BeExactly 'System.Management.Automation.PSSecurityException|UnauthorizedAccess,Microsoft.PowerShell.Commands.ImportModuleCommand'
         $plain = [System.Management.Automation.ErrorRecord]::new([InvalidOperationException]::new('x'), 'FormatXmlUpdateException', [System.Management.Automation.ErrorCategory]::InvalidOperation, $null)
         Get-PraExoErrorDetail -ErrorRecord $plain | Should -BeExactly 'System.InvalidOperationException|FormatXmlUpdateException'
+        $unwrapped = [System.Management.Automation.ErrorRecord]::new([UnauthorizedAccessException]::new('File tmpEXO.psm1 cannot be loaded. See about_Execution_Policies.'), 'File tmpEXO.psm1 cannot be loaded. See about_Execution_Policies.', [System.Management.Automation.ErrorCategory]::OperationStopped, $null)
+        Get-PraExoErrorDetail -ErrorRecord $unwrapped | Should -BeExactly 'System.UnauthorizedAccessException|UnauthorizedAccess'
     }
     It 'tells a refusal by the policy only for AllSigned, a security exception or UnauthorizedAccess (<Name>)' -ForEach @(
         @{ Name = 'AllSigned, any error'; Effective = 'AllSigned'; Detail = 'System.InvalidOperationException|Whatever'; Expect = $true }

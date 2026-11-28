@@ -201,6 +201,13 @@ try {
                 }
                 $script:AuthStatus = ''
                 $imported = Import-PraTransferPackage -Path $PackagePath -BackupFolder $BackupFolder -Environment $Environment -BeforeExtract $originCheck
+                # Record the imported batch marker outside the batch folder so the console and engine distinguish it from a batch converted on this server.
+                $markerFolder = Join-Path $BackupFolder 'Imported'
+                try {
+                    Initialize-PraPrivateFolder -Path $markerFolder
+                    [IO.File]::WriteAllText((Join-Path $markerFolder (([string]$imported.BatchId).ToLowerInvariant() + '.txt')), ('{0} {1}' -f $imported.Name, [DateTime]::UtcNow.ToString('o')), (New-Object Text.UTF8Encoding($false)))
+                }
+                catch { $null = $_ }
                 # What a verified import leaves for the folder of that id: the engine reads it to know that the folder arrived in a package that was checked (a folder copied by hand has none).
                 $ownFolder = Get-PraImportOwnFolder -Imported $imported
                 foreach ($importedFolder in @($imported.Folders)) { try { Write-PraVerifiedMarker -BackupFolder $BackupFolder -FolderPath $importedFolder -Origin 'Package' -Sha256 ([string]$imported.Sha256) -Auth ([string]$script:AuthStatus) -Selection $(if ($ownFolder -and (Test-PraOrdinalIgnoreCaseEqual ([string]$importedFolder).TrimEnd('\') $ownFolder.TrimEnd('\'))) { [pscustomobject]@{ Identity = [string]$imported.Selection.Identity; Scope = [string]$imported.Selection.Scope; Kind = [string]$imported.Kind } } else { $null }) } catch { $null = $_ } }

@@ -542,9 +542,13 @@ function Get-PraGuiGuard {
         foreach ($file in @(Get-ChildItem -LiteralPath $moduleFolder -Recurse -File -ErrorAction Stop |
             Where-Object { Test-GuiOrdinalIn $_.Extension @('.psm1','.psd1','.ps1','.dll','.xaml') -IgnoreCase })) { $files.Add($file.FullName) }
     }
-    foreach ($path in @($state.Config.Scope.CsvPath, $state.Config.SharedMailbox.CsvPath)) { if ($path) { $files.Add([string]$path) } }
-    if ((Test-GuiOrdinal $state.Config.Scope.Mode 'Csv' -IgnoreCase) -and (Test-GuiOrdinal $Request.Action 'Convert' -IgnoreCase) -and (Test-GuiOrdinalIn $Request.Phase @('AD','Both') -IgnoreCase) -and -not $Request.Identity) {
+    $usesScopeCsv = (Test-GuiOrdinal $state.Config.Scope.Mode 'Csv' -IgnoreCase) -and (Test-GuiOrdinal $Request.Action 'Convert' -IgnoreCase) -and (Test-GuiOrdinalIn $Request.Phase @('AD','Both') -IgnoreCase) -and -not $Request.Identity
+    if ($usesScopeCsv -and $state.Config.Scope.CsvPath) {
+        $files.Add([string]$state.Config.Scope.CsvPath)
         $null=@(Read-PraTargetCsv -Path $state.Config.Scope.CsvPath)
+    }
+    if ((Test-GuiOrdinal ([string](Get-PraGuiValue $state.Config.SharedMailbox 'PermissionSource' '')) 'Csv' -IgnoreCase) -and $state.Config.SharedMailbox.CsvPath) {
+        $files.Add([string]$state.Config.SharedMailbox.CsvPath)
     }
     $batch = Resolve-PraGuiBatch $Request.Batch (Get-PraGuiBatchType $Request.Action $Request.Phase) $state
     if ($batch) {
@@ -1661,13 +1665,18 @@ function Test-PraGuiBatchSyncCompleted {
 }
 
 function Test-PraGuiBatchImported {
-    <# True when the batch came from a transfer package imported on this server: the engine leaves <Storage.BackupFolder>\Imported\<batch id>.txt, and the package may still wait in the Inbox. #>
+    <# True when the batch came from a transfer package imported on this server: the import leaves <Storage.BackupFolder>\Imported\<batch id>.txt and a Package verified marker, and the package may still wait in the Inbox. #>
     param($Item)
     try {
         $root=[string]$script:Gui.State.Config.Storage.BackupFolder
         if (-not $root) { return $false }
         $id=([string]$Item.BatchId).ToLowerInvariant()
         if (Test-Path -LiteralPath (Join-Path (Join-Path $root 'Imported') ($id+'.txt')) -PathType Leaf) { return $true }
+        $verifiedPath=Join-Path (Join-Path $root 'Imported') ($id+'.verified.json')
+        if (Test-Path -LiteralPath $verifiedPath -PathType Leaf) {
+            $marker=[IO.File]::ReadAllText($verifiedPath) | ConvertFrom-PraJson
+            if (Test-GuiOrdinal ([string](Get-PraGuiValue $marker 'Origin' '')) 'Package') { return $true }
+        }
         $package=Get-PraTransferPackageName -Kind Convert -Environment ([string]$Item.Environment) -BatchId ([string]$Item.BatchId)
         return (Test-Path -LiteralPath (Join-Path (Join-Path $root 'Inbox') $package) -PathType Leaf)
     } catch { return $false }

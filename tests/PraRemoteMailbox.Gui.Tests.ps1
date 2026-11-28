@@ -310,6 +310,9 @@ Describe 'Remote GUI local metadata and content guards' {
         $wrong=New-GuiTestBatch $runtime 'Recover'
         $state=Read-PraGuiState $runtime.Root $runtime.Config
         { Resolve-PraGuiBatch $wrong.Path 'RecoverFinalize' $state } | Should -Throw
+        $cloudBatch=New-GuiTestBatch $runtime 'Convert'
+        Write-GuiTestFile $runtime.Config "@{Environment='GuiSynthetic'; Scope=@{Mode='Csv';CsvPath='.\missing-on-cloud-server.csv'};Licensing=@{Enabled=`$false};EntraConnect=@{Sync=`$false}}"
+        Get-PraGuiGuard $runtime.Root $runtime.Config (New-PraGuiRequest -Action Convert -Phase Cloud -Batch $cloudBatch.Path) | Should -Not -BeNullOrEmpty
     }
 }
 
@@ -2238,6 +2241,9 @@ Describe 'Release 3.2.0 - the console continues a partial batch, or a batch whos
         $package = & (Get-Module PRA.Gui) { param($Item) Get-PraTransferPackageName -Kind Convert -Environment $Item.Environment -BatchId $Item.BatchId } $inbox
         Write-GuiTestFile (Join-Path $backups ('Inbox\' + $package)) 'synthetic package'
         $items['inbox'] = $inbox
+        $verifiedOnly = & $makeBatch 'plain' $false
+        Write-GuiTestJson (Join-Path $backups ('Imported\' + $verifiedOnly.BatchId + '.verified.json')) @{ Origin = 'Package'; Path = $verifiedOnly.Folder }
+        $items['verified'] = $verifiedOnly
         $reasons = & (Get-Module PRA.Gui) {
             param($Items, $Folder)
             $saved = $script:Gui
@@ -2254,9 +2260,9 @@ Describe 'Release 3.2.0 - the console continues a partial batch, or a batch whos
             finally { $script:Gui = $saved }
         } $items $backups
         foreach ($sync in $false, $true) {
-            foreach ($kind in 'plain', 'partial', 'failed', 'inbox') {
+            foreach ($kind in 'plain', 'partial', 'failed', 'inbox', 'verified') {
                 foreach ($role in 'Cloud', 'AD', 'Both') {
-                    $name = if ($kind -eq 'inbox') { 'inbox' } else { $kind + '-True' }
+                    $name = if ($kind -in 'inbox', 'verified') { $kind } else { $kind + '-True' }
                     $reasons[$role + '-' + $sync + '-' + $name] | Should -Not -Match 'finish it here' -Because ('imported batch, role ' + $role + ', sync ' + $sync + ', ' + $kind)
                 }
             }

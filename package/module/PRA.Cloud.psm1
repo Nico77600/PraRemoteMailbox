@@ -1203,6 +1203,7 @@ function Test-PraExoSecurityError {
     $depth = 0
     while ($null -ne $exception -and $depth -lt 10) {
         if ($exception -is [System.Management.Automation.PSSecurityException]) { return $true }
+        if ($exception -is [System.UnauthorizedAccessException] -and $ErrorRecord.CategoryInfo.Category.Equals([System.Management.Automation.ErrorCategory]::OperationStopped) -and ([string]$exception.Message).IndexOf('about_Execution_Policies', [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
         if ($exception -is [System.Management.Automation.IContainsErrorRecord] -and $null -ne $exception.ErrorRecord) {
             $identifiers.Add([string]$exception.ErrorRecord.FullyQualifiedErrorId)
             if ($exception.ErrorRecord.CategoryInfo.Category.Equals([System.Management.Automation.ErrorCategory]::SecurityError)) { return $true }
@@ -1224,14 +1225,18 @@ function Get-PraExoErrorDetail {
     [OutputType([string])]
     param([Parameter(Mandatory)]$ErrorRecord)
     $type = $ErrorRecord.Exception.GetType().FullName
+    $identifier = [string]$ErrorRecord.FullyQualifiedErrorId
     $exception = $ErrorRecord.Exception
     $depth = 0
     while ($null -ne $exception -and $depth -lt 10) {
         if ($exception -is [System.Management.Automation.PSSecurityException]) { $type = $exception.GetType().FullName; break }
+        if ($exception -is [System.UnauthorizedAccessException] -and $ErrorRecord.CategoryInfo.Category.Equals([System.Management.Automation.ErrorCategory]::OperationStopped) -and ([string]$exception.Message).IndexOf('about_Execution_Policies', [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            $type = $exception.GetType().FullName; $identifier = 'UnauthorizedAccess'; break
+        }
         $exception = $exception.InnerException
         $depth++
     }
-    return ([string]$type + '|' + [string]$ErrorRecord.FullyQualifiedErrorId)
+    return ([string]$type + '|' + $identifier)
 }
 
 function Test-PraExoPolicyRefusal {
