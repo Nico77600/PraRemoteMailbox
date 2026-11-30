@@ -1354,8 +1354,8 @@ function Get-PraFileSignatureFact {
     return [pscustomobject]@{ Status = $status; Signer = [string]$signer; Root = $root }
 }
 
-function Test-PraExoModuleSignature {
-    <# Checks the files of an ExchangeOnlineManagement folder that PowerShell 7 runs or loads: every script and data file (.psd1, .psm1, .ps1, .ps1xml) and every .dll outside the reference assemblies (a folder named ref) and the .NET Framework copies (a folder named netFramework). Each must have a Valid signature whose certificate chain ends at a Microsoft root certificate (the thumbprints of the Microsoft root certificate authorities of 2010 and 2011, the ECC roots of 2017 and 2018 and the identity verification root of 2020); the one exception is Newtonsoft.Json.dll signed by the .NET Foundation (the name of its certificate is read as data). Returns Ok, Checked (the number of files) and Problems (the first ones, 'relative path: status'). #>
+function Test-PraModuleSignature {
+    <# Checks the files of a module folder (ExchangeOnlineManagement, Microsoft.Graph.Authentication, Microsoft.Graph.Users) that PowerShell 7 runs or loads: every script and data file (.psd1, .psm1, .ps1, .ps1xml) and every .dll outside the reference assemblies (a folder named ref), the .NET Framework copies (a folder named netFramework, or Dependencies\Desktop) that only Windows PowerShell loads. Each must have a Valid signature whose certificate chain ends at a Microsoft root certificate (the thumbprints of the Microsoft root certificate authorities of 2010 and 2011, the ECC roots of 2017 and 2018 and the identity verification root of 2020). Two files are accepted on another ground, each by its name and in its place: Newtonsoft.Json.dll signed by the .NET Foundation (the name of its certificate is read as data), and Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll, which Microsoft publishes unsigned and which must then be the managed assembly of that name. Returns Ok, Checked (the number of files) and Problems (the first ones, 'relative path: status'). #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$ModuleBase)
     $roots = @('3B1EFD3A66EA28B16697394703A72CA340A05BD5', '8F43288AD272F3103B6FB1428485EA3014C0BCFE', '999A64C37FF47D9FAB95F14769891460EEC4C3C5', '06F1AA330B927B753A40E68CDF22E34BCBEF3352', 'F40042E2E5F7E8EF8189FED15519AECE42C3BFA2')
@@ -1373,6 +1373,7 @@ function Test-PraExoModuleSignature {
             $skip = $false
             for ($index = 0; $index -lt $segments.Count - 1; $index++) {
                 if ($segments[$index].Equals('ref', [StringComparison]::OrdinalIgnoreCase) -or $segments[$index].Equals('netFramework', [StringComparison]::OrdinalIgnoreCase)) { $skip = $true }
+                if ($index -gt 0 -and $segments[$index].Equals('Desktop', [StringComparison]::OrdinalIgnoreCase) -and $segments[$index - 1].Equals('Dependencies', [StringComparison]::OrdinalIgnoreCase)) { $skip = $true }
             }
             if ($skip) { continue }
         }
@@ -1380,45 +1381,74 @@ function Test-PraExoModuleSignature {
         $fact = Get-PraFileSignatureFact -Path $file
         $trusted = (Test-PraOrdinalEqual ([string]$fact.Status) 'Valid') -and (Test-PraOrdinalIn ([string]$fact.Root) $roots -IgnoreCase)
         if (-not $trusted -and (Test-PraOrdinalEqual ([string]$fact.Status) 'Valid') -and (Test-PraOrdinalIgnoreCaseEqual ([IO.Path]::GetFileName($file)) 'Newtonsoft.Json.dll') -and (Test-PraOrdinalEqual ([string]$fact.Signer) 'Json.NET (.NET Foundation)')) { $trusted = $true }
+        if (-not $trusted -and (Test-PraOrdinalEqual ([string]$fact.Status) 'NotSigned') -and (Test-PraOrdinalIgnoreCaseEqual $relative 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll')) {
+            try { $trusted = (Test-PraOrdinalEqual ([Reflection.AssemblyName]::GetAssemblyName($file).Name) 'Microsoft.Graph.Authentication.Loader') } catch { $trusted = $false }
+        }
         if (-not $trusted) { $problems.Add(('{0}: {1}' -f $relative, $(if (Test-PraOrdinalEqual ([string]$fact.Status) 'Valid') { 'signed by a publisher that is not Microsoft' } else { [string]$fact.Status }))) }
     }
     return [pscustomobject]@{ Ok = ($problems.Count -eq 0 -and $checked -gt 0); Checked = $checked; Problems = @($problems | Select-Object -First 5); ProblemCount = $problems.Count }
 }
 
-function Get-PraExoModuleCandidate {
-    <# The installed ExchangeOnlineManagement modules (Get-Module -ListAvailable), as PowerShell 7 finds them. #>
+function Get-PraModuleCandidate {
+    <# The installed copies of a module (Get-Module -ListAvailable), in the order in which PowerShell 7 finds them in the module path. #>
     [CmdletBinding()]
-    param()
-    return @(Get-Module -ListAvailable -Name 'ExchangeOnlineManagement' -ErrorAction SilentlyContinue)
+    param([Parameter(Mandatory)][string]$Name)
+    return @(Get-Module -ListAvailable -Name $Name -SkipEditionCheck -ErrorAction SilentlyContinue)
 }
 
-function Get-PraExoVerifiedModule {
-    <# The ExchangeOnlineManagement that a child process may import by its full path while the execution policy is AllSigned: the highest installed version at Exo.MinModuleVersion or later, whose files all have a valid Microsoft signature (see Test-PraExoModuleSignature). The answer is kept for the run. A module that is missing or not validly signed stops the run with an error and Next steps: the child would run with -ExecutionPolicy Bypass and the policy would no longer judge it. #>
+function Get-PraVerifiedModule {
+    <# The copy of a module that the tool may import by its full path: the highest installed version at -MinimumVersion or later, or exactly -RequiredVersion, and when several folders hold that version, the first one in the module path (the one that PowerShell would import by name). All the files of that folder must have a valid Microsoft signature (see Test-PraModuleSignature). The answer is kept for the run. A module that is missing or not validly signed stops the run with an error and Next steps, before anything is imported or sent to Microsoft 365: a copy of the same name and version placed earlier in the module path, in a folder that a user can write to, would otherwise run inside the tool. #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][hashtable]$Context)
-    $exo = Get-PraValue $Context.Config 'Exo' @{}
-    $minimum = [version][string](Get-PraValue $exo 'MinModuleVersion' '3.10.1')
+    param([Parameter(Mandatory)][hashtable]$Context, [Parameter(Mandatory)][string]$Name, [version]$MinimumVersion, [version]$RequiredVersion)
+    $pickKey = ('{0}|{1}|{2}' -f $Name, $MinimumVersion, $RequiredVersion).ToLowerInvariant()
+    if (-not $Context.ContainsKey('ModulePicked')) { $Context['ModulePicked'] = @{} }
+    if ($Context['ModulePicked'].ContainsKey($pickKey)) { return $Context['ModulePicked'][$pickKey] }
     $pick = $null
-    foreach ($candidate in @(Get-PraExoModuleCandidate)) {
-        if ([version]$candidate.Version -ge $minimum -and ($null -eq $pick -or [version]$candidate.Version -gt [version]$pick.Version)) { $pick = $candidate }
+    foreach ($candidate in @(Get-PraModuleCandidate -Name $Name)) {
+        $version = [version]$candidate.Version
+        if ($null -ne $RequiredVersion) { if ($version -eq $RequiredVersion) { $pick = $candidate; break } }
+        elseif ($version -ge $MinimumVersion -and ($null -eq $pick -or $version -gt [version]$pick.Version)) { $pick = $candidate }
     }
+    $install = if ($null -ne $RequiredVersion) { 'Install-Module {0} -RequiredVersion {1} -Force -Scope AllUsers' -f $Name, $RequiredVersion } else { 'Install-Module {0} -MinimumVersion {1} -Force -Scope AllUsers' -f $Name, $MinimumVersion }
     if ($null -eq $pick) {
-        $Context['NextSteps'] = @(('Install ExchangeOnlineManagement {0} or later from the PowerShell Gallery (the tool never installs modules): Install-Module ExchangeOnlineManagement -MinimumVersion {0} -Scope AllUsers, in a window opened as administrator, then run the same command again.' -f $minimum))
+        $wanted = if ($null -ne $RequiredVersion) { [string]$RequiredVersion } else { '{0} or later' -f $MinimumVersion }
+        $Context['NextSteps'] = @(('Install {0} {1} from the PowerShell Gallery (the tool never installs modules): {2}, in a window opened as administrator, then run the same command again.' -f $Name, $wanted, $install))
         $Context['NextOnFailure'] = $true
-        throw ('ExchangeOnlineManagement {0} or later is not installed, and the execution policy AllSigned needs the tool to check its signature before the Exchange Online child process uses it. Nothing was sent to Exchange Online.' -f $minimum)
+        throw ('{0} {1} is not installed, and the tool checks the signature of a module before it imports it. Nothing was sent to Microsoft 365.' -f $Name, $wanted)
     }
     $module = $pick
     $key = ([string]$module.Path).ToLowerInvariant()
-    if (-not $Context.ContainsKey('ExoModuleVerified')) { $Context['ExoModuleVerified'] = @{} }
-    if (-not $Context['ExoModuleVerified'].ContainsKey($key)) { $Context['ExoModuleVerified'][$key] = Test-PraExoModuleSignature -ModuleBase ([string]$module.ModuleBase) }
-    $check = $Context['ExoModuleVerified'][$key]
+    if (-not $Context.ContainsKey('ModuleVerified')) { $Context['ModuleVerified'] = @{} }
+    if (-not $Context['ModuleVerified'].ContainsKey($key)) { $Context['ModuleVerified'][$key] = Test-PraModuleSignature -ModuleBase ([string]$module.ModuleBase) }
+    $check = $Context['ModuleVerified'][$key]
     if (-not $check.Ok) {
-        $Context['NextSteps'] = @(('Install the module again from the PowerShell Gallery and do not edit its files: Install-Module ExchangeOnlineManagement -MinimumVersion {0} -Force -Scope AllUsers, in a window opened as administrator, then run the same command again.' -f $minimum),
+        $Context['NextSteps'] = @(('Install the module again from the PowerShell Gallery and do not edit its files: {0}, in a window opened as administrator. If the folder named in the error is a copy that you did not install (one that sits earlier in the module path than the installed copy), delete it; the folders that PowerShell searches are listed by $env:PSModulePath. Then run the same command again.' -f $install),
             'If a file of Microsoft is reported as not valid only because this computer does not trust the Microsoft root certificates, fix that first: the tool cannot judge a module that Windows does not trust.')
         $Context['NextOnFailure'] = $true
-        throw ('ExchangeOnlineManagement {0} ({1}) is not validly signed by Microsoft: {2} problem(s) in {3} file(s), first: {4}. Under the execution policy AllSigned the Exchange Online child process runs with -ExecutionPolicy Bypass, so the tool imports only a module whose files it has checked itself. Nothing was started and nothing was sent to Exchange Online.' -f $module.Version, [string]$module.ModuleBase, $check.ProblemCount, $check.Checked, (@($check.Problems) -join '; '))
+        throw ('{0} {1} ({2}) is not validly signed by Microsoft: {3} problem(s) in {4} file(s), first: {5}. The tool imports only a module whose files it has checked itself, so that a copy of the same name and version placed earlier in the module path cannot run in it. Nothing was started and nothing was sent to Microsoft 365.' -f $Name, $module.Version, [string]$module.ModuleBase, $check.ProblemCount, $check.Checked, (@($check.Problems) -join '; '))
     }
-    return [pscustomobject]@{ ManifestPath = [string]$module.Path; Version = [string]$module.Version; MinimumVersion = [string]$minimum }
+    $answer = [pscustomobject]@{ Name = $Name; ManifestPath = [string]$module.Path; ModuleBase = [string]$module.ModuleBase; Version = [string]$module.Version; MinimumVersion = $(if ($null -ne $MinimumVersion) { [string]$MinimumVersion } else { '' }) }
+    $Context['ModulePicked'][$pickKey] = $answer
+    return $answer
+}
+
+function Get-PraExoVerifiedModule {
+    <# The ExchangeOnlineManagement that this run may import by its full path (in this process or in the child process): the highest installed version at Exo.MinModuleVersion or later, whose files have been checked (see Get-PraVerifiedModule). #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context)
+    $exo = Get-PraValue $Context.Config 'Exo' @{}
+    return (Get-PraVerifiedModule -Context $Context -Name 'ExchangeOnlineManagement' -MinimumVersion ([version][string](Get-PraValue $exo 'MinModuleVersion' '3.10.1')))
+}
+
+function Import-PraVerifiedModule {
+    <# Imports a module returned by Get-PraVerifiedModule by its full manifest path and refuses to go on when the module that is loaded is not that folder (or when another copy of the same name is loaded too). #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Module)
+    Import-Module -Name ([string]$Module.ManifestPath) -ErrorAction Stop
+    $loaded = @(Get-Module -Name ([string]$Module.Name))
+    if ($loaded.Count -ne 1 -or -not (Test-PraOrdinalIgnoreCaseEqual ([string]$loaded[0].ModuleBase) ([string]$Module.ModuleBase))) {
+        throw ('The {0} module that is loaded is not the one that the tool checked ({1}). Close this window and start the tool in a new PowerShell 7 window.' -f $Module.Name, $Module.ModuleBase)
+    }
 }
 
 function Get-PraExoChildFolderPath {
@@ -1527,9 +1557,8 @@ function Invoke-PraExoSubprocess {
     $allSigned = Test-PraOrdinalIgnoreCaseEqual ([string]$policy.Effective) 'AllSigned'
     $byGroupPolicy = $allSigned -and [bool]$policy.Enforced
     if ($byGroupPolicy -and (Test-PraOrdinalIgnoreCaseEqual $startMode 'File')) { throw (Get-PraExoPolicyRefusal -Context $Context -Policy $policy -Mode 'File') }
-    # Under AllSigned the child runs with -ExecutionPolicy Bypass (file start) or is refused by the policy: either way the tool judges the module itself, before any child starts.
-    $verified = $null
-    if ($allSigned -and -not $byGroupPolicy) { $verified = Get-PraExoVerifiedModule -Context $Context }
+    # The child imports ExchangeOnlineManagement by the full path of a copy whose files the tool has checked, before any child starts. Under AllSigned that matters even more: the child runs with -ExecutionPolicy Bypass (file start) or is refused by the policy, so the tool judges the module itself.
+    $verified = Get-PraExoVerifiedModule -Context $Context
     $id = [guid]::NewGuid().ToString('N')
     $appliedPath=Join-Path ([IO.Path]::GetTempPath()) ('praexo_'+$id+'.applied.json')
     $progressPath=Join-Path ([IO.Path]::GetTempPath()) ('praexo_'+$id+'.progress.jsonl')
@@ -1539,7 +1568,7 @@ function Invoke-PraExoSubprocess {
     $request = @{ Protocol=1; Id=$id; Operation=$Operation; Params=$Params; Permit=$Permit; AppliedPath=$appliedPath; ProgressPath=$progressPath; ConnectedPath=$connectedPath
         TenantId=(Get-PraValue $cloud 'TenantId' ''); DisableWAM=(Get-PraValue (Get-PraValue $Context.Config 'Exo' @{}) 'DisableWAM' $false)
         AppId=(Get-PraValue $cloud 'AppId' ''); Thumb=(Get-PraValue $cloud 'CertificateThumbprint' ''); Org=(Get-PraValue $cloud 'Organization' '')
-        ExoManifest=$(if ($null -ne $verified) { [string]$verified.ManifestPath } else { '' }); ExoMinVersion=$(if ($null -ne $verified) { [string]$verified.MinimumVersion } else { '' }) }
+        ExoManifest=[string]$verified.ManifestPath; ExoMinVersion=[string]$verified.MinimumVersion }
     $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($request | ConvertTo-Json -Depth 12 -Compress)))
     $child = @'
 [IO.File]::WriteAllText('__STARTED__','1')
@@ -1558,12 +1587,10 @@ __ERRORDETAIL__
 try {
     $cfg = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__REQUEST__')) | ConvertFrom-Json -DateKind String -ErrorAction Stop
     if ($cfg.Protocol -ne 1 -or $cfg.Id -notmatch '^[a-f0-9]{32}\z') { throw 'Invalid Exchange Online request.' }
-    if ($cfg.ExoManifest) {
-        Import-Module -Name $cfg.ExoManifest -MinimumVersion $cfg.ExoMinVersion -ErrorAction Stop
-        $imported=@(Get-Module -Name ExchangeOnlineManagement | Where-Object { [string]::Equals([string]$_.ModuleBase,[IO.Path]::GetDirectoryName([string]$cfg.ExoManifest),[StringComparison]::OrdinalIgnoreCase) })
-        if ($imported.Count -ne 1 -or @(Get-Module -Name ExchangeOnlineManagement).Count -ne 1) { throw 'The Exchange Online module that is loaded is not the one that the tool checked.' }
-    }
-    else { Import-Module ExchangeOnlineManagement -ErrorAction Stop }
+    if (-not $cfg.ExoManifest) { throw 'The Exchange Online module that the tool checked was not given to the child process.' }
+    Import-Module -Name $cfg.ExoManifest -MinimumVersion $cfg.ExoMinVersion -ErrorAction Stop
+    $imported=@(Get-Module -Name ExchangeOnlineManagement | Where-Object { [string]::Equals([string]$_.ModuleBase,[IO.Path]::GetDirectoryName([string]$cfg.ExoManifest),[StringComparison]::OrdinalIgnoreCase) })
+    if ($imported.Count -ne 1 -or @(Get-Module -Name ExchangeOnlineManagement).Count -ne 1) { throw 'The Exchange Online module that is loaded is not the one that the tool checked.' }
     if (@(Get-ConnectionInformation -ErrorAction Stop).Count) { throw 'The Exchange Online child process is not clean.' }
     $connect=@{ AppId=$cfg.AppId; CertificateThumbprint=$cfg.Thumb; Organization=$cfg.Org; ShowBanner=$false; ErrorAction='Stop' }
     if ($cfg.DisableWAM) {
@@ -1747,8 +1774,7 @@ function Connect-PraCloudSession {
         $modules = Get-PraCloudModuleReport -MinExo ([string](Get-PraValue (Get-PraValue $Context.Config 'Exo' @{}) 'MinModuleVersion' '3.10.1'))
         if (-not $modules.Graph.Ok) { throw $modules.Graph.Message }
         $graphVersion = [version]$modules.Graph.Version
-        Import-Module Microsoft.Graph.Authentication -RequiredVersion $graphVersion -ErrorAction Stop
-        Import-Module Microsoft.Graph.Users -RequiredVersion $graphVersion -ErrorAction Stop
+        foreach ($graphModule in @('Microsoft.Graph.Authentication', 'Microsoft.Graph.Users')) { Import-PraVerifiedModule -Module (Get-PraVerifiedModule -Context $Context -Name $graphModule -RequiredVersion $graphVersion) }
         if ($null -ne (Microsoft.Graph.Authentication\Get-MgContext -ErrorAction Stop)) { throw 'A Microsoft Graph session already exists in this console: run the tool in a new PowerShell 7 window.' }
         $connect=@{ TenantId=$tenant; ContextScope='Process'; NoWelcome=$true; ErrorAction='Stop' }
         if ($app) { $connect.ClientId=$app; $connect.CertificateThumbprint=$thumb } else { $connect.Scopes=@('User.Read.All') }
@@ -1783,7 +1809,8 @@ function Connect-PraCloudSession {
             $probe = Invoke-PraExo $Context 'Probe'
             if ((Get-PraValue $probe 'Connected' $false) -ne $true) { throw 'Exchange Online child process connection not confirmed.' }
         } else {
-            try { Import-Module ExchangeOnlineManagement -MinimumVersion $min -ErrorAction Stop }
+            $exoModule = Get-PraExoVerifiedModule -Context $Context
+            try { Import-PraVerifiedModule -Module $exoModule }
             catch {
                 if (Test-PraExoSecurityError $_) {
                     $state = Get-PraExecutionPolicyState; $detail = Get-PraExoErrorDetail $_

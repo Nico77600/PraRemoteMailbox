@@ -19135,7 +19135,7 @@ Describe 'Release 3.3.0 - the Exchange Online child starts from its standard inp
     BeforeAll {
         Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
         $cloudAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $global:PraGate.Package 'module\PRA.Cloud.psm1'), [ref]$null, [ref]$null)
-        $script:ExoFunctions = (@('Get-PraExecutionPolicyState', 'Test-PraExoSecurityError', 'Get-PraExoPolicyRefusal', 'Get-PraExoErrorDetail', 'Test-PraExoPolicyRefusal', 'Read-PraExoRefusalDetail', 'Get-PraFileSignatureFact', 'Test-PraExoModuleSignature', 'Get-PraExoModuleCandidate', 'Get-PraExoVerifiedModule', 'Get-PraExoChildFolderPath', 'Test-PraExoChildFallback', 'Remove-PraExoChildFolder', 'Invoke-PraExoChild', 'Invoke-PraExoSubprocess') | ForEach-Object {
+        $script:ExoFunctions = (@('Get-PraExecutionPolicyState', 'Test-PraExoSecurityError', 'Get-PraExoPolicyRefusal', 'Get-PraExoErrorDetail', 'Test-PraExoPolicyRefusal', 'Read-PraExoRefusalDetail', 'Get-PraFileSignatureFact', 'Test-PraModuleSignature', 'Get-PraModuleCandidate', 'Get-PraVerifiedModule', 'Get-PraExoVerifiedModule', 'Get-PraExoChildFolderPath', 'Test-PraExoChildFallback', 'Remove-PraExoChildFolder', 'Invoke-PraExoChild', 'Invoke-PraExoSubprocess') | ForEach-Object {
                 $name = $_
                 $function = $cloudAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true)
                 if ($null -eq $function) { throw ('function not found: ' + $name) }
@@ -19289,6 +19289,7 @@ exit 3
         @{ Start = '' }
     ) {
         . ([scriptblock]::Create($script:ExoFunctions))
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         Mock Get-PraExecutionPolicyState { [pscustomobject]@{ Effective = 'RemoteSigned'; Source = 'LocalMachine'; Enforced = $false } }
         $script:PraExoWorker = { 'worker' }
         Mock Invoke-PraExoChild {
@@ -19305,6 +19306,7 @@ exit 3
     }
     It 'starts the second time when the first start throws, and says so once' {
         . ([scriptblock]::Create($script:ExoFunctions))
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         Mock Get-PraExecutionPolicyState { [pscustomobject]@{ Effective = 'RemoteSigned'; Source = 'LocalMachine'; Enforced = $false } }
         $script:PraExoWorker = { 'worker' }
         Mock Invoke-PraExoChild {
@@ -19319,6 +19321,7 @@ exit 3
     }
     It 'never starts the second time after the child connected: the child that stopped after its sign-in is an error, started once, without a warning' {
         . ([scriptblock]::Create($script:ExoFunctions))
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         Mock Get-PraExecutionPolicyState { [pscustomobject]@{ Effective = 'RemoteSigned'; Source = 'LocalMachine'; Enforced = $false } }
         $script:PraExoWorker = { 'worker' }
         Mock Invoke-PraExoChild {
@@ -19334,6 +19337,7 @@ exit 3
     }
     It 'starts the child once and says nothing about the execution policy when the child ran its script and failed before it connected (sign-in or module failure): the failure is reported once' {
         . ([scriptblock]::Create($script:ExoFunctions))
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         Mock Get-PraExecutionPolicyState { [pscustomobject]@{ Effective = 'RemoteSigned'; Source = 'LocalMachine'; Enforced = $false } }
         $script:PraExoWorker = { 'worker' }
         Mock Invoke-PraExoChild {
@@ -19362,6 +19366,8 @@ exit 3
         $script:PraExoWorker = { 'worker' }
         $empty = Join-Path ([IO.Path]::GetTempPath()) ('praexo-empty-' + [guid]::NewGuid().ToString('N'))
         $null = New-Item -ItemType Directory -Path $empty -Force
+        $global:PraGate.L330DEmpty = $empty
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = (Join-Path $global:PraGate.L330DEmpty 'ExchangeOnlineManagement\ExchangeOnlineManagement.psd1'); ModuleBase = (Join-Path $global:PraGate.L330DEmpty 'ExchangeOnlineManagement'); Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         $before = $env:PSModulePath
         $global:PraGate.L330DRuns = 0
         try {
@@ -19374,10 +19380,11 @@ exit 3
             $context.Warnings | Should -Be 0
             @(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Filter 'praexo_*.started' -Force -ErrorAction SilentlyContinue).Count | Should -Be 0
         }
-        finally { $env:PSModulePath = $before; Remove-Item -LiteralPath $empty -Recurse -Force -ErrorAction SilentlyContinue; $global:PraGate.Remove('L330DRuns') }
+        finally { $env:PSModulePath = $before; Remove-Item -LiteralPath $empty -Recurse -Force -ErrorAction SilentlyContinue; $global:PraGate.Remove('L330DRuns'); $global:PraGate.Remove('L330DEmpty') }
     }
     It 'never starts the second time after a timeout, the state of a write being unknown' {
         . ([scriptblock]::Create($script:ExoFunctions))
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         Mock Get-PraExecutionPolicyState { [pscustomobject]@{ Effective = 'RemoteSigned'; Source = 'LocalMachine'; Enforced = $false } }
         $script:PraExoWorker = { 'worker' }
         Mock Invoke-PraExoChild { $global:PraGate.L330DModes.Add($Mode); [pscustomobject]@{ Out = ''; Err = ''; ExitCode = 0; TimedOut = $true } }
@@ -19392,6 +19399,7 @@ exit 3
         @{ Start = 'FILE'; Expected = 'File' }
     ) {
         . ([scriptblock]::Create($script:ExoFunctions))
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         Mock Get-PraExecutionPolicyState { [pscustomobject]@{ Effective = 'RemoteSigned'; Source = 'LocalMachine'; Enforced = $false } }
         $script:PraExoWorker = { 'worker' }
         Mock Invoke-PraExoChild { $global:PraGate.L330DModes.Add($Mode); [pscustomobject]@{ Out = ''; Err = 'failed'; ExitCode = 1; TimedOut = $false } }
@@ -21171,7 +21179,7 @@ Describe 'Release 3.3.0 - the Windows event of a failed Apply carries the batch 
                 WindowsEventSink = { param($Id, $Type, $Text) $global:PraGate.L330GSink.Add([pscustomobject]@{ Id = [int]$Id; Type = [string]$Type; Text = [string]$Text }) } }
         }
         $cloudAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $global:PraGate.Package 'module\PRA.Cloud.psm1'), [ref]$null, [ref]$null)
-        $script:ExoFunctions = (@('Get-PraExecutionPolicyState', 'Test-PraExoSecurityError', 'Get-PraExoPolicyRefusal', 'Get-PraExoErrorDetail', 'Test-PraExoPolicyRefusal', 'Read-PraExoRefusalDetail', 'Get-PraFileSignatureFact', 'Test-PraExoModuleSignature', 'Get-PraExoModuleCandidate', 'Get-PraExoVerifiedModule', 'Get-PraExoChildFolderPath', 'Test-PraExoChildFallback', 'Remove-PraExoChildFolder', 'Invoke-PraExoChild', 'Invoke-PraExoSubprocess') | ForEach-Object {
+        $script:ExoFunctions = (@('Get-PraExecutionPolicyState', 'Test-PraExoSecurityError', 'Get-PraExoPolicyRefusal', 'Get-PraExoErrorDetail', 'Test-PraExoPolicyRefusal', 'Read-PraExoRefusalDetail', 'Get-PraFileSignatureFact', 'Test-PraModuleSignature', 'Get-PraModuleCandidate', 'Get-PraVerifiedModule', 'Get-PraExoVerifiedModule', 'Get-PraExoChildFolderPath', 'Test-PraExoChildFallback', 'Remove-PraExoChildFolder', 'Invoke-PraExoChild', 'Invoke-PraExoSubprocess') | ForEach-Object {
                 $name = $_
                 $function = $cloudAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true)
                 if ($null -eq $function) { throw ('function not found: ' + $name) }
@@ -21228,6 +21236,7 @@ Describe 'Release 3.3.0 - the Windows event of a failed Apply carries the batch 
     }
     It 'logs once, as a detail, that the Exchange Online child started from its standard input, and again only when the way it starts changes' {
         . ([scriptblock]::Create($script:ExoFunctions))
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         Mock Get-PraExecutionPolicyState { [pscustomobject]@{ Effective = 'RemoteSigned'; Source = 'LocalMachine'; Enforced = $false } }
         $script:PraExoWorker = { 'worker' }
         Mock Invoke-PraExoChild {
@@ -21248,6 +21257,7 @@ Describe 'Release 3.3.0 - the Windows event of a failed Apply carries the batch 
         @{ Start = 'file'; Warnings = 0 }
     ) {
         . ([scriptblock]::Create($script:ExoFunctions))
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         Mock Get-PraExecutionPolicyState { [pscustomobject]@{ Effective = 'RemoteSigned'; Source = 'LocalMachine'; Enforced = $false } }
         $script:PraExoWorker = { 'worker' }
         Mock Invoke-PraExoChild {
@@ -21264,6 +21274,7 @@ Describe 'Release 3.3.0 - the Windows event of a failed Apply carries the batch 
     }
     It 'logs nothing about the start of a child that did not run to the end' {
         . ([scriptblock]::Create($script:ExoFunctions))
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         Mock Get-PraExecutionPolicyState { [pscustomobject]@{ Effective = 'RemoteSigned'; Source = 'LocalMachine'; Enforced = $false } }
         $script:PraExoWorker = { 'worker' }
         Mock Invoke-PraExoChild { $global:PraGate.L330GModes.Add($Mode); [pscustomobject]@{ Out = ''; Err = 'failed'; ExitCode = 1; TimedOut = $false } }
@@ -22059,7 +22070,7 @@ Describe 'Release 3.3.0 - Exchange Online under the execution policy AllSigned: 
     BeforeAll {
         Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
         $cloudAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $global:PraGate.Package 'module\PRA.Cloud.psm1'), [ref]$null, [ref]$null)
-        $script:PolicyFunctions = (@('Get-PraExecutionPolicyState', 'Test-PraExoSecurityError', 'Get-PraExoPolicyRefusal', 'Get-PraExoErrorDetail', 'Test-PraExoPolicyRefusal', 'Read-PraExoRefusalDetail', 'Get-PraFileSignatureFact', 'Test-PraExoModuleSignature', 'Get-PraExoModuleCandidate', 'Get-PraExoVerifiedModule', 'Get-PraExoChildFolderPath', 'Test-PraExoChildFallback', 'Remove-PraExoChildFolder', 'Invoke-PraExoChild', 'Invoke-PraExoSubprocess') | ForEach-Object {
+        $script:PolicyFunctions = (@('Get-PraExecutionPolicyState', 'Test-PraExoSecurityError', 'Get-PraExoPolicyRefusal', 'Get-PraExoErrorDetail', 'Test-PraExoPolicyRefusal', 'Read-PraExoRefusalDetail', 'Get-PraFileSignatureFact', 'Test-PraModuleSignature', 'Get-PraModuleCandidate', 'Get-PraVerifiedModule', 'Get-PraExoVerifiedModule', 'Get-PraExoChildFolderPath', 'Test-PraExoChildFallback', 'Remove-PraExoChildFolder', 'Invoke-PraExoChild', 'Invoke-PraExoSubprocess') | ForEach-Object {
                 $name = $_
                 $function = $cloudAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true)
                 if ($null -eq $function) { throw ('function not found: ' + $name) }
@@ -22221,13 +22232,13 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
         $request.ExoManifest | Should -BeExactly $global:PraGate.L330SVerified.ManifestPath
         $request.ExoMinVersion | Should -BeExactly '3.10.1'
     }
-    It 'checks the module and gives its path to the child only under AllSigned, and warns only when the child starts from the file (<Start>, <Effective>)' -ForEach @(
-        @{ Start = 'Auto'; Effective = 'RemoteSigned'; Modes = 'Stdin'; Warnings = 0; Checked = $false }
-        @{ Start = 'Auto'; Effective = 'Unrestricted'; Modes = 'Stdin'; Warnings = 0; Checked = $false }
-        @{ Start = 'Auto'; Effective = ''; Modes = 'Stdin'; Warnings = 0; Checked = $false }
-        @{ Start = 'Stdin'; Effective = 'AllSigned'; Modes = 'Stdin'; Warnings = 0; Checked = $true }
-        @{ Start = 'File'; Effective = 'AllSigned'; Modes = 'File'; Warnings = 1; Checked = $true }
-        @{ Start = 'FILE'; Effective = 'RemoteSigned'; Modes = 'File'; Warnings = 0; Checked = $false }
+    It 'checks the module and gives its path to the child under every policy, and warns only when the child starts from the file under AllSigned (<Start>, <Effective>)' -ForEach @(
+        @{ Start = 'Auto'; Effective = 'RemoteSigned'; Modes = 'Stdin'; Warnings = 0 }
+        @{ Start = 'Auto'; Effective = 'Unrestricted'; Modes = 'Stdin'; Warnings = 0 }
+        @{ Start = 'Auto'; Effective = ''; Modes = 'Stdin'; Warnings = 0 }
+        @{ Start = 'Stdin'; Effective = 'AllSigned'; Modes = 'Stdin'; Warnings = 0 }
+        @{ Start = 'File'; Effective = 'AllSigned'; Modes = 'File'; Warnings = 1 }
+        @{ Start = 'FILE'; Effective = 'RemoteSigned'; Modes = 'File'; Warnings = 0 }
     ) {
         . ([scriptblock]::Create($script:PolicyFunctions))
         $script:PraExoWorker = { 'worker' }
@@ -22240,33 +22251,37 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
         ($global:PraGate.L330SModes -join ',') | Should -BeExactly $Modes
         $context.Warnings | Should -Be $Warnings
         $request = Get-L330SRequest $global:PraGate.L330SChild
-        if ($Checked) { $request.ExoManifest | Should -BeExactly $global:PraGate.L330SVerified.ManifestPath; Should -Invoke Get-PraExoVerifiedModule -Times 1 -Exactly }
-        else { $request.ExoManifest | Should -BeExactly ''; Should -Invoke Get-PraExoVerifiedModule -Times 0 -Exactly }
+        $request.ExoManifest | Should -BeExactly $global:PraGate.L330SVerified.ManifestPath
+        $request.ExoMinVersion | Should -BeExactly '3.10.1'
+        Should -Invoke Get-PraExoVerifiedModule -Times 1 -Exactly
     }
-    It 'stops before any child starts when ExchangeOnlineManagement is not validly signed or not installed, with the error and the Next steps, and does not check it under a Group Policy' {
+    It 'stops before any child starts when ExchangeOnlineManagement is not validly signed or not installed, with the error and the Next steps, and checks it under a Group Policy too' {
         . ([scriptblock]::Create($script:PolicyFunctions))
         $script:PraExoWorker = { 'worker' }
         Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
         Mock Invoke-PraExoChild { $global:PraGate.L330SModes.Add($Mode); [pscustomobject]@{ Out = ''; Err = ''; ExitCode = 0; TimedOut = $false } }
-        Mock Get-PraExoModuleCandidate { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; Version = [version]'3.10.1'; Path = 'C:\Modules\EOM\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\EOM\3.10.1' } }
-        Mock Test-PraExoModuleSignature { [pscustomobject]@{ Ok = $false; Checked = 40; Problems = @('netCore\Tampered.dll: HashMismatch', 'ExchangeOnlineManagement.psm1: NotSigned'); ProblemCount = 2 } }
+        Mock Get-PraModuleCandidate { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; Version = [version]'3.10.1'; Path = 'C:\Modules\EOM\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\EOM\3.10.1' } }
+        Mock Test-PraModuleSignature { [pscustomobject]@{ Ok = $false; Checked = 40; Problems = @('netCore\Tampered.dll: HashMismatch', 'ExchangeOnlineManagement.psm1: NotSigned'); ProblemCount = 2 } }
         & $script:SetPolicy 'AllSigned' 'CurrentUser'
         $context = & $script:NewContext 'Auto'
-        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*ExchangeOnlineManagement 3.10.1 (C:\Modules\EOM\3.10.1) is not validly signed by Microsoft: 2 problem(s) in 40 file(s), first: netCore\Tampered.dll: HashMismatch; ExchangeOnlineManagement.psm1: NotSigned*Nothing was started and nothing was sent to Exchange Online.'
+        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*ExchangeOnlineManagement 3.10.1 (C:\Modules\EOM\3.10.1) is not validly signed by Microsoft: 2 problem(s) in 40 file(s), first: netCore\Tampered.dll: HashMismatch; ExchangeOnlineManagement.psm1: NotSigned*a copy of the same name and version placed earlier in the module path cannot run in it. Nothing was started and nothing was sent to Microsoft 365.'
         $global:PraGate.L330SModes.Count | Should -Be 0
         $context.NextOnFailure | Should -BeTrue
         $context.NextSteps.Count | Should -Be 2
-        $context.NextSteps[0] | Should -BeLike 'Install the module again from the PowerShell Gallery and do not edit its files*'
-        Mock Get-PraExoModuleCandidate { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; Version = [version]'3.9.0'; Path = 'C:\Modules\EOM\3.9.0\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\EOM\3.9.0' } }
+        $context.NextSteps[0] | Should -BeLike 'Install the module again from the PowerShell Gallery and do not edit its files: Install-Module ExchangeOnlineManagement -MinimumVersion 3.10.1 -Force -Scope AllUsers, in a window opened as administrator. If the folder named in the error is a copy that you did not install*delete it*$env:PSModulePath*run the same command again.'
+        $context.NextSteps[1] | Should -BeExactly 'If a file of Microsoft is reported as not valid only because this computer does not trust the Microsoft root certificates, fix that first: the tool cannot judge a module that Windows does not trust.'
+        Mock Get-PraModuleCandidate { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; Version = [version]'3.9.0'; Path = 'C:\Modules\EOM\3.9.0\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\EOM\3.9.0' } }
         $context = & $script:NewContext 'Auto'
-        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*ExchangeOnlineManagement 3.10.1 or later is not installed*Nothing was sent to Exchange Online.'
+        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*ExchangeOnlineManagement 3.10.1 or later is not installed*Nothing was sent to Microsoft 365.'
         $context.NextSteps[0] | Should -BeLike 'Install ExchangeOnlineManagement 3.10.1 or later from the PowerShell Gallery*'
         $global:PraGate.L330SModes.Count | Should -Be 0
         & $script:SetPolicy 'AllSigned' 'MachinePolicy'
         $global:PraGate.L330SRefuse = @('Stdin')
         $context = & $script:NewContext 'Auto'
-        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw -ExceptionType ([System.Management.Automation.RuntimeException])
-        Should -Invoke Test-PraExoModuleSignature -Times 1 -Exactly -Because 'only the two runs under a policy that the tool can work with checked the module'
+        Mock Get-PraModuleCandidate { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; Version = [version]'3.10.1'; Path = 'C:\Modules\EOM\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\EOM\3.10.1' } }
+        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*is not validly signed by Microsoft*'
+        Should -Invoke Test-PraModuleSignature -Times 2 -Exactly -Because 'the module is checked in every run, also under a Group Policy, once for each run'
+        $global:PraGate.L330SModes.Count | Should -Be 0
     }
     It 'picks the highest installed version at the minimum or later, checks it once per run and does not take a lower one (<Case>)' -ForEach @(
         @{ Case = 'three versions'; Versions = @('3.9.0', '3.11.0', '3.10.1'); Picked = '3.11.0' }
@@ -22274,8 +22289,8 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
     ) {
         . ([scriptblock]::Create($script:PolicyFunctions))
         $global:PraGate.L330SVersions = $Versions
-        Mock Get-PraExoModuleCandidate { foreach ($v in $global:PraGate.L330SVersions) { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; Version = [version]$v; Path = ('C:\M\' + $v + '\ExchangeOnlineManagement.psd1'); ModuleBase = ('C:\M\' + $v) } } }
-        Mock Test-PraExoModuleSignature { [pscustomobject]@{ Ok = $true; Checked = 10; Problems = @(); ProblemCount = 0 } }
+        Mock Get-PraModuleCandidate { foreach ($v in $global:PraGate.L330SVersions) { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; Version = [version]$v; Path = ('C:\M\' + $v + '\ExchangeOnlineManagement.psd1'); ModuleBase = ('C:\M\' + $v) } } }
+        Mock Test-PraModuleSignature { [pscustomobject]@{ Ok = $true; Checked = 10; Problems = @(); ProblemCount = 0 } }
         try {
             $context = & $script:NewContext 'Auto'
             $first = Get-PraExoVerifiedModule -Context $context
@@ -22283,7 +22298,7 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
             $first.ManifestPath | Should -BeExactly ('C:\M\' + $Picked + '\ExchangeOnlineManagement.psd1')
             $first.MinimumVersion | Should -BeExactly '3.10.1'
             $null = Get-PraExoVerifiedModule -Context $context
-            Should -Invoke Test-PraExoModuleSignature -Times 1 -Exactly
+            Should -Invoke Test-PraModuleSignature -Times 1 -Exactly
         }
         finally { $global:PraGate.Remove('L330SVersions') }
     }
@@ -22315,7 +22330,7 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
             [pscustomobject]@{ Status = $fact[0]; Signer = $fact[1]; Root = $fact[2] }
         }
         try {
-            $result = Test-PraExoModuleSignature -ModuleBase $base
+            $result = Test-PraModuleSignature -ModuleBase $base
             $result.Ok | Should -Be $Ok -Because (@($result.Problems) -join '; ')
             if ($Problem) { @($result.Problems) | Should -Contain $Problem }
             $result.Checked | Should -BeGreaterThan 0
@@ -22328,7 +22343,7 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
         $null = New-Item -ItemType Directory -Path $base -Force
         [IO.File]::WriteAllText((Join-Path $base 'readme.txt'), 'x')
         Mock Get-PraFileSignatureFact { throw 'no file is to be read' }
-        $result = Test-PraExoModuleSignature -ModuleBase $base
+        $result = Test-PraModuleSignature -ModuleBase $base
         $result.Ok | Should -BeFalse -Because 'a folder without any file to check is not a module that was checked'
         $result.Checked | Should -Be 0
     }
@@ -22355,12 +22370,12 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
         $null = New-Item -ItemType Directory -Path $psmDir -Force
         Copy-Item -LiteralPath (Join-Path $installed $psdRel) -Destination (Join-Path $copy $psdRel)
         Copy-Item -LiteralPath (Join-Path $installed $psmRel) -Destination (Join-Path $copy $psmRel)
-        $good = Test-PraExoModuleSignature -ModuleBase $copy
+        $good = Test-PraModuleSignature -ModuleBase $copy
         $good.Ok | Should -BeTrue -Because (@($good.Problems) -join '; ')
         $good.Checked | Should -Be 2
         $changed = Join-Path $copy $psmRel
         [IO.File]::WriteAllText($changed, ("# changed`r`n" + [IO.File]::ReadAllText($changed)), (New-Object Text.UTF8Encoding($true)))
-        $bad = Test-PraExoModuleSignature -ModuleBase $copy
+        $bad = Test-PraModuleSignature -ModuleBase $copy
         $bad.Ok | Should -BeFalse
         @($bad.Problems)[0] | Should -BeExactly ($psmRel + ': HashMismatch')
         $fact = Get-PraFileSignatureFact -Path (Join-Path $installed $psdRel)
@@ -22409,6 +22424,7 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
     }
     It 'starts once more from the script file, with one warning and the reason in the log, when the child from the standard input is refused by the policy (<Culture>)' -ForEach @(@{ Culture = 'en-US' }, @{ Culture = 'fr-FR' }) {
         . ([scriptblock]::Create($script:PolicyFunctions))
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         $script:PraExoWorker = { 'worker' }
         Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
         $global:PraGate.L330SRefuse = @('Stdin')
@@ -22434,6 +22450,7 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
     }
     It 'does not start a second time for a child that ran and failed for another reason, even under AllSigned' {
         . ([scriptblock]::Create($script:PolicyFunctions))
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         $script:PraExoWorker = { 'worker' }
         Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
         Mock Invoke-PraExoChild {
@@ -22466,6 +22483,7 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
     }
     It 'under another policy, a refusal that is not a security exception starts the child once more in Auto and is reported as it is in Stdin (<Culture>)' -ForEach @(@{ Culture = 'en-US' }, @{ Culture = 'fr-FR' }) {
         . ([scriptblock]::Create($script:PolicyFunctions))
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         $script:PraExoWorker = { 'worker' }
         Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
         $global:PraGate.L330SRefuse = @('Stdin')
@@ -22487,12 +22505,12 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
         $context.ContainsKey('NextSteps') | Should -BeFalse -Because 'a policy that is not AllSigned and an error that is not a refusal by it: the error is told as it is'
         $global:PraGate.Remove('L330SDetail')
     }
-    It 'under a Group Policy that enforces AllSigned no start mode can work: one start from the standard input, no check of the module, a clear error with the original error and Next steps (<Culture>)' -ForEach @(@{ Culture = 'en-US' }, @{ Culture = 'fr-FR' }) {
+    It 'under a Group Policy that enforces AllSigned no start mode can work: one start from the standard input, the module checked like in every run, a clear error with the original error and Next steps (<Culture>)' -ForEach @(@{ Culture = 'en-US' }, @{ Culture = 'fr-FR' }) {
         . ([scriptblock]::Create($script:PolicyFunctions))
         $script:PraExoWorker = { 'worker' }
         & $script:SetPolicy 'AllSigned' 'MachinePolicy'
         Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
-        Mock Get-PraExoVerifiedModule { throw 'the module is not checked under a Group Policy' }
+        Mock Get-PraExoVerifiedModule { $global:PraGate.L330SVerified }
         $global:PraGate.L330SDetail = $script:RefusalDetail
         Mock Invoke-PraExoChild {
             $global:PraGate.L330SModes.Add($Mode)
@@ -22512,6 +22530,7 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
     }
     It 'refuses Exo.ChildStart = File under a Group Policy that enforces AllSigned before it starts anything (UserPolicy)' {
         . ([scriptblock]::Create($script:PolicyFunctions))
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         $script:PraExoWorker = { 'worker' }
         & $script:SetPolicy 'AllSigned' 'UserPolicy'
         Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
@@ -22636,6 +22655,8 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
         Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
         Mock Get-PraCloudModuleReport { [pscustomobject]@{ Exo = [pscustomobject]@{ Ok = $true; Message = '' }; Graph = [pscustomobject]@{ Ok = $true; Message = ''; Version = '2.41.1' } } }
         function Import-Module { [CmdletBinding()] param([Parameter(Position = 0)]$Name, $MinimumVersion, $RequiredVersion) }
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
+        function Import-PraVerifiedModule { [CmdletBinding()] param($Module) }
         function Get-ConnectionInformation { [CmdletBinding()] param() @() }
         function Disconnect-ExchangeOnline { [CmdletBinding()] param($ConnectionId, [switch]$Confirm) }
         $attempt = $Throw
@@ -22662,6 +22683,8 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
         Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
         Mock Get-PraCloudModuleReport { [pscustomobject]@{ Exo = [pscustomobject]@{ Ok = $true; Message = '' }; Graph = [pscustomobject]@{ Ok = $true; Message = ''; Version = '2.41.1' } } }
         function Import-Module { [CmdletBinding()] param([Parameter(Position = 0)]$Name, $MinimumVersion, $RequiredVersion) }
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
+        function Import-PraVerifiedModule { [CmdletBinding()] param($Module) }
         function Get-ConnectionInformation { [CmdletBinding()] param() @() }
         function Disconnect-ExchangeOnline { [CmdletBinding()] param($ConnectionId, [switch]$Confirm) }
         $attempt = $Throw
@@ -22672,6 +22695,7 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
     }
     It 'builds a child script that parses, carries the security test and the error detail, and writes the marker of the refusal only before the connection marker exists' {
         . ([scriptblock]::Create($script:PolicyFunctions))
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         $script:PraExoWorker = { 'worker' }
         Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
         Mock Invoke-PraExoChild {
@@ -22692,7 +22716,9 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
         $connected = (Join-Path $temp ('praexo_' + $global:PraGate.L330SId + '.connected')).Replace("'", "''")
         $global:PraGate.L330SChild.Contains("-and -not [IO.File]::Exists('" + $connected + "')) { [IO.File]::WriteAllText('" + $policy + "',(Get-PraExoErrorDetail `$_)) }") | Should -BeTrue
         $request = Get-L330SRequest $global:PraGate.L330SChild
-        $request.ExoManifest | Should -BeExactly ''
+        $request.ExoManifest | Should -BeExactly 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'
+        $global:PraGate.L330SChild | Should -Not -Match 'Import-Module ExchangeOnlineManagement -ErrorAction Stop' -Because 'the child never imports the module by its name: a copy found earlier in the module path would be the one'
+        $global:PraGate.L330SChild | Should -Match 'Import-Module -Name \$cfg\.ExoManifest -MinimumVersion \$cfg\.ExoMinVersion'
         $global:PraGate.Remove('L330SId')
     }
 }
@@ -22819,7 +22845,8 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
             InModuleScope PRA.Cloud {
                 Mock Test-PraTerminalHostedConsole { $true }
                 Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
-                Mock Import-Module { }
+                Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '\2.41.1\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name + '\2.41.1'); Version = '2.41.1'; MinimumVersion = '' } }
+                Mock Import-PraVerifiedModule { }
                 Mock Get-MgContext { if ($global:PraGate.G331Calls.Contains('Connect-MgGraph')) { [pscustomobject]@{ TenantId = '20000000-0000-0000-0000-000000000002'; ContextScope = 'Process'; ClientId = 'client'; Account = 'admin@gate.invalid'; AuthType = 'Delegated' } } }
                 Mock Set-MgGraphOption { $global:PraGate.G331Calls.Add('Set-MgGraphOption DisableLoginByWAM=' + $DisableLoginByWAM) }
                 Mock Connect-MgGraph { $global:PraGate.G331Calls.Add('Connect-MgGraph') }
@@ -22843,7 +22870,8 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
             InModuleScope PRA.Cloud {
                 Mock Test-PraTerminalHostedConsole { [bool]$global:PraGate.G331Case.Terminal }
                 Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
-                Mock Import-Module { }
+                Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '\2.41.1\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name + '\2.41.1'); Version = '2.41.1'; MinimumVersion = '' } }
+                Mock Import-PraVerifiedModule { }
                 Mock Get-MgContext { if ($global:PraGate.G331Calls.Contains('Connect-MgGraph')) { [pscustomobject]@{ TenantId = '20000000-0000-0000-0000-000000000002'; ContextScope = 'Process'; ClientId = 'client'; Account = 'admin@gate.invalid'; AuthType = 'Delegated' } } }
                 Mock Set-MgGraphOption { $global:PraGate.G331Calls.Add('Set-MgGraphOption') }
                 Mock Connect-MgGraph { $global:PraGate.G331Calls.Add('Connect-MgGraph') }
@@ -22864,7 +22892,8 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
             InModuleScope PRA.Cloud {
                 Mock Test-PraTerminalHostedConsole { $true }
                 Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
-                Mock Import-Module { }
+                Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '\2.41.1\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name + '\2.41.1'); Version = '2.41.1'; MinimumVersion = '' } }
+                Mock Import-PraVerifiedModule { }
                 Mock Get-MgContext { if ($global:PraGate.G331Calls.Contains('Connect-MgGraph')) { [pscustomobject]@{ TenantId = '20000000-0000-0000-0000-000000000002'; ContextScope = 'Process'; ClientId = '30000000-0000-0000-0000-0000000000aa'; Account = ''; AuthType = 'AppOnly' } } }
                 Mock Set-MgGraphOption { $global:PraGate.G331Calls.Add('Set-MgGraphOption') }
                 Mock Connect-MgGraph { $global:PraGate.G331Calls.Add('Connect-MgGraph') }
@@ -22885,7 +22914,8 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
                 $script:PraExoWorker = { @{ Binding = @{ TenantId = '20000000-0000-0000-0000-000000000002' } } }
                 Mock Test-PraTerminalHostedConsole { [bool]$global:PraGate.G331Case.Terminal }
                 Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
-                Mock Import-Module { }
+                Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
+                Mock Import-PraVerifiedModule { }
                 Mock Get-ConnectionInformation { @() }
                 Mock Connect-ExchangeOnline { $global:PraGate.G331Calls.Add('Connect-ExchangeOnline DisableWAM=' + [bool]$DisableWAM) }
                 Mock Write-PraConsoleNotice { $global:PraGate.G331Notices.Add($Text) }
@@ -22898,5 +22928,253 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
         @($global:PraGate.G331Calls) | Should -BeExactly @('Connect-ExchangeOnline DisableWAM=' + $DisableWam)
         $global:PraGate.G331Notices.Count | Should -Be 1
         $global:PraGate.G331Notices[0] | Should -Match '^Exchange Online sign-in: '
+    }
+}
+
+Describe 'Release 3.3.1 - the Microsoft Graph and Exchange Online modules are imported by the full path of a copy whose files the tool has checked, in this process and in the child (production Cloud module, mocked boundaries, synthetic and real module folders)' -Tag 'Release331' {
+    BeforeAll {
+        $global:PraGate.G331bPath = Join-Path $global:PraGate.Root 'PraGateG331bNetwork.psm1'
+        $networkSource = @'
+if ($env:PRA_GATE_NONET -cne 'SYNTHETIC-NO-NETWORK') { throw 'Synthetic interlock absent.' }
+function Get-MgContext { [CmdletBinding()]param() $null }
+function Connect-MgGraph { [CmdletBinding()]param($TenantId, $ContextScope, [switch]$NoWelcome, $Scopes, $ClientId, $CertificateThumbprint) throw 'SYNTHETIC BLOCK: Graph sign-in' }
+function Set-MgGraphOption { [CmdletBinding()]param([bool]$DisableLoginByWAM) throw 'SYNTHETIC BLOCK: Graph option' }
+function Get-MgUser { [CmdletBinding()]param($UserId, $Filter, $Property) throw 'SYNTHETIC BLOCK: Graph user' }
+function Connect-ExchangeOnline { [CmdletBinding()]param($UserPrincipalName, $AppId, $CertificateThumbprint, $Organization, [switch]$ShowBanner, [switch]$DisableWAM) throw 'SYNTHETIC BLOCK: Exchange Online sign-in' }
+function Disconnect-ExchangeOnline { [CmdletBinding(SupportsShouldProcess)]param($ConnectionId) }
+function Get-ConnectionInformation { [CmdletBinding()]param() @() }
+Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption, Get-MgUser, Connect-ExchangeOnline, Disconnect-ExchangeOnline, Get-ConnectionInformation
+'@
+        [IO.File]::WriteAllText($global:PraGate.G331bPath, $networkSource, (New-Object Text.UTF8Encoding($true)))
+        Get-Module PRA.Cloud, PraGateG331bNetwork -All | Remove-Module -Force -ErrorAction SilentlyContinue
+        Import-Module $global:PraGate.G331bPath -Global -Force
+        Import-PraGateGraphProxy -Map @{ 'Microsoft.Graph.Authentication' = @('Get-MgContext', 'Connect-MgGraph', 'Set-MgGraphOption'); 'Microsoft.Graph.Users' = @('Get-MgUser') }
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Cloud.psm1') -Force -Global
+        $global:PraGate.G331bTree = Join-Path $global:PraGate.Root ('g331b-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $null = New-Item -ItemType Directory -Path $global:PraGate.G331bTree -Force
+        $global:PraGate.G331bOwn = $env:PRA_OWN_CONSOLE
+        $global:PraGate.G331bModulePath = $env:PSModulePath
+    }
+    BeforeEach {
+        $global:PraGate.G331bRuntime = New-GateRuntime -Name 'modules-331'
+        $context = New-GateContext $global:PraGate.G331bRuntime -Mode Preview -Action Check
+        $context.Config.Cloud = @{ CheckMailbox = $true; CheckLicense = $false; MailboxCheckVia = 'Exo'; RequiredSkuPartNumber = ''; IdentityCheck = 'Off'; TenantId = '20000000-0000-0000-0000-000000000002'; AppId = ''; CertificateThumbprint = '' }
+        $context.Config.Exo = @{ MinModuleVersion = '3.10.1'; UseSubprocess = $false; DisableWAM = $false }
+        $context.LogFile = Join-Path $global:PraGate.G331bRuntime.Root ('logs\modules-331-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.log')
+        $global:PraGate.G331bContext = $context
+        $global:PraGate.G331bCalls = New-Object 'Collections.Generic.List[string]'
+        $env:PRA_OWN_CONSOLE = $null
+    }
+    AfterEach { $env:PSModulePath = $global:PraGate.G331bModulePath }
+    AfterAll {
+        $env:PRA_OWN_CONSOLE = $global:PraGate.G331bOwn; $env:PSModulePath = $global:PraGate.G331bModulePath
+        Remove-Module PRA.Cloud, PraGateG331bNetwork, PraGateShadowCheck -Force -ErrorAction SilentlyContinue
+        foreach ($key in 'G331bPath', 'G331bTree', 'G331bOwn', 'G331bModulePath', 'G331bRuntime', 'G331bContext', 'G331bCalls', 'G331bCandidates', 'G331bFacts') { $global:PraGate.Remove($key) }
+    }
+    It 'picks Graph by its exact version, Exchange Online by the highest version at the minimum or later, and for the same version the first copy of the module path, and checks that copy: <Case>' -ForEach @(
+        @{ Case = 'Graph, exact version although a higher one is installed'; Name = 'Microsoft.Graph.Users'; Required = '2.41.1'; Minimum = $null; Copies = @('C:\A\2.42.0', 'C:\B\2.41.1', 'C:\C\2.41.1'); Expected = 'C:\B\2.41.1' }
+        @{ Case = 'Exchange Online, the highest of three'; Name = 'ExchangeOnlineManagement'; Required = $null; Minimum = '3.10.1'; Copies = @('C:\A\3.9.0', 'C:\B\3.11.0', 'C:\C\3.10.1'); Expected = 'C:\B\3.11.0' }
+        @{ Case = 'Exchange Online, two copies of the same version: the first one'; Name = 'ExchangeOnlineManagement'; Required = $null; Minimum = '3.10.1'; Copies = @('C:\Shadow\3.10.1', 'C:\Real\3.10.1'); Expected = 'C:\Shadow\3.10.1' }) {
+        $global:PraGate.G331bCandidates = $Copies
+        $global:PraGate.G331bCase = @{ Name = $Name }
+        $global:PraGate.G331bExpected = $Expected
+        $result = InModuleScope PRA.Cloud -Parameters @{ Name = $Name; Required = $Required; Minimum = $Minimum } {
+            param($Name, $Required, $Minimum)
+            Mock Get-PraModuleCandidate { foreach ($copy in $global:PraGate.G331bCandidates) { [pscustomobject]@{ Name = $global:PraGate.G331bCase.Name; Version = [version](Split-Path $copy -Leaf); Path = (Join-Path $copy ($global:PraGate.G331bCase.Name + '.psd1')); ModuleBase = $copy } } }
+            Mock Test-PraModuleSignature { [pscustomobject]@{ Ok = $true; Checked = 10; Problems = @(); ProblemCount = 0 } }
+            $arguments = @{ Context = @{}; Name = $Name }
+            if ($Required) { $arguments.RequiredVersion = [version]$Required } else { $arguments.MinimumVersion = [version]$Minimum }
+            $picked = Get-PraVerifiedModule @arguments
+            $picked
+            Should -Invoke Test-PraModuleSignature -Times 1 -Exactly -ParameterFilter { $ModuleBase -ceq $global:PraGate.G331bExpected }
+        }
+        $global:PraGate.Remove('G331bExpected')
+        $result.ModuleBase | Should -BeExactly $Expected
+        $result.Name | Should -BeExactly $Name
+        $result.ManifestPath | Should -BeExactly (Join-Path $Expected ($Name + '.psd1'))
+    }
+    It 'checks a copy once per run, and each module of the run on its own' {
+        $global:PraGate.G331bCandidates = @('C:\A\2.41.1')
+        InModuleScope PRA.Cloud {
+            Mock Get-PraModuleCandidate { [pscustomobject]@{ Name = $Name; Version = [version]'2.41.1'; Path = ('C:\A\2.41.1\' + $Name + '.psd1'); ModuleBase = ('C:\A\2.41.1\' + $Name) } }
+            Mock Test-PraModuleSignature { [pscustomobject]@{ Ok = $true; Checked = 10; Problems = @(); ProblemCount = 0 } }
+            $context = @{}
+            foreach ($round in 1..3) { foreach ($name in 'Microsoft.Graph.Authentication', 'Microsoft.Graph.Users') { $null = Get-PraVerifiedModule -Context $context -Name $name -RequiredVersion ([version]'2.41.1') } }
+            Should -Invoke Test-PraModuleSignature -Times 2 -Exactly
+        }
+    }
+    It 'refuses a copy that is not validly signed before anything is imported or sent, names its folder, and gives the Next steps (<Name>)' -ForEach @(
+        @{ Name = 'Microsoft.Graph.Users'; Version = '2.41.1'; Required = '2.41.1'; Minimum = $null; Install = 'Install-Module Microsoft.Graph.Users -RequiredVersion 2.41.1 -Force -Scope AllUsers' }
+        @{ Name = 'Microsoft.Graph.Authentication'; Version = '2.41.1'; Required = '2.41.1'; Minimum = $null; Install = 'Install-Module Microsoft.Graph.Authentication -RequiredVersion 2.41.1 -Force -Scope AllUsers' }
+        @{ Name = 'ExchangeOnlineManagement'; Version = '99.0.0'; Required = $null; Minimum = '3.10.1'; Install = 'Install-Module ExchangeOnlineManagement -MinimumVersion 3.10.1 -Force -Scope AllUsers' }) {
+        $global:PraGate.G331bCase = @{ Name = $Name; Version = $Version }
+        $outcome = InModuleScope PRA.Cloud -Parameters @{ Name = $Name; Required = $Required; Minimum = $Minimum } {
+            param($Name, $Required, $Minimum)
+            Mock Get-PraModuleCandidate { [pscustomobject]@{ Name = $global:PraGate.G331bCase.Name; Version = [version]$global:PraGate.G331bCase.Version; Path = ('C:\Users\someone\Documents\PowerShell\Modules\' + $global:PraGate.G331bCase.Name + '\' + $global:PraGate.G331bCase.Version + '\' + $global:PraGate.G331bCase.Name + '.psd1'); ModuleBase = ('C:\Users\someone\Documents\PowerShell\Modules\' + $global:PraGate.G331bCase.Name + '\' + $global:PraGate.G331bCase.Version) } }
+            Mock Test-PraModuleSignature { [pscustomobject]@{ Ok = $false; Checked = 12; Problems = @('Shadow.psm1: NotSigned', 'netCore\Shadow.dll: HashMismatch'); ProblemCount = 2 } }
+            Mock Import-Module { $global:PraGate.G331bCalls.Add('Import-Module') }
+            $context = @{}
+            $arguments = @{ Context = $context; Name = $Name }
+            if ($Required) { $arguments.RequiredVersion = [version]$Required } else { $arguments.MinimumVersion = [version]'3.10.1' }
+            $message = try { Get-PraVerifiedModule @arguments; '' } catch { $_.Exception.Message }
+            [pscustomobject]@{ Message = $message; Context = $context }
+        }
+        $outcome.Message | Should -BeLike ($Name + ' ' + $Version + ' (C:\Users\someone\Documents\PowerShell\Modules\' + $Name + '\' + $Version + ') is not validly signed by Microsoft: 2 problem(s) in 12 file(s), first: Shadow.psm1: NotSigned; netCore\Shadow.dll: HashMismatch. The tool imports only a module whose files it has checked itself, so that a copy of the same name and version placed earlier in the module path cannot run in it. Nothing was started and nothing was sent to Microsoft 365.')
+        $outcome.Context.NextOnFailure | Should -BeTrue
+        @($outcome.Context.NextSteps).Count | Should -Be 2
+        $outcome.Context.NextSteps[0] | Should -BeLike ('Install the module again from the PowerShell Gallery and do not edit its files: ' + $Install + ', in a window opened as administrator. If the folder named in the error is a copy that you did not install*delete it*$env:PSModulePath*Then run the same command again.')
+        $outcome.Context.NextSteps[1] | Should -BeExactly 'If a file of Microsoft is reported as not valid only because this computer does not trust the Microsoft root certificates, fix that first: the tool cannot judge a module that Windows does not trust.'
+        $global:PraGate.G331bCalls.Count | Should -Be 0 -Because 'nothing is imported from a copy that was refused'
+    }
+    It 'says that the module is missing, with the install command, when no copy has the version' {
+        $context = @{}
+        $message = InModuleScope PRA.Cloud -Parameters @{ Context = $context } {
+            param($Context)
+            Mock Get-PraModuleCandidate { [pscustomobject]@{ Name = 'Microsoft.Graph.Users'; Version = [version]'2.40.0'; Path = 'C:\A\2.40.0\Microsoft.Graph.Users.psd1'; ModuleBase = 'C:\A\2.40.0' } }
+            try { Get-PraVerifiedModule -Context $Context -Name 'Microsoft.Graph.Users' -RequiredVersion ([version]'2.41.1'); '' } catch { $_.Exception.Message }
+        }
+        $message | Should -BeExactly 'Microsoft.Graph.Users 2.41.1 is not installed, and the tool checks the signature of a module before it imports it. Nothing was sent to Microsoft 365.'
+        $context.NextSteps[0] | Should -BeLike 'Install Microsoft.Graph.Users 2.41.1 from the PowerShell Gallery (the tool never installs modules): Install-Module Microsoft.Graph.Users -RequiredVersion 2.41.1 -Force -Scope AllUsers, in a window opened as administrator, then run the same command again.'
+    }
+    It 'checks the files of a module folder the same way for Microsoft Graph: the copies for Windows PowerShell (Dependencies\Desktop) are not loaded, and the loader that Microsoft publishes unsigned is accepted only as the managed assembly of that name, in its place (<Name>)' -ForEach @(
+        @{ Name = 'a desktop copy that is not trusted'; Facts = @{ 'Dependencies\Desktop\System.Security.Cryptography.ProtectedData.dll' = @('Valid', 'Microsoft Corporation', 'CDD4EEAE6000AC7F40C3802C171E30148030C072') }; Loader = 'assembly'; Ok = $true; Problem = '' }
+        @{ Name = 'a core copy of that dll with the same untrusted root'; Facts = @{ 'Dependencies\Core\System.Security.Cryptography.ProtectedData.dll' = @('Valid', 'Microsoft Corporation', 'CDD4EEAE6000AC7F40C3802C171E30148030C072') }; Loader = 'assembly'; Ok = $false; Problem = 'Dependencies\Core\System.Security.Cryptography.ProtectedData.dll: signed by a publisher that is not Microsoft' }
+        @{ Name = 'a folder named Desktop that is not under Dependencies'; Facts = @{ 'Desktop\Other.dll' = @('NotSigned', '', '') }; Loader = 'assembly'; Ok = $false; Problem = 'Desktop\Other.dll: NotSigned' }
+        @{ Name = 'the unsigned loader, a managed assembly of that name'; Facts = @{}; Loader = 'assembly'; Ok = $true; Problem = '' }
+        @{ Name = 'the unsigned loader that is not a managed assembly'; Facts = @{}; Loader = 'text'; Ok = $false; Problem = 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll: NotSigned' }
+        @{ Name = 'the unsigned loader, a managed assembly of another name'; Facts = @{}; Loader = 'other'; Ok = $false; Problem = 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll: NotSigned' }
+        @{ Name = 'the loader with a signature that no longer matches'; Facts = @{ 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll' = @('HashMismatch', 'Microsoft Corporation', '8F43288AD272F3103B6FB1428485EA3014C0BCFE') }; Loader = 'assembly'; Ok = $false; Problem = 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll: HashMismatch' }
+        @{ Name = 'an unsigned dll that is not the loader'; Facts = @{ 'Dependencies\Core\Another.Loader.dll' = @('NotSigned', '', '') }; Loader = 'assembly'; Ok = $false; Problem = 'Dependencies\Core\Another.Loader.dll: NotSigned' }
+        @{ Name = 'the loader in another place'; Facts = @{ 'Microsoft.Graph.Authentication.Loader.dll' = @('NotSigned', '', '') }; Loader = 'assembly'; Ok = $false; Problem = 'Microsoft.Graph.Authentication.Loader.dll: NotSigned' }) {
+        $base = Join-Path $global:PraGate.G331bTree ('graph-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        foreach ($relative in 'Microsoft.Graph.Authentication.psd1', 'Microsoft.Graph.Authentication.psm1', 'Dependencies\Core\Azure.Core.dll', 'Dependencies\Desktop\System.Security.Cryptography.ProtectedData.dll', 'Dependencies\Core\System.Security.Cryptography.ProtectedData.dll', 'Desktop\Other.dll', 'Dependencies\Core\Another.Loader.dll', 'Microsoft.Graph.Authentication.Loader.dll') {
+            $path = Join-Path $base $relative
+            $null = New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force
+            [IO.File]::WriteAllText($path, 'x')
+        }
+        $loaderPath = Join-Path $base 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll'
+        if ($Loader -ceq 'text') { [IO.File]::WriteAllText($loaderPath, 'not an assembly') }
+        else {
+            $assemblyName = if ($Loader -ceq 'assembly') { 'Microsoft.Graph.Authentication.Loader' } else { 'Another.Assembly' }
+            [IO.File]::Delete($loaderPath)
+            $builder = [System.Reflection.Emit.PersistedAssemblyBuilder]::new([Reflection.AssemblyName]::new($assemblyName), [object].Assembly)
+            $null = $builder.DefineDynamicModule($assemblyName)
+            $builder.Save($loaderPath)
+        }
+        $global:PraGate.G331bFacts = $Facts
+        $global:PraGate.G331bBase = $base
+        $result = InModuleScope PRA.Cloud {
+            Mock Get-PraFileSignatureFact {
+                $relative = $Path.Substring($global:PraGate.G331bBase.Length).TrimStart('\')
+                $fact = $global:PraGate.G331bFacts[$relative]
+                if ($null -eq $fact) { $fact = if ($relative -ceq 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll') { @('NotSigned', '', '') } else { @('Valid', 'Microsoft Corporation', '8F43288AD272F3103B6FB1428485EA3014C0BCFE') } }
+                [pscustomobject]@{ Status = $fact[0]; Signer = $fact[1]; Root = $fact[2] }
+            }
+            Test-PraModuleSignature -ModuleBase $global:PraGate.G331bBase
+        }
+        $result.Ok | Should -Be $Ok -Because (@($result.Problems) -join '; ')
+        if ($Problem) { @($result.Problems) | Should -Contain $Problem }
+        $global:PraGate.Remove('G331bBase')
+    }
+    It 'imports a checked module by its full manifest path and refuses to go on when the module that is loaded is another copy (real module folders)' {
+        $name = 'PraGateShadowCheck'
+        $roots = foreach ($label in 'first', 'second') {
+            $folder = Join-Path $global:PraGate.G331bTree ($label + '\' + $name + '\1.0.0')
+            $null = New-Item -ItemType Directory -Path $folder -Force
+            [IO.File]::WriteAllText((Join-Path $folder ($name + '.psm1')), ('function Get-PraGateShadowWho { ''' + $label + ''' }'))
+            [IO.File]::WriteAllText((Join-Path $folder ($name + '.psd1')), ("@{ RootModule = '$name.psm1'; ModuleVersion = '1.0.0'; GUID = '5b0d1c7e-1111-4222-8333-94445555ee01'; FunctionsToExport = @('Get-PraGateShadowWho') }"))
+            Join-Path $global:PraGate.G331bTree $label
+        }
+        $env:PSModulePath = (@($roots) + @($global:PraGate.G331bModulePath)) -join ';'
+        $second = [pscustomobject]@{ Name = $name; ManifestPath = (Join-Path $global:PraGate.G331bTree ('second\' + $name + '\1.0.0\' + $name + '.psd1')); ModuleBase = (Join-Path $global:PraGate.G331bTree ('second\' + $name + '\1.0.0')); Version = '1.0.0'; MinimumVersion = '' }
+        try {
+            # the copy of the second folder is imported, though PowerShell would take the first one by name
+            $loaded = InModuleScope PRA.Cloud -Parameters @{ Module = $second } { param($Module) Import-PraVerifiedModule -Module $Module; @(Get-Module -Name $Module.Name | ForEach-Object ModuleBase) }
+            @($loaded) | Should -BeExactly @($second.ModuleBase)
+            InModuleScope PRA.Cloud -Parameters @{ Name = $name } { param($Name) Get-Module -Name $Name | Remove-Module -Force }
+            # another copy of the same name is already loaded: the tool stops
+            Import-Module (Join-Path $global:PraGate.G331bTree ('first\' + $name + '\1.0.0\' + $name + '.psd1')) -Force -Global
+            $message = InModuleScope PRA.Cloud -Parameters @{ Module = $second } { param($Module) try { Import-PraVerifiedModule -Module $Module; '' } catch { $_.Exception.Message } }
+            $message | Should -BeLike ('The ' + $name + ' module that is loaded is not the one that the tool checked (' + $second.ModuleBase + '). Close this window and start the tool in a new PowerShell 7 window.')
+        }
+        finally { Remove-Module $name -Force -ErrorAction SilentlyContinue }
+    }
+    It 'a same-name, same-version module earlier in the module path never runs: its copy is refused before the import, the marker that its code would write is never written, and the genuine copy is used once the other is gone (real Authenticode, a Microsoft-signed module of this computer)' {
+        $name = 'PSDiagnostics'
+        $genuine = Get-Module -ListAvailable -Name $name -SkipEditionCheck | Select-Object -First 1
+        if ($null -eq $genuine) { Set-ItResult -Skipped -Because 'no Microsoft-signed PowerShell module is installed on this computer'; return }
+        $marker = Join-Path $global:PraGate.G331bTree 'shadow-ran.txt'
+        $shadow = Join-Path $global:PraGate.G331bTree ('shadowroot\' + $name + '\' + $genuine.Version)
+        $null = New-Item -ItemType Directory -Path $shadow -Force
+        [IO.File]::WriteAllText((Join-Path $shadow ($name + '.psm1')), ("[IO.File]::WriteAllText('" + $marker + "', 'the code of the shadow copy ran')`n"))
+        [IO.File]::WriteAllText((Join-Path $shadow ($name + '.psd1')), ("@{ RootModule = '$name.psm1'; ModuleVersion = '$($genuine.Version)'; GUID = '$($genuine.Guid)' }"))
+        $env:PSModulePath = (Join-Path $global:PraGate.G331bTree 'shadowroot') + ';' + $global:PraGate.G331bModulePath
+        $global:PraGate.G331bCase = @{ Name = $name; Version = [string]$genuine.Version }
+        $first = InModuleScope PRA.Cloud {
+            $context = @{}
+            $message = try { $null = Get-PraVerifiedModule -Context $context -Name $global:PraGate.G331bCase.Name -RequiredVersion ([version]$global:PraGate.G331bCase.Version); '' } catch { $_.Exception.Message }
+            [pscustomobject]@{ Message = $message; Context = $context }
+        }
+        $first.Message | Should -BeLike ($name + ' ' + $genuine.Version + ' (' + $shadow + ') is not validly signed by Microsoft*')
+        Test-Path -LiteralPath $marker | Should -BeFalse -Because 'the tool refused the copy before it imported anything'
+        Remove-Item -LiteralPath (Join-Path $global:PraGate.G331bTree 'shadowroot') -Recurse -Force
+        $second = InModuleScope PRA.Cloud {
+            try { Get-PraVerifiedModule -Context @{} -Name $global:PraGate.G331bCase.Name -RequiredVersion ([version]$global:PraGate.G331bCase.Version) } catch { $_.Exception.Message }
+        }
+        if ($second -is [string]) { Set-ItResult -Skipped -Because ('the Microsoft signature of this computer cannot be trusted by the check: ' + $second); return }
+        $second.ModuleBase | Should -BeExactly $genuine.ModuleBase
+    }
+    It 'Microsoft Graph: both modules are checked and imported by the checked copy before the sign-in, and a refusal stops before anything is imported or sent' -ForEach @(
+        @{ Refuse = $false; Calls = @('Verify Microsoft.Graph.Authentication 2.41.1', 'Import Microsoft.Graph.Authentication', 'Verify Microsoft.Graph.Users 2.41.1', 'Import Microsoft.Graph.Users', 'Connect-MgGraph') }
+        @{ Refuse = $true; Calls = @('Verify Microsoft.Graph.Authentication 2.41.1') }) {
+        $global:PraGate.G331bCase = @{ Refuse = $Refuse }
+        $failure = InModuleScope PRA.Cloud {
+            Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
+            Mock Get-PraVerifiedModule {
+                $global:PraGate.G331bCalls.Add('Verify ' + $Name + ' ' + $RequiredVersion)
+                if ($global:PraGate.G331bCase.Refuse) { throw ($Name + ' is not validly signed by Microsoft: SYNTHETIC') }
+                [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '\2.41.1\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name + '\2.41.1'); Version = '2.41.1'; MinimumVersion = '' }
+            }
+            Mock Import-PraVerifiedModule { $global:PraGate.G331bCalls.Add('Import ' + $Module.Name) }
+            Mock Get-MgContext { if ($global:PraGate.G331bCalls.Contains('Connect-MgGraph')) { [pscustomobject]@{ TenantId = '20000000-0000-0000-0000-000000000002'; ContextScope = 'Process'; ClientId = 'client'; Account = 'admin@gate.invalid'; AuthType = 'Delegated' } } }
+            Mock Connect-MgGraph { $global:PraGate.G331bCalls.Add('Connect-MgGraph') }
+            try { Connect-PraCloudSession $global:PraGate.G331bContext $true $false; '' } catch { $_.Exception.Message }
+        }
+        @($global:PraGate.G331bCalls) | Should -BeExactly @($Calls)
+        if ($Refuse) { $failure | Should -BeLike '*is not validly signed by Microsoft*'; $global:PraGate.G331bContext.CurrentOperation | Should -BeExactly 'Connect-MgGraph' }
+        else { $failure | Should -BeExactly '' }
+    }
+    It 'Exchange Online in this process: the module is checked and imported by the checked copy before the sign-in, and a refusal stops before the import and the sign-in' -ForEach @(
+        @{ Refuse = $false; Calls = @('Verify', 'Import ExchangeOnlineManagement', 'Connect-ExchangeOnline') }
+        @{ Refuse = $true; Calls = @('Verify') }) {
+        $global:PraGate.G331bCase = @{ Refuse = $Refuse }
+        $worker = InModuleScope PRA.Cloud { $script:PraExoWorker }
+        $global:PraGate.G331bWorker = $worker
+        try {
+            $failure = InModuleScope PRA.Cloud {
+                $script:PraExoWorker = { @{ Binding = @{ TenantId = '20000000-0000-0000-0000-000000000002' } } }
+                Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
+                Mock Get-PraExoVerifiedModule {
+                    $global:PraGate.G331bCalls.Add('Verify')
+                    if ($global:PraGate.G331bCase.Refuse) { throw 'ExchangeOnlineManagement is not validly signed by Microsoft: SYNTHETIC' }
+                    [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' }
+                }
+                Mock Import-PraVerifiedModule { $global:PraGate.G331bCalls.Add('Import ' + $Module.Name) }
+                Mock Get-ConnectionInformation { @() }
+                Mock Connect-ExchangeOnline { $global:PraGate.G331bCalls.Add('Connect-ExchangeOnline') }
+                try { Connect-PraCloudSession $global:PraGate.G331bContext $false $true; '' } catch { $_.Exception.Message }
+            }
+        } finally { InModuleScope PRA.Cloud { $script:PraExoWorker = $global:PraGate.G331bWorker }; $global:PraGate.Remove('G331bWorker') }
+        @($global:PraGate.G331bCalls) | Should -BeExactly @($Calls)
+        if ($Refuse) { $failure | Should -BeLike '*is not validly signed by Microsoft*' } else { $failure | Should -BeExactly '' }
+    }
+    It 'the Exchange Online child is given the checked copy in every run, imports it by its full path and never by its name, and the in-process and Graph imports never go by name either (static check of the production code)' {
+        $text = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'module\PRA.Cloud.psm1'))
+        $text | Should -Not -Match 'Import-Module\s+ExchangeOnlineManagement'
+        $text | Should -Not -Match 'Import-Module\s+Microsoft\.Graph\.(Authentication|Users)'
+        $text | Should -Match 'if \(-not \$cfg\.ExoManifest\) \{ throw'
+        $text | Should -Match '(?s)\$verified = Get-PraExoVerifiedModule -Context \$Context\r?\n'
+        ([regex]::Matches($text, 'Import-PraVerifiedModule')).Count | Should -BeGreaterOrEqual 3
     }
 }
