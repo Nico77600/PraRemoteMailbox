@@ -3329,6 +3329,10 @@ Export-ModuleMember -Function Get-ConnectionInformation,Get-EXORecipient,Get-EXO
                     if ($Name -notin @('ExchangeOnlineManagement','Microsoft.Graph.Authentication','Microsoft.Graph.Users')) { throw 'SYNTHETIC: unexpected external module import.' }
                     [void]$global:PraGate.Native.ConnectionOrder.Add('Import-'+$Name)
                 }
+                # The signature check of the module files and the import by the checked copy are replaced as well: the order of the imports is what this suite observes.
+                Mock Get-PraVerifiedModule { [pscustomobject]@{ Name=$Name; ManifestPath=('C:\Modules\'+$Name+'.psd1'); ModuleBase=('C:\Modules\'+$Name); Version='2.41.1'; MinimumVersion='' } }
+                Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name='ExchangeOnlineManagement'; ManifestPath='C:\Modules\ExchangeOnlineManagement.psd1'; ModuleBase='C:\Modules\ExchangeOnlineManagement'; Version='3.10.1'; MinimumVersion='3.10.1' } }
+                Mock Import-PraVerifiedModule { [void]$global:PraGate.Native.ConnectionOrder.Add('Import-'+$Module.Name) }
             }
         }
         It 'preflights resolved UPNs with readonly EXO and Graph, no AD proof or write, and honors operator UPN/DisableWAM' {
