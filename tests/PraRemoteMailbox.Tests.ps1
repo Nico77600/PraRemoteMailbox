@@ -22795,7 +22795,7 @@ Describe 'Release 3.3.0 - the configuration file keeps its UTF-8 byte order mark
         ($bytes[0..2] -join ',') | Should -BeExactly '239,187,191'
     }
 }
-Describe 'Release 3.3.1 - an interactive sign-in of the window child under Windows Terminal uses the browser, and says where it waits (production Common and Cloud modules, mocked boundaries, no network)' -Tag 'Release331' {
+Describe 'Release 3.3.1 - an interactive sign-in of the window child says where it waits, and Exo.DisableWAM is the one opt-in for the browser sign-in, Exchange Online and Microsoft Graph alike (production Common and Cloud modules, mocked boundaries, no network)' -Tag 'Release331' {
     BeforeAll {
         $global:PraGate.G331Path = Join-Path $global:PraGate.Root 'PraGateG331Network.psm1'
         $networkSource = @'
@@ -22832,47 +22832,25 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
         Remove-Module PRA.Cloud, PraGateG331Network -Force -ErrorAction SilentlyContinue
         foreach ($key in 'G331Path', 'G331Own', 'G331Runtime', 'G331Context', 'G331Calls', 'G331Notices', 'G331Case', 'G331Worker') { $global:PraGate.Remove($key) }
     }
-    It 'tells a console hosted by a terminal (pseudo console window) from the classic console host and from no console, whatever the letter case of the class' -ForEach @(
-        @{ Class = 'PseudoConsoleWindow'; Expected = $true }, @{ Class = 'pseudoconsolewindow'; Expected = $true }, @{ Class = 'ConsoleWindowClass'; Expected = $false }, @{ Class = ''; Expected = $false }) {
-        $global:PraGate.G331Case = $Class
-        InModuleScope PRA.Common {
-            Mock Get-PraConsoleWindowClass { $global:PraGate.G331Case }
-            Test-PraTerminalHostedConsole
-        } | Should -Be $Expected
-    }
-    It 'reads the window class of the console of this process with the in-memory binding: a string, and a boolean answer whatever the host' {
-        (Get-PraConsoleWindowClass) | Should -BeOfType ([string])
-        (Test-PraTerminalHostedConsole) | Should -BeOfType ([bool])
-        $method = (InModuleScope PRA.Common { $script:PraNativeConsole }).GetMethod('GetClassNameW')
-        $import = @($method.GetCustomAttributes($false) | Where-Object { $_ -is [Runtime.InteropServices.DllImportAttribute] })
-        $import[0].Value | Should -BeExactly 'user32.dll'
-        $import[0].SetLastError | Should -BeTrue
+    It 'has no automatic switch to the browser: the console binding is gone, and nothing but Exo.DisableWAM turns the broker off (static check of the production code)' {
+        $cloud = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'module\PRA.Cloud.psm1'))
+        $common = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'module\PRA.Common.psm1'))
+        $common | Should -Not -Match 'Test-PraTerminalHostedConsole|Get-PraConsoleWindowClass|PseudoConsoleWindow'
+        $cloud | Should -Not -Match 'Test-PraTerminalHostedConsole|BrowserOnly'
+        ([regex]::Matches($cloud, 'Set-MgGraphOption -DisableLoginByWAM')).Count | Should -Be 1
+        $cloud | Should -Match 'if \(\$disableWam\) \{ Microsoft\.Graph\.Authentication\\Set-MgGraphOption -DisableLoginByWAM \$true \}'
+        (Get-Command -Module PRA.Common -Name 'Test-PraTerminalHostedConsole' -ErrorAction SilentlyContinue) | Should -BeNullOrEmpty
     }
     It 'writes a notice to the console screen without failing when the process has no console to write to' {
         { Write-PraConsoleNotice 'a line for the console window' } | Should -Not -Throw
     }
-    It 'the window child is the only one that owns its console, and it uses the browser only when a terminal hosts that console: <Case>' -ForEach @(
-        @{ Case = 'not set, terminal'; Own = $null; Terminal = $true; OwnConsole = $false; BrowserOnly = $false }
-        @{ Case = 'not set, classic host'; Own = $null; Terminal = $false; OwnConsole = $false; BrowserOnly = $false }
-        @{ Case = 'set, terminal'; Own = '1'; Terminal = $true; OwnConsole = $true; BrowserOnly = $true }
-        @{ Case = 'set, classic host'; Own = '1'; Terminal = $false; OwnConsole = $true; BrowserOnly = $false }
-        @{ Case = 'another value, terminal'; Own = 'true'; Terminal = $true; OwnConsole = $false; BrowserOnly = $false }) {
-        $global:PraGate.G331Case = @{ Own = $Own; Terminal = $Terminal }
-        $env:PRA_OWN_CONSOLE = $Own
-        try {
-            $answer = InModuleScope PRA.Cloud {
-                Mock Test-PraTerminalHostedConsole { [bool]$global:PraGate.G331Case.Terminal }
-                Get-PraInteractiveSignIn
-            }
-        } finally { $env:PRA_OWN_CONSOLE = $global:PraGate.G331Own }
-        $answer.OwnConsole | Should -Be $OwnConsole
-        $answer.BrowserOnly | Should -Be $BrowserOnly
-    }
-    It 'Microsoft Graph interactive sign-in: under Windows Terminal the Windows account broker is turned off before the sign-in, one Detail line says so, and the console window shows where the sign-in waits' {
+    It 'Microsoft Graph interactive sign-in: with Exo.DisableWAM = $true the broker is turned off before the sign-in and the notice says the browser is used; with $false the broker stays on and the notice says where to look (<Case>)' -ForEach @(
+        @{ Case = 'opt-in'; DisableWam = $true; Calls = @('Set-MgGraphOption DisableLoginByWAM=True', 'Notice', 'Connect-MgGraph'); Like = '*on the Microsoft page that opens in your browser (Exo.DisableWAM = $true)*' }
+        @{ Case = 'default'; DisableWam = $false; Calls = @('Notice', 'Connect-MgGraph'); Like = '*a Microsoft sign-in window may open and can be hidden behind other windows: look for it in the taskbar. Exo.DisableWAM = $true signs in through the browser instead.*' }) {
+        $global:PraGate.G331Context.Config.Exo.DisableWAM = $DisableWam
         $env:PRA_OWN_CONSOLE = '1'
         try {
             InModuleScope PRA.Cloud {
-                Mock Test-PraTerminalHostedConsole { $true }
                 Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
                 Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '\2.41.1\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name + '\2.41.1'); Version = '2.41.1'; MinimumVersion = '' } }
                 Mock Import-PraVerifiedModule { }
@@ -22883,65 +22861,43 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
                 Connect-PraCloudSession $global:PraGate.G331Context $true $false
             }
         } finally { $env:PRA_OWN_CONSOLE = $global:PraGate.G331Own }
-        @($global:PraGate.G331Calls) | Should -BeExactly @('Set-MgGraphOption DisableLoginByWAM=True', 'Notice', 'Connect-MgGraph')
+        @($global:PraGate.G331Calls) | Should -BeExactly @($Calls)
         $global:PraGate.G331Notices.Count | Should -Be 1
-        $global:PraGate.G331Notices[0] | Should -Match '^Microsoft Graph sign-in: complete it on the Microsoft page that opens in your browser\. If none is visible, look behind your other windows\.'
+        $global:PraGate.G331Notices[0] | Should -BeLike $Like
         $global:PraGate.G331Notices[0] | Should -Not -Match '[^\x20-\x7E]' -Because 'the console reads the bytes with its own code page: ASCII only'
-        $log = [IO.File]::ReadAllText($global:PraGate.G331Context.LogFile)
-        $log | Should -Match '\[DETAIL\] Interactive sign-in \(Microsoft Graph\): the console of this window is hosted by Windows Terminal, so the sign-in uses the browser instead of the Windows account broker\.'
     }
-    It 'Microsoft Graph interactive sign-in: with a classic console host the broker stays on, with the notice for its own window; outside the window child nothing is changed or written' -ForEach @(
-        @{ Case = 'own console, classic host'; Own = '1'; Terminal = $false; Calls = @('Notice', 'Connect-MgGraph'); Notices = 1 }
-        @{ Case = 'not the window child, terminal'; Own = $null; Terminal = $true; Calls = @('Connect-MgGraph'); Notices = 0 }) {
-        $global:PraGate.G331Case = @{ Terminal = $Terminal }
+    It 'Microsoft Graph interactive sign-in: no notice outside the window child, the option follows Exo.DisableWAM wherever the run is, and a certificate sign-in is never changed (<Case>)' -ForEach @(
+        @{ Case = 'not the window child'; Own = $null; AppId = ''; Calls = @('Set-MgGraphOption', 'Connect-MgGraph') }
+        @{ Case = 'another value of the variable'; Own = 'true'; AppId = ''; Calls = @('Set-MgGraphOption', 'Connect-MgGraph') }
+        @{ Case = 'certificate sign-in in the window child, option on'; Own = '1'; AppId = '30000000-0000-0000-0000-0000000000aa'; Calls = @('Connect-MgGraph') }) {
+        $global:PraGate.G331Context.Config.Exo.DisableWAM = $true
+        if ($AppId) { $global:PraGate.G331Context.Config.Cloud.AppId = $AppId; $global:PraGate.G331Context.Config.Cloud.CertificateThumbprint = 'ABCDEF0123456789ABCDEF0123456789ABCDEF01' }
+        $global:PraGate.G331Case = @{ AppId = $AppId }
         $env:PRA_OWN_CONSOLE = $Own
         try {
             InModuleScope PRA.Cloud {
-                Mock Test-PraTerminalHostedConsole { [bool]$global:PraGate.G331Case.Terminal }
                 Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
-                Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '\2.41.1\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name + '\2.41.1'); Version = '2.41.1'; MinimumVersion = '' } }
+                Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name); Version = '2.41.1'; MinimumVersion = '' } }
                 Mock Import-PraVerifiedModule { }
-                Mock Get-MgContext { if ($global:PraGate.G331Calls.Contains('Connect-MgGraph')) { [pscustomobject]@{ TenantId = '20000000-0000-0000-0000-000000000002'; ContextScope = 'Process'; ClientId = 'client'; Account = 'admin@gate.invalid'; AuthType = 'Delegated' } } }
-                Mock Set-MgGraphOption { $global:PraGate.G331Calls.Add('Set-MgGraphOption') }
-                Mock Connect-MgGraph { $global:PraGate.G331Calls.Add('Connect-MgGraph') }
-                Mock Write-PraConsoleNotice { $global:PraGate.G331Notices.Add($Text); $global:PraGate.G331Calls.Add('Notice') }
-                Connect-PraCloudSession $global:PraGate.G331Context $true $false
-            }
-        } finally { $env:PRA_OWN_CONSOLE = $global:PraGate.G331Own }
-        @($global:PraGate.G331Calls) | Should -BeExactly @($Calls)
-        $global:PraGate.G331Notices.Count | Should -Be $Notices
-        if ($Notices) { $global:PraGate.G331Notices[0] | Should -Match 'Microsoft sign-in window that opens' }
-        [IO.File]::ReadAllText($global:PraGate.G331Context.LogFile) | Should -Not -Match 'hosted by Windows Terminal'
-    }
-    It 'a certificate sign-in is never changed: no option, no notice, whatever the console' {
-        $global:PraGate.G331Context.Config.Cloud.AppId = '30000000-0000-0000-0000-0000000000aa'
-        $global:PraGate.G331Context.Config.Cloud.CertificateThumbprint = 'ABCDEF0123456789ABCDEF0123456789ABCDEF01'
-        $env:PRA_OWN_CONSOLE = '1'
-        try {
-            InModuleScope PRA.Cloud {
-                Mock Test-PraTerminalHostedConsole { $true }
-                Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
-                Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '\2.41.1\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name + '\2.41.1'); Version = '2.41.1'; MinimumVersion = '' } }
-                Mock Import-PraVerifiedModule { }
-                Mock Get-MgContext { if ($global:PraGate.G331Calls.Contains('Connect-MgGraph')) { [pscustomobject]@{ TenantId = '20000000-0000-0000-0000-000000000002'; ContextScope = 'Process'; ClientId = '30000000-0000-0000-0000-0000000000aa'; Account = ''; AuthType = 'AppOnly' } } }
+                Mock Get-MgContext { if ($global:PraGate.G331Calls.Contains('Connect-MgGraph')) { [pscustomobject]@{ TenantId = '20000000-0000-0000-0000-000000000002'; ContextScope = 'Process'; ClientId = $(if ($global:PraGate.G331Case.AppId) { $global:PraGate.G331Case.AppId } else { 'client' }); Account = 'admin@gate.invalid'; AuthType = 'Delegated' } } }
                 Mock Set-MgGraphOption { $global:PraGate.G331Calls.Add('Set-MgGraphOption') }
                 Mock Connect-MgGraph { $global:PraGate.G331Calls.Add('Connect-MgGraph') }
                 Mock Write-PraConsoleNotice { $global:PraGate.G331Calls.Add('Notice') }
                 Connect-PraCloudSession $global:PraGate.G331Context $true $false
             }
         } finally { $env:PRA_OWN_CONSOLE = $global:PraGate.G331Own }
-        @($global:PraGate.G331Calls) | Should -BeExactly @('Connect-MgGraph')
+        @($global:PraGate.G331Calls) | Should -BeExactly @($Calls)
     }
-    It 'Exchange Online interactive sign-in in this process: under Windows Terminal the call carries -DisableWAM, in the classic console host it does not, and the notice says where it waits' -ForEach @(
-        @{ Case = 'terminal'; Terminal = $true; DisableWam = $true }
-        @{ Case = 'classic host'; Terminal = $false; DisableWam = $false }) {
-        $global:PraGate.G331Case = @{ Terminal = $Terminal }
-        $env:PRA_OWN_CONSOLE = '1'
+    It 'Exchange Online interactive sign-in in this process: -DisableWAM follows Exo.DisableWAM and nothing else, and the notice says where it waits (<Case>)' -ForEach @(
+        @{ Case = 'opt-in'; DisableWam = $true; Own = '1'; Notices = 1 }
+        @{ Case = 'default'; DisableWam = $false; Own = '1'; Notices = 1 }
+        @{ Case = 'default outside the window child'; DisableWam = $false; Own = $null; Notices = 0 }) {
+        $global:PraGate.G331Context.Config.Exo.DisableWAM = $DisableWam
+        $env:PRA_OWN_CONSOLE = $Own
         $global:PraGate.G331Worker = InModuleScope PRA.Cloud { $script:PraExoWorker }
         try {
             InModuleScope PRA.Cloud {
                 $script:PraExoWorker = { @{ Binding = @{ TenantId = '20000000-0000-0000-0000-000000000002' } } }
-                Mock Test-PraTerminalHostedConsole { [bool]$global:PraGate.G331Case.Terminal }
                 Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
                 Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
                 Mock Import-PraVerifiedModule { }
@@ -22955,8 +22911,21 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
             InModuleScope PRA.Cloud { $script:PraExoWorker = $global:PraGate.G331Worker }
         }
         @($global:PraGate.G331Calls) | Should -BeExactly @('Connect-ExchangeOnline DisableWAM=' + $DisableWam)
-        $global:PraGate.G331Notices.Count | Should -Be 1
-        $global:PraGate.G331Notices[0] | Should -Match '^Exchange Online sign-in: '
+        $global:PraGate.G331Notices.Count | Should -Be $Notices
+        if ($Notices) { $global:PraGate.G331Notices[0] | Should -Match '^Exchange Online sign-in: ' }
+    }
+    It 'refuses an Exo.DisableWAM that is not a boolean before the Graph sign-in' {
+        $global:PraGate.G331Context.Config.Exo.DisableWAM = 'yes'
+        $failure = InModuleScope PRA.Cloud {
+            Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
+            Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name); Version = '2.41.1'; MinimumVersion = '' } }
+            Mock Import-PraVerifiedModule { }
+            Mock Get-MgContext { $null }
+            Mock Connect-MgGraph { $global:PraGate.G331Calls.Add('Connect-MgGraph') }
+            try { Connect-PraCloudSession $global:PraGate.G331Context $true $false; '' } catch { $_.Exception.Message }
+        }
+        $failure | Should -BeExactly 'Exo.DisableWAM must be $true or $false.'
+        $global:PraGate.G331Calls.Count | Should -Be 0
     }
 }
 

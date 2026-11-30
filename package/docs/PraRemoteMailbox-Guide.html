@@ -1385,7 +1385,7 @@ converge is a <strong>warning that names it</strong>; the synchronisation still 
 </tr>
 <tr>
 <td><code>Exo.DisableWAM</code></td>
-<td><code>$false</code> (default): interactive sign-in through the Windows broker (WAM). <code>$true</code>: browser sign-in instead. See <a href="#everyday-use">chapter 8</a>, <em>Cloud sign-in from the window</em>.</td>
+<td><code>$false</code> (default): interactive sign-in through the Windows broker (WAM). <code>$true</code>: browser sign-in instead, for Exchange Online (<code>-DisableWAM</code>) and for Microsoft Graph (<code>Set-MgGraphOption -DisableLoginByWAM</code>). See <a href="#everyday-use">chapter 8</a>, <em>Cloud sign-in from the window</em>.</td>
 </tr>
 <tr>
 <td><code>Exo.GrantVerifyAttempts</code>, <code>GrantVerifyDelaySeconds</code></td>
@@ -1959,8 +1959,7 @@ configuration file, and the equivalent command line.</p>
 the same engine as the command line; the window only reads its event file, its output and its exit code. Two
 choices matter for the interactive Microsoft 365 sign-in (<code>Connect-ExchangeOnline</code>, <code>Connect-MgGraph</code>):</p>
 <ul>
-<li><strong>The Windows account broker (WAM) is on by default</strong> (<code>Exo.DisableWAM = $false</code>; Microsoft Graph keeps its
-own default, which is also WAM). The broker needs a <strong>parent window handle</strong>. A child started with no
+<li><strong>The Windows account broker (WAM) is on by default</strong> (<code>Exo.DisableWAM = $false</code>, for Exchange Online and for Microsoft Graph). The broker needs a <strong>parent window handle</strong>. A child started with no
 console window (the former <code>CreateNoWindow</code>) has none, and the sign-in failed with an MSAL error and no
 window. Actions that can reach the cloud (Convert and Recover with phase <code>Both</code> or <code>Cloud</code>, and Check) are
 therefore started <strong>with a new console window of their own</strong> and <strong>without</strong> <code>-NonInteractive</code>. The window starts
@@ -1971,13 +1970,7 @@ the window: closing or hiding that terminal in the middle of an Apply cannot sto
 the window of the new console as its parent. The new console is titled <em>PRA Remote Mailbox - cloud sign-in</em>; it stays
 empty, because the engine's output goes to the window, not to that console, except for one line that says where an
 interactive sign-in is waiting.</li>
-<li><strong>Windows Terminal as the default terminal application</strong> (the default of Windows 11): the new console then opens as a
-window of Windows Terminal, where the broker has no window of its own to attach to and the sign-in could wait for ever with
-nothing on the screen. The child recognises such a console and signs in to Microsoft Graph and to Exchange Online <strong>through
-the browser</strong> instead (as <code>Exo.DisableWAM = $true</code> does, for that child only, and with no change to the configuration);
-the log says so in one line, and the console window shows where the sign-in waits. Complete the sign-in in the browser
-page that opens; if none is visible, look behind your other windows. With <em>Windows Console Host</em> as the default terminal
-application (Windows settings, <em>For developers</em>, <em>Terminal</em>), or with the certificate sign-in, nothing changes.</li>
+<li><strong>The sign-in window may be hidden.</strong> The Microsoft sign-in window can open behind other windows, in particular when the console of the child is a window of Windows Terminal. The console window of the child shows one line that says so: look for the Microsoft window in the taskbar. If it never appears, use one of three ways out: set <code>Exo.DisableWAM = $true</code> (Exchange Online and Microsoft Graph then sign in through the browser instead of the broker), use the certificate sign-in (<a href="#annex-c-certificate-sign-in-application">annex C</a>), or run the tool from the command line.</li>
 <li><strong><code>AllSigned</code> and the interactive sign-in do not go together.</strong> Exchange Online writes an unsigned temporary module when it
 connects, and the policy refuses it. Under <code>AllSigned</code> use the certificate sign-in
 (<a href="#annex-c-certificate-sign-in-application">annex C</a>) with <code>Exo.UseSubprocess = $true</code>: the Exchange Online part then runs in a
@@ -1989,7 +1982,7 @@ window at all.</li>
 </ul>
 <p>What to do: <strong>leave the new console window open</strong> (it can be minimised) while a cloud operation runs and accept the
 Microsoft sign-in dialog. If the sign-in dialog cannot open, use the certificate sign-in (<a href="#annex-c-certificate-sign-in-application">annex C</a>) or set
-<code>Exo.DisableWAM = $true</code> (browser sign-in). The activity log shows the engine's own console lines as they arrive
+<code>Exo.DisableWAM = $true</code> (browser sign-in, Exchange Online and Microsoft Graph). The activity log shows the engine's own console lines as they arrive
 (sign-in messages, waits, warnings), without repeating the events it already displays; the complete output is kept
 in <code>logs\gui\&lt;id&gt;.stdout.txt</code> and <code>.stderr.txt</code> (the raw bytes of the child, in the console code page of the
 computer). The activity log keeps the last 2,000 lines of a run: its header says where the complete log is (the file of the engine
@@ -3707,7 +3700,7 @@ $app                                               # -&gt; Cloud.AppId
 </table></div>
 <p>No defect was found in the backup, receipt and proof engine; its logic is unchanged in 2.0.0 and covered by the gate.</p>
 </div></section>
-<footer>PRA Remote Mailbox 3.3.1 · Nicolas Fabert · generated 2026-11-30 23:45 from PraRemoteMailbox-Guide.md</footer></main>
+<footer>PRA Remote Mailbox 3.3.1 · Nicolas Fabert · generated 2026-12-01 00:33 from PraRemoteMailbox-Guide.md</footer></main>
 <button type="button" id="to-top" title="Back to top"><svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 14 6-6 6 6"/></svg></button>
 <dialog id="zoom"></dialog>
 <script>

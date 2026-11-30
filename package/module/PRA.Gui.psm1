@@ -868,8 +868,8 @@ function Start-PraGuiChildProcess {
     #    needs a parent window): the child gets its OWN new visible console (CREATE_NEW_CONSOLE, Start-PraGuiNativeConsoleChild). It
     #    does not share the console of the terminal that started the window, so closing that terminal cannot kill an Apply in
     #    the middle, and WAM has a window of its own to attach to. Under Windows Terminal as the default terminal application the
-    #    new console opens as a terminal window of its own, where WAM has no window to anchor to: PRA_OWN_CONSOLE tells the engine
-    #    that it runs in such a console, and it then signs in through the browser (Get-PraInteractiveSignIn) and says where it waits.
+    #    new console opens as a terminal window of its own. PRA_OWN_CONSOLE tells the engine that it runs in such a console, and it then
+    #    writes one line there that says where an interactive sign-in waits.
     #  * AD-only children (Phase AD, Finalize, OU lookup) never sign in: CREATE_NO_WINDOW, no console window at all.
     #  * stdin is closed at once in both cases. It replaces -NonInteractive, which would also forbid the interactive sign-in:
     #    a prompt gets an empty answer / end of file and the engine's own checks then refuse; nothing waits for a keyboard.
@@ -1042,7 +1042,7 @@ function Get-PraGuiPrerequisite {
         else { $signinOk=$true; & $light 'Sign-in: Certificate' 'Ok' ('Thumbprint {0} found in CurrentUser\My ({1}), valid until {2}.' -f $short,$env:USERNAME,$found.NotAfter.ToString('d MMM yyyy',[Globalization.CultureInfo]::InvariantCulture)) }
     } else {
         $build=[Environment]::OSVersion.Version.Build
-        if ($DisableWam) { & $light 'Sign-in: Interactive (WAM)' 'Warn' 'The configuration disables the Windows account broker (Exo.DisableWAM): the sign-in falls back to a browser or device code.'; $signinOk=$true }
+        if ($DisableWam) { & $light 'Sign-in: Interactive (WAM)' 'Warn' 'The configuration disables the Windows account broker (Exo.DisableWAM) for Exchange Online and Microsoft Graph: the sign-in uses the browser.'; $signinOk=$true }
         elseif ($build -lt 17763) { & $light 'Sign-in: Interactive (WAM)' 'Fail' 'The Windows account broker needs Windows 10 version 1809 or later.' }
         else { $signinOk=$true; & $light 'Sign-in: Interactive (WAM)' 'Ok' 'A Microsoft sign-in window opens when the run starts.' }
     }

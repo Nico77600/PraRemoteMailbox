@@ -1739,25 +1739,13 @@ function Invoke-PraExo {
     return $result
 }
 
-function Get-PraInteractiveSignIn {
-    <# How an interactive sign-in of this process reaches the person. OwnConsole: the engine child that the window started in its own console (PRA_OWN_CONSOLE). BrowserOnly: that console is hosted by Windows Terminal, where the Windows account broker (WAM) never gets a window to anchor to, so the sign-in must use the browser. #>
-    [CmdletBinding()]
-    param()
-    $own = [string]::Equals([string]$env:PRA_OWN_CONSOLE, '1', [StringComparison]::Ordinal)
-    return [pscustomobject]@{ OwnConsole = $own; BrowserOnly = [bool]($own -and (Test-PraTerminalHostedConsole)) }
-}
-
 function Show-PraSignInNotice {
-    <# Tells the person where the interactive sign-in is waiting: one line in the console window of the engine child (its standard streams are redirected, so nothing else would show there), one Detail line in the log. #>
-    param([hashtable]$Context, [Parameter(Mandatory)]$SignIn, [Parameter(Mandatory)][string]$Service)
-    if ($SignIn.BrowserOnly) {
-        $null = Write-PraLog -Context $Context -Message ('Interactive sign-in ({0}): the console of this window is hosted by Windows Terminal, so the sign-in uses the browser instead of the Windows account broker.' -f $Service) -Level Detail
-        $line = '{0} sign-in: complete it on the Microsoft page that opens in your browser. If none is visible, look behind your other windows. This window waits for you; close it to cancel the run.'
-    }
-    else { $line = '{0} sign-in: complete it in the Microsoft sign-in window that opens. If none is visible, look behind your other windows. This window waits for you; close it to cancel the run.' }
-    if ($SignIn.OwnConsole) { Write-PraConsoleNotice ($line -f $Service) }
+    <# Tells the person where an interactive sign-in is waiting: one line in the console window of the engine child that the window started in its own console (PRA_OWN_CONSOLE; its standard streams are redirected, so nothing else would show there). #>
+    param([Parameter(Mandatory)][string]$Service, [Parameter(Mandatory)][bool]$Browser)
+    if (-not [string]::Equals([string]$env:PRA_OWN_CONSOLE, '1', [StringComparison]::Ordinal)) { return }
+    if ($Browser) { Write-PraConsoleNotice ('{0} sign-in: complete it on the Microsoft page that opens in your browser (Exo.DisableWAM = $true). This window waits for you; close it to cancel the run.' -f $Service) }
+    else { Write-PraConsoleNotice ('{0} sign-in: a Microsoft sign-in window may open and can be hidden behind other windows: look for it in the taskbar. Exo.DisableWAM = $true signs in through the browser instead. This window waits for you; close it to cancel the run.' -f $Service) }
 }
-
 function Connect-PraCloudSession {
     param([hashtable]$Context,[bool]$NeedGraph,[bool]$NeedExo)
     $s = Get-PraCloudSession $Context; $cloud=Get-PraValue $Context.Config 'Cloud' @{}
@@ -1779,9 +1767,11 @@ function Connect-PraCloudSession {
         $connect=@{ TenantId=$tenant; ContextScope='Process'; NoWelcome=$true; ErrorAction='Stop' }
         if ($app) { $connect.ClientId=$app; $connect.CertificateThumbprint=$thumb } else { $connect.Scopes=@('User.Read.All') }
         if (-not $app) {
-            $signIn=Get-PraInteractiveSignIn
-            if ($signIn.BrowserOnly) { Microsoft.Graph.Authentication\Set-MgGraphOption -DisableLoginByWAM $true }
-            Show-PraSignInNotice -Context $Context -SignIn $signIn -Service 'Microsoft Graph'
+            # Exo.DisableWAM is the one opt-in for the browser sign-in: Exchange Online gets -DisableWAM, Microsoft Graph gets its own option.
+            $disableWam=Get-PraValue (Get-PraValue $Context.Config 'Exo' @{}) 'DisableWAM' $false
+            if ($disableWam -isnot [bool]) { throw 'Exo.DisableWAM must be $true or $false.' }
+            if ($disableWam) { Microsoft.Graph.Authentication\Set-MgGraphOption -DisableLoginByWAM $true }
+            Show-PraSignInNotice -Service 'Microsoft Graph' -Browser $disableWam
         }
         $s.GraphAttempted=$true
         try { Microsoft.Graph.Authentication\Connect-MgGraph @connect | Out-Null }
@@ -1835,11 +1825,7 @@ function Connect-PraCloudSession {
                 if (-not (Get-Command Connect-ExchangeOnline -ErrorAction Stop).Parameters.ContainsKey('DisableWAM')) { throw 'Exo.DisableWAM is not supported by this ExchangeOnlineManagement.' }
                 $connect.DisableWAM=$true
             }
-            if (-not $app) {
-                $signIn=Get-PraInteractiveSignIn
-                if ($signIn.BrowserOnly -and (Get-Command Connect-ExchangeOnline -ErrorAction Stop).Parameters.ContainsKey('DisableWAM')) { $connect.DisableWAM=$true }
-                Show-PraSignInNotice -Context $Context -SignIn $signIn -Service 'Exchange Online'
-            }
+            if (-not $app) { Show-PraSignInNotice -Service 'Exchange Online' -Browser $disableWam }
             $s.ExoAttempted=$true; $s.OwnedExoIds=$null
             try { Connect-ExchangeOnline @connect | Out-Null }
             catch {
