@@ -1681,6 +1681,25 @@ function Invoke-PraExo {
     return $result
 }
 
+function Get-PraInteractiveSignIn {
+    <# How an interactive sign-in of this process reaches the person. OwnConsole: the engine child that the window started in its own console (PRA_OWN_CONSOLE). BrowserOnly: that console is hosted by Windows Terminal, where the Windows account broker (WAM) never gets a window to anchor to, so the sign-in must use the browser. #>
+    [CmdletBinding()]
+    param()
+    $own = [string]::Equals([string]$env:PRA_OWN_CONSOLE, '1', [StringComparison]::Ordinal)
+    return [pscustomobject]@{ OwnConsole = $own; BrowserOnly = [bool]($own -and (Test-PraTerminalHostedConsole)) }
+}
+
+function Show-PraSignInNotice {
+    <# Tells the person where the interactive sign-in is waiting: one line in the console window of the engine child (its standard streams are redirected, so nothing else would show there), one Detail line in the log. #>
+    param([hashtable]$Context, [Parameter(Mandatory)]$SignIn, [Parameter(Mandatory)][string]$Service)
+    if ($SignIn.BrowserOnly) {
+        $null = Write-PraLog -Context $Context -Message ('Interactive sign-in ({0}): the console of this window is hosted by Windows Terminal, so the sign-in uses the browser instead of the Windows account broker.' -f $Service) -Level Detail
+        $line = '{0} sign-in: complete it on the Microsoft page that opens in your browser. If none is visible, look behind your other windows. This window waits for you; close it to cancel the run.'
+    }
+    else { $line = '{0} sign-in: complete it in the Microsoft sign-in window that opens. If none is visible, look behind your other windows. This window waits for you; close it to cancel the run.' }
+    if ($SignIn.OwnConsole) { Write-PraConsoleNotice ($line -f $Service) }
+}
+
 function Connect-PraCloudSession {
     param([hashtable]$Context,[bool]$NeedGraph,[bool]$NeedExo)
     $s = Get-PraCloudSession $Context; $cloud=Get-PraValue $Context.Config 'Cloud' @{}
@@ -1702,6 +1721,11 @@ function Connect-PraCloudSession {
         if ($null -ne (Microsoft.Graph.Authentication\Get-MgContext -ErrorAction Stop)) { throw 'A Microsoft Graph session already exists in this console: run the tool in a new PowerShell 7 window.' }
         $connect=@{ TenantId=$tenant; ContextScope='Process'; NoWelcome=$true; ErrorAction='Stop' }
         if ($app) { $connect.ClientId=$app; $connect.CertificateThumbprint=$thumb } else { $connect.Scopes=@('User.Read.All') }
+        if (-not $app) {
+            $signIn=Get-PraInteractiveSignIn
+            if ($signIn.BrowserOnly) { Microsoft.Graph.Authentication\Set-MgGraphOption -DisableLoginByWAM $true }
+            Show-PraSignInNotice -Context $Context -SignIn $signIn -Service 'Microsoft Graph'
+        }
         $s.GraphAttempted=$true
         try { Microsoft.Graph.Authentication\Connect-MgGraph @connect | Out-Null }
         catch {
@@ -1752,6 +1776,11 @@ function Connect-PraCloudSession {
             if ($disableWam) {
                 if (-not (Get-Command Connect-ExchangeOnline -ErrorAction Stop).Parameters.ContainsKey('DisableWAM')) { throw 'Exo.DisableWAM is not supported by this ExchangeOnlineManagement.' }
                 $connect.DisableWAM=$true
+            }
+            if (-not $app) {
+                $signIn=Get-PraInteractiveSignIn
+                if ($signIn.BrowserOnly -and (Get-Command Connect-ExchangeOnline -ErrorAction Stop).Parameters.ContainsKey('DisableWAM')) { $connect.DisableWAM=$true }
+                Show-PraSignInNotice -Context $Context -SignIn $signIn -Service 'Exchange Online'
             }
             $s.ExoAttempted=$true; $s.OwnedExoIds=$null
             try { Connect-ExchangeOnline @connect | Out-Null }

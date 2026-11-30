@@ -860,7 +860,7 @@ function Start-PraGuiChildProcess {
     if (-not (Test-Path -LiteralPath $Command.FilePath -PathType Leaf)) { throw 'PowerShell 7 (pwsh.exe) is unavailable for the engine child process.' }
     # Does this child sign in to the cloud? (the AD-only OU lookup has no such flag)
     $needsWindow=($null -ne $Command.PSObject.Properties['NeedsCloudWindow']) -and [bool]$Command.NeedsCloudWindow
-    $environment=@{ PRA_EVENT_FILE=$EventPath; PRA_ICONS='Ascii'; PRA_STOP_FILE=$null }
+    $environment=@{ PRA_EVENT_FILE=$EventPath; PRA_ICONS='Ascii'; PRA_STOP_FILE=$null; PRA_OWN_CONSOLE=$null }
     # The engine output files: <base>.stdout.txt and <base>.stderr.txt next to the event file.
     $base=$EventPath -replace '\.events\.jsonl$',''
     # Console and window of the child:
@@ -868,11 +868,12 @@ function Start-PraGuiChildProcess {
     #    needs a parent window): the child gets its OWN new visible console (CREATE_NEW_CONSOLE, Start-PraGuiNativeConsoleChild). It
     #    does not share the console of the terminal that started the window, so closing that terminal cannot kill an Apply in
     #    the middle, and WAM has a window of its own to attach to. Under Windows Terminal as the default terminal application the
-    #    new console opens as a terminal window of its own.
+    #    new console opens as a terminal window of its own, where WAM has no window to anchor to: PRA_OWN_CONSOLE tells the engine
+    #    that it runs in such a console, and it then signs in through the browser (Get-PraInteractiveSignIn) and says where it waits.
     #  * AD-only children (Phase AD, Finalize, OU lookup) never sign in: CREATE_NO_WINDOW, no console window at all.
     #  * stdin is closed at once in both cases. It replaces -NonInteractive, which would also forbid the interactive sign-in:
     #    a prompt gets an empty answer / end of file and the engine's own checks then refuse; nothing waits for a keyboard.
-    if ($needsWindow) { $child=Start-PraGuiNativeConsoleChild $Command $Root $environment }
+    if ($needsWindow) { $environment['PRA_OWN_CONSOLE']='1'; $child=Start-PraGuiNativeConsoleChild $Command $Root $environment }
     else {
         $info=New-Object Diagnostics.ProcessStartInfo
         $info.FileName=$Command.FilePath; $info.Arguments=$Command.Arguments; $info.WorkingDirectory=$Root

@@ -924,8 +924,19 @@ choices matter for the interactive Microsoft 365 sign-in (`Connect-ExchangeOnlin
   streams stay redirected to pipes. The child therefore does **not** share the console of the terminal that started
   the window: closing or hiding that terminal in the middle of an Apply cannot stop the engine, and the broker gets
   the window of the new console as its parent. The new console is titled *PRA Remote Mailbox - cloud sign-in*; it stays
-  empty, because the engine's output goes to the window, not to that console. Under Windows Terminal set as the
-  default terminal application, the new console opens as a window of Windows Terminal.
+  empty, because the engine's output goes to the window, not to that console, except for one line that says where an
+  interactive sign-in is waiting.
+- **Windows Terminal as the default terminal application** (the default of Windows 11): the new console then opens as a
+  window of Windows Terminal, where the broker has no window of its own to attach to and the sign-in could wait for ever with
+  nothing on the screen. The child recognises such a console and signs in to Microsoft Graph and to Exchange Online **through
+  the browser** instead (as `Exo.DisableWAM = $true` does, for that child only, and with no change to the configuration);
+  the log says so in one line, and the console window shows where the sign-in waits. Complete the sign-in in the browser
+  page that opens; if none is visible, look behind your other windows. With *Windows Console Host* as the default terminal
+  application (Windows settings, *For developers*, *Terminal*), or with the certificate sign-in, nothing changes.
+- **`AllSigned` and the interactive sign-in do not go together.** Exchange Online writes an unsigned temporary module when it
+  connects, and the policy refuses it. Under `AllSigned` use the certificate sign-in
+  ([annex C](#annex-c--certificate-sign-in-application)) with `Exo.UseSubprocess = $true`: the Exchange Online part then runs in a
+  child process started for that purpose (see `Exo.ChildStart`).
 - The child's **standard input is closed at once**, so a prompt receives an empty answer (end of file) instead of waiting
   for a keyboard, and the engine's own checks then refuse; this replaces `-NonInteractive`, which would also forbid
   the sign-in. AD-only children (phase `AD`, Finalize, the OU list) never sign in to the cloud and have no console

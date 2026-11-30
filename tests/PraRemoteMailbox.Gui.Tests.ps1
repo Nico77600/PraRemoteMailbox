@@ -904,13 +904,15 @@ $window=[PraGateNative.Con]::GetConsoleWindow()
 Start-Sleep -Seconds 4
 $all=[Console]::In.ReadToEnd()
 [Console]::Out.WriteLine('stdin-redirected='+[Console]::IsInputRedirected+';stdin-length='+$all.Length)
+[Console]::Out.WriteLine('own-console=['+$env:PRA_OWN_CONSOLE+']')
 [Console]::Out.WriteLine('line-two-after-sleep')
 exit 0
 '@
         $request=New-PraGuiRequest -Phase $Phase
         $events=Join-Path $runtime.Root ([guid]::NewGuid().ToString('N')+'.events.jsonl')
         $command=Get-PraGuiCommand $runtime.Root $runtime.Config $request -ScriptPath $fixture
-        $child=Start-PraGuiChildProcess $command $runtime.Root $events
+        $inheritedOwn=$env:PRA_OWN_CONSOLE; $env:PRA_OWN_CONSOLE='1'
+        try { $child=Start-PraGuiChildProcess $command $runtime.Root $events } finally { $env:PRA_OWN_CONSOLE=$inheritedOwn }
         try {
             $seen=''; $clock=[Diagnostics.Stopwatch]::StartNew(); $earlyWhileRunning=$false
             while ($clock.Elapsed.TotalSeconds -lt 30 -and -not $child.Process.HasExited) {
@@ -929,6 +931,8 @@ exit 0
             # (it does not share the console of the terminal that started the window); an AD-only child has no console window.
             if ($HasWindow) { $full | Should -Match 'console-window=True;console-processes=1(\r?\n|$)' }
             else { $full | Should -Match 'console-window=False;' }
+            # Only the child that owns a console is told so (it then signs in through the browser when Windows Terminal hosts that console); any value inherited from the parent is removed.
+            if ($HasWindow) { $full | Should -Match 'own-console=\[1\]' } else { $full | Should -Match 'own-console=\[\]' }
             # The raw output is kept in files next to the event file, written while the child runs (no collector thread, no compiler).
             $base=$events -replace '\.events\.jsonl$',''
             [IO.File]::ReadAllText($base+'.stdout.txt') | Should -Match 'line-two-after-sleep'

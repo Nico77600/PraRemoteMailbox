@@ -1968,8 +1968,19 @@ technique as the physical-path check of <code>PRA.Common</code>: no compiler, no
 streams stay redirected to pipes. The child therefore does <strong>not</strong> share the console of the terminal that started
 the window: closing or hiding that terminal in the middle of an Apply cannot stop the engine, and the broker gets
 the window of the new console as its parent. The new console is titled <em>PRA Remote Mailbox - cloud sign-in</em>; it stays
-empty, because the engine's output goes to the window, not to that console. Under Windows Terminal set as the
-default terminal application, the new console opens as a window of Windows Terminal.</li>
+empty, because the engine's output goes to the window, not to that console, except for one line that says where an
+interactive sign-in is waiting.</li>
+<li><strong>Windows Terminal as the default terminal application</strong> (the default of Windows 11): the new console then opens as a
+window of Windows Terminal, where the broker has no window of its own to attach to and the sign-in could wait for ever with
+nothing on the screen. The child recognises such a console and signs in to Microsoft Graph and to Exchange Online <strong>through
+the browser</strong> instead (as <code>Exo.DisableWAM = $true</code> does, for that child only, and with no change to the configuration);
+the log says so in one line, and the console window shows where the sign-in waits. Complete the sign-in in the browser
+page that opens; if none is visible, look behind your other windows. With <em>Windows Console Host</em> as the default terminal
+application (Windows settings, <em>For developers</em>, <em>Terminal</em>), or with the certificate sign-in, nothing changes.</li>
+<li><strong><code>AllSigned</code> and the interactive sign-in do not go together.</strong> Exchange Online writes an unsigned temporary module when it
+connects, and the policy refuses it. Under <code>AllSigned</code> use the certificate sign-in
+(<a href="#annex-c-certificate-sign-in-application">annex C</a>) with <code>Exo.UseSubprocess = $true</code>: the Exchange Online part then runs in a
+child process started for that purpose (see <code>Exo.ChildStart</code>).</li>
 <li>The child's <strong>standard input is closed at once</strong>, so a prompt receives an empty answer (end of file) instead of waiting
 for a keyboard, and the engine's own checks then refuse; this replaces <code>-NonInteractive</code>, which would also forbid
 the sign-in. AD-only children (phase <code>AD</code>, Finalize, the OU list) never sign in to the cloud and have no console
@@ -3694,7 +3705,7 @@ $app                                               # -&gt; Cloud.AppId
 </table></div>
 <p>No defect was found in the backup, receipt and proof engine; its logic is unchanged in 2.0.0 and covered by the gate.</p>
 </div></section>
-<footer>PRA Remote Mailbox 3.3.0 · Nicolas Fabert · generated 2026-11-27 12:06 from PraRemoteMailbox-Guide.md</footer></main>
+<footer>PRA Remote Mailbox 3.3.0 · Nicolas Fabert · generated 2026-11-30 22:46 from PraRemoteMailbox-Guide.md</footer></main>
 <button type="button" id="to-top" title="Back to top"><svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 14 6-6 6 6"/></svg></button>
 <dialog id="zoom"></dialog>
 <script>
