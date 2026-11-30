@@ -169,6 +169,16 @@ function New-GateNativeDescriptor {
         $orphanType=if ($Mailbox) { [guid]'90000000-0000-0000-0000-000000009999' } else { $sendAs }
         [void]$descriptor.AddAccessRule((New-Object DirectoryServices.ActiveDirectoryAccessRule($orphan,$orphanRights,[Security.AccessControl.AccessControlType]::Allow,$orphanType)))
     }
+    if ($global:PraGateAd.ContainsKey('InheritedSendAsSids') -and -not $Mailbox) {
+        # Allow entries of SendAs that the object has only by inheritance (the entry carries the inherited flag).
+        $raw=New-Object Security.AccessControl.RawSecurityDescriptor($descriptor.GetSecurityDescriptorBinaryForm(),0)
+        foreach ($inheritedSid in @($global:PraGateAd.InheritedSendAsSids)) {
+            $ace=New-Object Security.AccessControl.ObjectAce([Security.AccessControl.AceFlags]::Inherited,[Security.AccessControl.AceQualifier]::AccessAllowed,0x100,(New-Object Security.Principal.SecurityIdentifier([string]$inheritedSid)),[Security.AccessControl.ObjectAceFlags]::ObjectAceTypePresent,$sendAs,[guid]::Empty,$false,$null)
+            $raw.DiscretionaryAcl.InsertAce($raw.DiscretionaryAcl.Count,$ace)
+        }
+        $rawBytes=New-Object byte[] $raw.BinaryLength; $raw.GetBinaryForm($rawBytes,0)
+        $descriptor.SetSecurityDescriptorBinaryForm($rawBytes)
+    }
     return $descriptor
 }
 function Copy-GateUser {
@@ -16866,6 +16876,7 @@ Describe 'Release 3.3.0 - hostile directory text: the log and the console replac
     BeforeAll { Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global }
     It 'neutralises a leading = + - @ TAB or CR in a CSV cell, also after leading spaces; a control or bidirectional character in front is still written as it is' {
         foreach ($text in @('=cmd', '+1', '-1', '@sum', "`t=cmd", "`r=cmd", ' =cmd', '  +1', " `t=cmd", "$([char]0xA0)-1")) { (ConvertTo-PraCsvCell $text) | Should -BeExactly ("'" + $text) }
+        foreach ($text in @('plain', 'a =b')) { (ConvertTo-PraCsvCell $text) | Should -BeExactly $text }
         foreach ($text in @("$([char]0x202E)=cmd", "$([char]27)[31m=cmd", 'plain', 'a =b')) { (ConvertTo-PraCsvCell $text) | Should -BeExactly $text }
         $row = [pscustomobject]@{ DisplayName = ' =HYPERLINK("x")'; Mail = '=1+1'; Count = 3; Ok = $true }
         $safe = InModuleScope PRA.Common -Parameters @{ Row = $row } { param($Row) ConvertTo-PraCsvRow $Row }
@@ -23279,5 +23290,56 @@ Export-ModuleMember -Function Get-ADDomain
         $text | Should -Match 'Read-PraDomainIdentity -Context \$context -Server \(\[string\]\$context\.Server\) \}\r?\n\s+Write-PraBatchOrigin -Source \$context\.Source -IdentityOnly'
         $directory = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'module\PRA.Directory.psm1'))
         $directory | Should -Match 'Read-PraDomainIdentity -Context \$Context -Server \$server'
+    }
+}
+
+Describe 'Release 3.3.1 - the plan says how many SendAs holders come only from inheritance and are not reproduced, once, and never blocks (production Directory module, synthetic AD)' -Tag 'Release331' {
+    BeforeEach {
+        $global:PraGate.Runtime = New-GateRuntime -Name 'inherited-331' -Shared13
+        $env:PRA_GATE_STATE = $global:PraGate.Runtime.StatePath
+        $env:PSModulePath = $global:PraGate.Runtime.Modules + ';' + (Join-Path $PSHOME 'Modules')
+        Import-Module ActiveDirectory -Force -Global
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Directory.psm1') -Force -Global
+        $global:PraGate.Context = New-GateContext $global:PraGate.Runtime
+        $global:PraGate.Context.LogFile = Join-Path $global:PraGate.Runtime.Root 'logs\inherited-331.log'
+        # Two accounts that the groups of the fixture do not hold: only an inherited entry can grant them SendAs.
+        $global:PraGateAd.OtherPrincipals = @(1..2 | ForEach-Object { [pscustomobject]@{ DistinguishedName = ('CN=Inherited' + $_ + ',OU=Tests,DC=gate,DC=invalid'); SamAccountName = ('inherited' + $_); UserPrincipalName = ('inherited' + $_ + '@gate.invalid'); objectClass = 'user'; objectSid = ('S-1-5-21-100-200-300-360' + $_) } })
+    }
+    AfterEach { $global:PraGateAd.Remove('InheritedSendAsSids'); $global:PraGateAd.Remove('OtherPrincipals') }
+    It 'counts the holders that only an inherited SendAs entry grants, names the count and the place of the list, and reproduces nothing of them' {
+        $context = $global:PraGate.Context
+        $base = New-PraPlan $context 'user1' 'Convert'
+        $baseSendAs = @($base.Record.SharedPermissions.SendAs)
+        $baseSendAs | Should -Not -Contain 'inherited1@gate.invalid' -Because 'the holder that only inheritance grants is not an explicit one'
+        @($context['_PraInheritedSendAs'].Keys).Count | Should -Be 0
+        $base.Row.Warnings | Should -Not -Match 'inheritance'
+        $global:PraGateAd.InheritedSendAsSids = @('S-1-5-21-100-200-300-3601', 'S-1-5-21-100-200-300-3001', 'S-1-5-21-100-200-300-3008')
+        $plan = New-PraPlan $context 'user1' 'Convert'
+        @($plan.Record.SharedPermissions.SendAs) | Should -BeExactly $baseSendAs -Because 'an inherited entry is never reproduced'
+        @($context['_PraInheritedSendAs'][[string]$plan.Record.ObjectGuid]) | Should -BeExactly @('inherited1@gate.invalid') -Because 'trustee1 holds an explicit entry too, and trustee8 is an account that the configuration never reproduces'
+        $plan.Row.Warnings | Should -Match 'SendAs holders that come only from inheritance, not reproduced: 1 \(the list is in the log\)'
+        & (Get-Module PRA.Directory) { param($c, $p) Write-PraAdDelta -Context $c -Plan $p } $context $plan
+        $warning = @($context.WarningList | Where-Object { $_.Message -match 'SendAs holder' })
+        $warning.Count | Should -Be 1
+        $warning[0].Message | Should -BeExactly 'user1: 1 SendAs holder comes only from inheritance on premises and is not reproduced in Exchange Online (only the entries of the object itself are). The list is in the log, on the line PERMISSIONS INHERITED SENDAS of this object. Grant SendAs in Exchange Online after the conversion to the ones that must keep it.'
+        $context.Issues.Count | Should -Be 0 -Because 'it is a warning, never an error'
+        [IO.File]::ReadAllText($context.LogFile) | Should -Match '\[DETAIL\] PERMISSIONS INHERITED SENDAS \| user1 \| \(1\) \| inherited1@gate\.invalid'
+    }
+    It 'says holders in the plural, and does not count the accounts that are never reproduced (Domain Admins, SYSTEM)' {
+        $context = $global:PraGate.Context
+        $global:PraGateAd.InheritedSendAsSids = @('S-1-5-21-100-200-300-3601', 'S-1-5-21-100-200-300-3602', 'S-1-5-21-100-200-300-512', 'S-1-5-18', 'S-1-5-21-100-200-300-3008')
+        $plan = New-PraPlan $context 'user1' 'Convert'
+        @($context['_PraInheritedSendAs'][[string]$plan.Record.ObjectGuid]) | Should -BeExactly @('inherited1@gate.invalid', 'inherited2@gate.invalid')
+        & (Get-Module PRA.Directory) { param($c, $p) Write-PraAdDelta -Context $c -Plan $p } $context $plan
+        @($context.WarningList | Where-Object { $_.Message -match '^user1: 2 SendAs holders come only from inheritance on premises and are not reproduced in Exchange Online' }).Count | Should -Be 1
+        [IO.File]::ReadAllText($context.LogFile) | Should -Match 'PERMISSIONS INHERITED SENDAS \| user1 \| \(2\) \| inherited1@gate\.invalid, inherited2@gate\.invalid'
+    }
+    It 'has no such warning for a mailbox without an inherited SendAs holder, and the wording is the same for any count' -ForEach @(@{ Count = 1; Expect = 'user1: 1 SendAs holder comes only from inheritance on premises and is not reproduced' }, @{ Count = 3; Expect = 'user1: 3 SendAs holders come only from inheritance on premises and are not reproduced' }) {
+        $text = & (Get-Module PRA.Directory) { param($n, $c) Get-PraInheritedSendAsWarning -Name $n -Count $c } 'user1' $Count
+        $text | Should -BeLike ($Expect + '*')
+        $context = $global:PraGate.Context
+        $plan = New-PraPlan $context 'user1' 'Convert'
+        & (Get-Module PRA.Directory) { param($c, $p) Write-PraAdDelta -Context $c -Plan $p } $context $plan
+        @($context.WarningList | Where-Object { $_.Message -match 'come.? only from inheritance' }).Count | Should -Be 0
     }
 }
