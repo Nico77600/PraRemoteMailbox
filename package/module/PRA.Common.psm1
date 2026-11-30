@@ -376,7 +376,29 @@ function Compare-PraX500Address {
 
 # Minimum versions of the cloud modules. The Microsoft Graph modules are used in ONE version for all of them (two versions of the same module cannot share a session).
 $script:PraMinGraphVersion = '2.41.1'
+# Files of a Microsoft module that Microsoft publishes unsigned, pinned by SHA-256 for the versions that were checked. Key: module name, version and path inside the module folder.
+$script:PraPinnedModuleFileHash = @{
+    'microsoft.graph.authentication|2.41.1|dependencies\core\microsoft.graph.authentication.loader.dll' = '0A76238CDB6A063C6005ED3E0C608031ADE9D609DC6527D056E5540C4057888E'
+}
 $script:PraMinExoVersion = '3.10.1'
+
+function Get-PraPinnedModuleFileHash {
+    <# The SHA-256 that is pinned for a file of a module that Microsoft publishes unsigned, or '' when none is pinned for this version of the module. #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string]$Module, [Parameter(Mandatory)][string]$Version, [Parameter(Mandatory)][string]$Relative)
+    $key = (($Module + '|' + $Version + '|' + $Relative)).ToLowerInvariant()
+    if ($script:PraPinnedModuleFileHash.ContainsKey($key)) { return [string]$script:PraPinnedModuleFileHash[$key] }
+    return ''
+}
+
+function Get-PraPinnedModuleVersion {
+    <# The versions of a module for which a file that Microsoft publishes unsigned is pinned. #>
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param([Parameter(Mandatory)][string]$Module)
+    return [string[]]@($script:PraPinnedModuleFileHash.Keys | Where-Object { $_.StartsWith(($Module.ToLowerInvariant() + '|'), [StringComparison]::Ordinal) } | ForEach-Object { $_.Split('|')[1] } | Sort-Object -Unique)
+}
 
 function Get-PraCloudModuleReport {
     <#
@@ -1458,7 +1480,7 @@ function Get-PraDefaultConfiguration {
         Storage = @{ BackupFolder='.\Backups'; ForbiddenBackupRoots=@(); Protect='Off'; CertificateThumbprint=''; KeyFile='' }
         Logging = @{ Folder='.\logs'; WindowsEvents='Auto'; JournalChain=$false; RequireJournalChain=$false; TimestampOffset=$false }
         Report = @{ Enabled=$true; Folder='.\reports' }
-        Security = @{ RequireProtectedFolders=$false; AcceptedWriterSids=@() }
+        Security = @{ RequireProtectedFolders=$false; AcceptedWriterSids=@(); AcceptedModuleFileHashes=@() }
         Transfer = @{ RequireLocalOriginal=$false; RequireConfigMatch=$false; RequireSameDomain=$false; Authenticate=$false; RequireAuthentication=$false; KeyFile='' }
         Console = @{ NetworkProbes='Auto' }
         Cleanup = @{ OlderThanDays=90 }
@@ -1628,6 +1650,10 @@ function Import-PraConfiguration {
     $config.Security.AcceptedWriterSids = [string[]]@(foreach ($acceptedSid in @($config.Security.AcceptedWriterSids)) {
             if ($acceptedSid -isnot [string] -or $acceptedSid.Trim() -notmatch '^S-1-[0-9]{1,3}(-[0-9]{1,10})+\z') { throw 'Configuration: Security.AcceptedWriterSids must be a list of SIDs such as S-1-5-32-549 (a group name is not accepted: it would depend on the language of Windows).' }
             $acceptedSid.Trim().ToUpperInvariant()
+        })
+    $config.Security.AcceptedModuleFileHashes = [string[]]@(foreach ($acceptedHash in @($config.Security.AcceptedModuleFileHashes)) {
+            if ($acceptedHash -isnot [string] -or $acceptedHash.Trim() -notmatch '^[0-9A-Fa-f]{64}\z') { throw 'Configuration: Security.AcceptedModuleFileHashes must be a list of SHA-256 values (64 hexadecimal characters).' }
+            $acceptedHash.Trim().ToUpperInvariant()
         })
     $config['_ShapeWarnings'] = [string[]]@(Get-PraConfigurationShapeWarning -Config $config)
 
@@ -6955,7 +6981,7 @@ function Write-PraCertificateWarning {
 #endregion
 #endregion
 
-Export-ModuleMember -Function Register-PraObjectName, Get-PraList, ConvertTo-PraImmutableId, Get-PraSourceAnchor, Register-PraObjectBackup, Save-PraPhaseData, Copy-PraPhaseData, Copy-PraPhaseFile, Read-PraPhaseData, New-PraPhaseRecord, Get-PraGlobalModel, Write-PraGlobalReport, Write-PraGlobalReportHtml, Write-PraGlobalReportCsv, Write-PraGlobalEventsCsv, Write-PraGlobalIssuesCsv, Get-PraGlobalJourney, Test-PraBatchSideFile, Write-PraRetentionProof, Get-PraRetentionProof, Test-PraRetentionCheckRecord, Test-PraCloudMailboxKept, Get-PraBatchApplyState, Get-PraConvertCloudDone, Test-PraGlobalReportWanted, Limit-PraText, Get-PraEventObjectName, Test-PraOrdinalEqual, Test-PraOrdinalIgnoreCaseEqual, Test-PraOrdinalIn, Test-PraOrdinalIgnoreCaseIn, Get-PraOrdinalSorted, Get-PraOrdinalUnique, New-PraRecordIndex, Get-PraRecordIndex, Find-PraRecord, Compare-PraX500Address, ConvertFrom-PraJson, Get-PraNativeProcessApi, Write-PraConsoleNotice, Read-PraCsvText, Get-PraToolVersion, Get-PraCloudModuleReport, New-PraPrivateDirectorySecurity, Initialize-PraPrivateFolder, ConvertTo-PraCsvCell, Get-PraValue, Format-PraDuration, Add-PraIssue, Write-PraLog, Write-PraItem, Write-PraBanner, Write-PraStep,
+Export-ModuleMember -Function Register-PraObjectName, Get-PraList, ConvertTo-PraImmutableId, Get-PraSourceAnchor, Register-PraObjectBackup, Save-PraPhaseData, Copy-PraPhaseData, Copy-PraPhaseFile, Read-PraPhaseData, New-PraPhaseRecord, Get-PraGlobalModel, Write-PraGlobalReport, Write-PraGlobalReportHtml, Write-PraGlobalReportCsv, Write-PraGlobalEventsCsv, Write-PraGlobalIssuesCsv, Get-PraGlobalJourney, Test-PraBatchSideFile, Write-PraRetentionProof, Get-PraRetentionProof, Test-PraRetentionCheckRecord, Test-PraCloudMailboxKept, Get-PraBatchApplyState, Get-PraConvertCloudDone, Test-PraGlobalReportWanted, Limit-PraText, Get-PraEventObjectName, Test-PraOrdinalEqual, Test-PraOrdinalIgnoreCaseEqual, Test-PraOrdinalIn, Test-PraOrdinalIgnoreCaseIn, Get-PraOrdinalSorted, Get-PraOrdinalUnique, New-PraRecordIndex, Get-PraRecordIndex, Find-PraRecord, Compare-PraX500Address, ConvertFrom-PraJson, Get-PraNativeProcessApi, Get-PraPinnedModuleFileHash, Get-PraPinnedModuleVersion, Write-PraConsoleNotice, Read-PraCsvText, Get-PraToolVersion, Get-PraCloudModuleReport, New-PraPrivateDirectorySecurity, Initialize-PraPrivateFolder, ConvertTo-PraCsvCell, Get-PraValue, Format-PraDuration, Add-PraIssue, Write-PraLog, Write-PraItem, Write-PraBanner, Write-PraStep,
     Write-PraSummary, Write-PraHost, Resolve-PraPath, Import-PraConfiguration, Test-PraScopeConfiguration, Initialize-PraAudit, Get-PraOutcome, Complete-PraRun, Write-PraEvent, Get-PraWin32ErrorText, Test-PraOwnEntryProcess, Get-PraTargetOverride, Read-PraTargetCsv, Write-PraProgress, Get-PraTransferPackageName, Get-PraTransferPackage, Import-PraTransferPackage, New-PraTransferPackage, New-PraEffectiveConfiguration, Get-PraConfigurationDifference, Get-PraPhysicalPath, Write-PraRuntimeReport, Write-PraRunWarning, Add-PraOverride, Initialize-PraWindowsEvent, Write-PraApplyStarted, Get-PraFolderExposure, Write-PraFolderExposure, Format-PraExposureRefusal, Initialize-PraInboxFolder, Write-PraRunSetting, Write-PraCertificateWarning, Format-PraFingerprint, Test-PraFingerprintMatch, Test-PraPackageOrigin, Get-PraRunIdentity, Get-PraIdentityDifference, New-PraAuthKeyFile, Write-PraAuthSidecar, Test-PraAuthSidecar, Test-PraAuthPassphraseEqual, Get-PraAuthVerdict, Get-PraKeyFileExposure, Get-PraVerifiedMarkerPath, Write-PraVerifiedMarker, Test-PraVerifiedMarker, Get-PraFinalizeOriginalComparison, Get-PraOriginalFinding, ConvertTo-PraSafeText, New-PraProtection, Enable-PraProtection, Disable-PraProtection, Get-PraProtection, Test-PraProtectionOn, Get-PraProtectionLabel, Test-PraProtectionKey, Write-PraProtectedFile, Test-PraProtectedFile, Open-PraContentStream, Read-PraFileText, Read-PraFileHead, Get-PraCleanupCandidate, Invoke-PraCleanup, Format-PraCleanupSize, Get-PraImportSelection, Get-PraImportOwnFolder, Get-PraImportMarkerPath, New-PraImportUndo, Register-PraImportMarker, Undo-PraImport, Test-PraCertificateSignIn
 
 # SIG # Begin signature block

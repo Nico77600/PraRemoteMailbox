@@ -1355,9 +1355,10 @@ function Get-PraFileSignatureFact {
 }
 
 function Test-PraModuleSignature {
-    <# Checks the files of a module folder (ExchangeOnlineManagement, Microsoft.Graph.Authentication, Microsoft.Graph.Users) that PowerShell 7 runs or loads: every script and data file (.psd1, .psm1, .ps1, .ps1xml) and every .dll outside the reference assemblies (a folder named ref), the .NET Framework copies (a folder named netFramework, or Dependencies\Desktop) that only Windows PowerShell loads. Each must have a Valid signature whose certificate chain ends at a Microsoft root certificate (the thumbprints of the Microsoft root certificate authorities of 2010 and 2011, the ECC roots of 2017 and 2018 and the identity verification root of 2020). Two files are accepted on another ground, each by its name and in its place: Newtonsoft.Json.dll signed by the .NET Foundation (the name of its certificate is read as data), and Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll, which Microsoft publishes unsigned and which must then be the managed assembly of that name. Returns Ok, Checked (the number of files) and Problems (the first ones, 'relative path: status'). #>
+    <# Checks the files of a module folder (ExchangeOnlineManagement, Microsoft.Graph.Authentication, Microsoft.Graph.Users) that PowerShell 7 runs or loads: every script and data file (.psd1, .psm1, .ps1, .ps1xml) and every .dll outside the reference assemblies (a folder named ref), the .NET Framework copies (a folder named netFramework, or Dependencies\Desktop) that only Windows PowerShell loads. Each must have a Valid signature whose certificate chain ends at a Microsoft root certificate (the thumbprints of the Microsoft root certificate authorities of 2010 and 2011, the ECC roots of 2017 and 2018 and the identity verification root of 2020). Two files are accepted on another ground, each by its name and in its place: Newtonsoft.Json.dll signed by the .NET Foundation (the name of its certificate is read as data), and Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll, which Microsoft publishes unsigned and whose SHA-256 must be the one pinned for the version of the module (Get-PraPinnedModuleFileHash) or one listed in Security.AcceptedModuleFileHashes (-AcceptedHash). The answer also lists such files that were refused (UnknownFiles: Relative, Sha256). Returns Ok, Checked (the number of files) and Problems (the first ones, 'relative path: status'). #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$ModuleBase)
+    param([Parameter(Mandatory)][string]$ModuleBase, [string]$Module = '', [string]$Version = '', [string[]]$AcceptedHash = @())
+    $unknown = New-Object 'Collections.Generic.List[object]'
     $roots = @('3B1EFD3A66EA28B16697394703A72CA340A05BD5', '8F43288AD272F3103B6FB1428485EA3014C0BCFE', '999A64C37FF47D9FAB95F14769891460EEC4C3C5', '06F1AA330B927B753A40E68CDF22E34BCBEF3352', 'F40042E2E5F7E8EF8189FED15519AECE42C3BFA2')
     $problems = New-Object 'Collections.Generic.List[string]'
     $checked = 0
@@ -1382,11 +1383,16 @@ function Test-PraModuleSignature {
         $trusted = (Test-PraOrdinalEqual ([string]$fact.Status) 'Valid') -and (Test-PraOrdinalIn ([string]$fact.Root) $roots -IgnoreCase)
         if (-not $trusted -and (Test-PraOrdinalEqual ([string]$fact.Status) 'Valid') -and (Test-PraOrdinalIgnoreCaseEqual ([IO.Path]::GetFileName($file)) 'Newtonsoft.Json.dll') -and (Test-PraOrdinalEqual ([string]$fact.Signer) 'Json.NET (.NET Foundation)')) { $trusted = $true }
         if (-not $trusted -and (Test-PraOrdinalEqual ([string]$fact.Status) 'NotSigned') -and (Test-PraOrdinalIgnoreCaseEqual $relative 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll')) {
-            try { $trusted = (Test-PraOrdinalEqual ([Reflection.AssemblyName]::GetAssemblyName($file).Name) 'Microsoft.Graph.Authentication.Loader') } catch { $trusted = $false }
+            # Published unsigned: accepted only when its SHA-256 is the one pinned for this version of the module, or one that the operator accepted.
+            $hash = ''
+            try { $hash = [string](Get-FileHash -LiteralPath $file -Algorithm SHA256 -ErrorAction Stop).Hash } catch { $hash = '' }
+            $pinned = if ($Module -and $Version) { Get-PraPinnedModuleFileHash -Module $Module -Version $Version -Relative $relative } else { '' }
+            if ($hash -and (($pinned -and (Test-PraOrdinalIgnoreCaseEqual $hash $pinned)) -or (Test-PraOrdinalIgnoreCaseIn $hash @($AcceptedHash)))) { $trusted = $true }
+            elseif ($hash) { $unknown.Add([pscustomobject]@{ Relative = $relative; Sha256 = $hash.ToUpperInvariant() }) }
         }
         if (-not $trusted) { $problems.Add(('{0}: {1}' -f $relative, $(if (Test-PraOrdinalEqual ([string]$fact.Status) 'Valid') { 'signed by a publisher that is not Microsoft' } else { [string]$fact.Status }))) }
     }
-    return [pscustomobject]@{ Ok = ($problems.Count -eq 0 -and $checked -gt 0); Checked = $checked; Problems = @($problems | Select-Object -First 5); ProblemCount = $problems.Count }
+    return [pscustomobject]@{ Ok = ($problems.Count -eq 0 -and $checked -gt 0); Checked = $checked; Problems = @($problems | Select-Object -First 5); ProblemCount = $problems.Count; UnknownFiles = @($unknown.ToArray()) }
 }
 
 function Get-PraModuleCandidate {
@@ -1419,11 +1425,16 @@ function Get-PraVerifiedModule {
     $module = $pick
     $key = ([string]$module.Path).ToLowerInvariant()
     if (-not $Context.ContainsKey('ModuleVerified')) { $Context['ModuleVerified'] = @{} }
-    if (-not $Context['ModuleVerified'].ContainsKey($key)) { $Context['ModuleVerified'][$key] = Test-PraModuleSignature -ModuleBase ([string]$module.ModuleBase) }
+    if (-not $Context['ModuleVerified'].ContainsKey($key)) { $Context['ModuleVerified'][$key] = Test-PraModuleSignature -ModuleBase ([string]$module.ModuleBase) -Module $Name -Version ([string]$module.Version) -AcceptedHash @(Get-PraList (Get-PraValue (Get-PraValue $Context 'Config' @{}) 'Security' @{}) 'AcceptedModuleFileHashes') }
     $check = $Context['ModuleVerified'][$key]
     if (-not $check.Ok) {
         $Context['NextSteps'] = @(('Install the module again from the PowerShell Gallery and do not edit its files: {0}, in a window opened as administrator. If the folder named in the error is a copy that you did not install (one that sits earlier in the module path than the installed copy), delete it; the folders that PowerShell searches are listed by $env:PSModulePath. Then run the same command again.' -f $install),
             'If a file of Microsoft is reported as not valid only because this computer does not trust the Microsoft root certificates, fix that first: the tool cannot judge a module that Windows does not trust.')
+        $unknownFiles = @(Get-PraList $check 'UnknownFiles')
+        if ($unknownFiles.Count) {
+            $unknownFile = $unknownFiles[0]
+            $Context['NextSteps'] = @($Context['NextSteps']) + @(('The file {0} of {1} {2} is published unsigned and its SHA-256 is {3}, which this version of the tool does not know. Either install a version of the module that the tool pins ({4} {5}), or, after you have checked that this file is the one Microsoft published, add its SHA-256 to Security.AcceptedModuleFileHashes in the configuration file.' -f $unknownFile.Relative, $Name, $module.Version, $unknownFile.Sha256, $Name, (@(Get-PraPinnedModuleVersion -Module $Name) -join ', ')))
+        }
         $Context['NextOnFailure'] = $true
         throw ('{0} {1} ({2}) is not validly signed by Microsoft: {3} problem(s) in {4} file(s), first: {5}. The tool imports only a module whose files it has checked itself, so that a copy of the same name and version placed earlier in the module path cannot run in it. Nothing was started and nothing was sent to Microsoft 365.' -f $Name, $module.Version, [string]$module.ModuleBase, $check.ProblemCount, $check.Checked, (@($check.Problems) -join '; '))
     }

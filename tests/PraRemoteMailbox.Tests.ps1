@@ -23036,10 +23036,12 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
         $context.NextSteps[0] | Should -BeLike 'Install Microsoft.Graph.Users 2.41.1 from the PowerShell Gallery (the tool never installs modules): Install-Module Microsoft.Graph.Users -RequiredVersion 2.41.1 -Force -Scope AllUsers, in a window opened as administrator, then run the same command again.'
     }
     It 'checks the files of a module folder the same way for Microsoft Graph: the copies for Windows PowerShell (Dependencies\Desktop) are not loaded, and the loader that Microsoft publishes unsigned is accepted only as the managed assembly of that name, in its place (<Name>)' -ForEach @(
-        @{ Name = 'a desktop copy that is not trusted'; Facts = @{ 'Dependencies\Desktop\System.Security.Cryptography.ProtectedData.dll' = @('Valid', 'Microsoft Corporation', 'CDD4EEAE6000AC7F40C3802C171E30148030C072') }; Loader = 'assembly'; Ok = $true; Problem = '' }
+        @{ Name = 'a desktop copy that is not trusted'; Facts = @{ 'Dependencies\Desktop\System.Security.Cryptography.ProtectedData.dll' = @('Valid', 'Microsoft Corporation', 'CDD4EEAE6000AC7F40C3802C171E30148030C072') }; Loader = 'assembly'; Ok = $true; Problem = ''; Accept = 'own' }
         @{ Name = 'a core copy of that dll with the same untrusted root'; Facts = @{ 'Dependencies\Core\System.Security.Cryptography.ProtectedData.dll' = @('Valid', 'Microsoft Corporation', 'CDD4EEAE6000AC7F40C3802C171E30148030C072') }; Loader = 'assembly'; Ok = $false; Problem = 'Dependencies\Core\System.Security.Cryptography.ProtectedData.dll: signed by a publisher that is not Microsoft' }
         @{ Name = 'a folder named Desktop that is not under Dependencies'; Facts = @{ 'Desktop\Other.dll' = @('NotSigned', '', '') }; Loader = 'assembly'; Ok = $false; Problem = 'Desktop\Other.dll: NotSigned' }
-        @{ Name = 'the unsigned loader, a managed assembly of that name'; Facts = @{}; Loader = 'assembly'; Ok = $true; Problem = '' }
+        @{ Name = 'a fresh unsigned assembly named like the loader: its SHA-256 is not pinned, so it is refused'; Facts = @{}; Loader = 'assembly'; Ok = $false; Problem = 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll: NotSigned'; Unknown = $true }
+        @{ Name = 'the same file, its SHA-256 accepted by the operator (written in lower case)'; Facts = @{}; Loader = 'assembly'; Ok = $true; Problem = ''; Accept = 'own' }
+        @{ Name = 'the same file, the SHA-256 of another file accepted'; Facts = @{}; Loader = 'assembly'; Ok = $false; Problem = 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll: NotSigned'; Accept = 'other'; Unknown = $true }
         @{ Name = 'the unsigned loader that is not a managed assembly'; Facts = @{}; Loader = 'text'; Ok = $false; Problem = 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll: NotSigned' }
         @{ Name = 'the unsigned loader, a managed assembly of another name'; Facts = @{}; Loader = 'other'; Ok = $false; Problem = 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll: NotSigned' }
         @{ Name = 'the loader with a signature that no longer matches'; Facts = @{ 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll' = @('HashMismatch', 'Microsoft Corporation', '8F43288AD272F3103B6FB1428485EA3014C0BCFE') }; Loader = 'assembly'; Ok = $false; Problem = 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll: HashMismatch' }
@@ -23062,6 +23064,7 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
         }
         $global:PraGate.G331bFacts = $Facts
         $global:PraGate.G331bBase = $base
+        $global:PraGate.G331bAccept = $(if ($null -ne (Get-Variable -Name Accept -ErrorAction SilentlyContinue)) { $Accept } else { '' })
         $result = InModuleScope PRA.Cloud {
             Mock Get-PraFileSignatureFact {
                 $relative = $Path.Substring($global:PraGate.G331bBase.Length).TrimStart('\')
@@ -23069,11 +23072,75 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
                 if ($null -eq $fact) { $fact = if ($relative -ceq 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll') { @('NotSigned', '', '') } else { @('Valid', 'Microsoft Corporation', '8F43288AD272F3103B6FB1428485EA3014C0BCFE') } }
                 [pscustomobject]@{ Status = $fact[0]; Signer = $fact[1]; Root = $fact[2] }
             }
-            Test-PraModuleSignature -ModuleBase $global:PraGate.G331bBase
+            $accepted = @(switch ($global:PraGate.G331bAccept) { 'own' { (Get-FileHash -LiteralPath (Join-Path $global:PraGate.G331bBase 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll')).Hash.ToLowerInvariant() } 'other' { ('ab' * 32) } })
+            Test-PraModuleSignature -ModuleBase $global:PraGate.G331bBase -Module 'Microsoft.Graph.Authentication' -Version '2.41.1' -AcceptedHash $accepted
         }
         $result.Ok | Should -Be $Ok -Because (@($result.Problems) -join '; ')
         if ($Problem) { @($result.Problems) | Should -Contain $Problem }
+        if ($null -ne (Get-Variable -Name Unknown -ErrorAction SilentlyContinue)) {
+            @($result.UnknownFiles).Count | Should -Be 1
+            @($result.UnknownFiles)[0].Relative | Should -BeExactly 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll'
+            @($result.UnknownFiles)[0].Sha256 | Should -BeExactly (Get-FileHash -LiteralPath (Join-Path $global:PraGate.G331bBase 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll')).Hash
+        }
+        $global:PraGate.Remove('G331bBase'); $global:PraGate.Remove('G331bAccept')
+    }
+    It 'pins the SHA-256 of the unsigned loader per version of Microsoft.Graph.Authentication, in one place, and knows no other pin' {
+        Get-PraPinnedModuleFileHash -Module 'Microsoft.Graph.Authentication' -Version '2.41.1' -Relative 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll' | Should -BeExactly '0A76238CDB6A063C6005ED3E0C608031ADE9D609DC6527D056E5540C4057888E'
+        Get-PraPinnedModuleFileHash -Module 'MICROSOFT.GRAPH.AUTHENTICATION' -Version '2.41.1' -Relative 'dependencies\core\microsoft.graph.authentication.loader.dll' | Should -BeExactly '0A76238CDB6A063C6005ED3E0C608031ADE9D609DC6527D056E5540C4057888E'
+        Get-PraPinnedModuleFileHash -Module 'Microsoft.Graph.Authentication' -Version '2.99.0' -Relative 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll' | Should -BeExactly ''
+        Get-PraPinnedModuleFileHash -Module 'Microsoft.Graph.Users' -Version '2.41.1' -Relative 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll' | Should -BeExactly ''
+        @(Get-PraPinnedModuleVersion -Module 'Microsoft.Graph.Authentication') | Should -BeExactly @('2.41.1')
+    }
+    It 'accepts the real unsigned loader of the pinned version, and refuses the same file under a version that has no pin, with its SHA-256 in the answer (real Microsoft.Graph.Authentication 2.41.1 when it is installed)' {
+        $real = Get-Module -ListAvailable -Name 'Microsoft.Graph.Authentication' -SkipEditionCheck | Where-Object { [string]$_.Version -eq '2.41.1' } | Select-Object -First 1
+        $source = if ($real) { Join-Path $real.ModuleBase 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll' } else { '' }
+        if (-not $source -or -not (Test-Path -LiteralPath $source) -or (Get-FileHash -LiteralPath $source).Hash -cne '0A76238CDB6A063C6005ED3E0C608031ADE9D609DC6527D056E5540C4057888E') { Set-ItResult -Skipped -Because 'the pinned Microsoft.Graph.Authentication 2.41.1 is not installed on this computer'; return }
+        $base = Join-Path $global:PraGate.G331bTree ('real-loader-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $null = New-Item -ItemType Directory -Path (Join-Path $base 'Dependencies\Core') -Force
+        Copy-Item -LiteralPath $source -Destination (Join-Path $base 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll')
+        $global:PraGate.G331bBase = $base
+        $answer = InModuleScope PRA.Cloud {
+            Mock Get-PraFileSignatureFact { [pscustomobject]@{ Status = 'NotSigned'; Signer = ''; Root = '' } }
+            [pscustomobject]@{
+                Pinned = (Test-PraModuleSignature -ModuleBase $global:PraGate.G331bBase -Module 'Microsoft.Graph.Authentication' -Version '2.41.1')
+                Other = (Test-PraModuleSignature -ModuleBase $global:PraGate.G331bBase -Module 'Microsoft.Graph.Authentication' -Version '2.99.0')
+            }
+        }
         $global:PraGate.Remove('G331bBase')
+        $answer.Pinned.Ok | Should -BeTrue
+        $answer.Other.Ok | Should -BeFalse
+        @($answer.Other.UnknownFiles)[0].Sha256 | Should -BeExactly '0A76238CDB6A063C6005ED3E0C608031ADE9D609DC6527D056E5540C4057888E'
+    }
+    It 'refuses an unknown unsigned file before any cloud call with the file, its SHA-256 and both ways out in the Next steps, and accepts it once the operator lists its SHA-256 in Security.AcceptedModuleFileHashes' {
+        $base = Join-Path $global:PraGate.G331bTree ('graph-next-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $null = New-Item -ItemType Directory -Path (Join-Path $base 'Dependencies\Core') -Force
+        [IO.File]::WriteAllText((Join-Path $base 'Microsoft.Graph.Authentication.psd1'), 'x')
+        [IO.File]::WriteAllText((Join-Path $base 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll'), 'a newer loader')
+        $hash = (Get-FileHash -LiteralPath (Join-Path $base 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll')).Hash
+        $global:PraGate.G331bHash = $hash
+        $global:PraGate.G331bBase = $base
+        $outcome = InModuleScope PRA.Cloud {
+            Mock Get-PraModuleCandidate { [pscustomobject]@{ Name = 'Microsoft.Graph.Authentication'; Version = [version]'2.50.0'; Path = (Join-Path $global:PraGate.G331bBase 'Microsoft.Graph.Authentication.psd1'); ModuleBase = $global:PraGate.G331bBase } }
+            Mock Get-PraFileSignatureFact { if ($Path -like '*Loader.dll') { [pscustomobject]@{ Status = 'NotSigned'; Signer = ''; Root = '' } } else { [pscustomobject]@{ Status = 'Valid'; Signer = 'Microsoft Corporation'; Root = '8F43288AD272F3103B6FB1428485EA3014C0BCFE' } } }
+            $refused = @{ Config = @{ Security = @{ AcceptedModuleFileHashes = @() } } }
+            $message = try { $null = Get-PraVerifiedModule -Context $refused -Name 'Microsoft.Graph.Authentication' -RequiredVersion ([version]'2.50.0'); '' } catch { $_.Exception.Message }
+            $listed = @{ Config = @{ Security = @{ AcceptedModuleFileHashes = @($global:PraGate.G331bHash.ToLowerInvariant()) } } }
+            [pscustomobject]@{ Message = $message; Context = $refused; Accepted = (Get-PraVerifiedModule -Context $listed -Name 'Microsoft.Graph.Authentication' -RequiredVersion ([version]'2.50.0')) }
+        }
+        $global:PraGate.Remove('G331bBase')
+        $outcome.Message | Should -BeLike '*Microsoft.Graph.Authentication 2.50.0*is not validly signed by Microsoft*Loader.dll: NotSigned*'
+        @($outcome.Context.NextSteps).Count | Should -Be 3
+        $outcome.Context.NextSteps[2] | Should -BeLike ('The file Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll of Microsoft.Graph.Authentication 2.50.0 is published unsigned and its SHA-256 is ' + $hash + '*install a version of the module that the tool pins (Microsoft.Graph.Authentication 2.41.1)*Security.AcceptedModuleFileHashes*')
+        $outcome.Accepted.Version | Should -BeExactly '2.50.0'
+    }
+    It 'reads Security.AcceptedModuleFileHashes as SHA-256 values in any letter case, empty by default and in the shipped file, and refuses anything else' {
+        (Get-Content -LiteralPath (Join-Path $global:PraGate.Package 'config\PraRemoteMailbox.config.psd1') -Raw) | Should -Match 'AcceptedModuleFileHashes\s*=\s*@\(\)'
+        $write = { param($value) $path = Join-Path $global:PraGate.G331bTree ('hashes-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.psd1'); [IO.File]::WriteAllText($path, ('@{ Scope = @{ Mode = ''Auto'' }; Licensing = @{ Enabled = $false }; Security = @{ AcceptedModuleFileHashes = ' + $value + ' } }'), (New-Object Text.UTF8Encoding($true))); $path }
+        $good = ('ab' * 32)
+        $config = Import-PraConfiguration -Path (& $write "@('$($good.ToUpperInvariant())', '  $good  ')") -Root $global:PraGate.Package
+        @($config.Security.AcceptedModuleFileHashes) | Should -BeExactly @($good.ToUpperInvariant(), $good.ToUpperInvariant())
+        @((Import-PraConfiguration -Path (& $write '@()') -Root $global:PraGate.Package).Security.AcceptedModuleFileHashes).Count | Should -Be 0
+        { Import-PraConfiguration -Path (& $write "@('not a hash')") -Root $global:PraGate.Package } | Should -Throw '*Security.AcceptedModuleFileHashes must be a list of SHA-256 values*'
     }
     It 'imports a checked module by its full manifest path and refuses to go on when the module that is loaded is another copy (real module folders)' {
         $name = 'PraGateShadowCheck'

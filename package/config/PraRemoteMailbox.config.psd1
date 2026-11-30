@@ -267,10 +267,14 @@
     #                  list, backup, log or report folders are exposed; a Preview says that the Apply would stop. The folders of PowerShell and of the
     #                  modules are only warned about. The window has a checkbox for one run. OFF by default.
     #   AcceptedWriterSids : SIDs (S-1-5-...) that you accept as writers or readers, for example a group of your own administrators: they are not reported.
+    #   AcceptedModuleFileHashes : SHA-256 values (64 hexadecimal characters, any letter case) of files of the Microsoft Graph and Exchange Online modules that Microsoft
+    #                  publishes unsigned. The tool pins the one that exists today (Microsoft.Graph.Authentication.Loader.dll of Microsoft.Graph.Authentication 2.41.1);
+    #                  for a newer Graph version, install a pinned version or, after checking the file, put its SHA-256 here (the error names it). Empty by default.
     # ---------------------------------------------------------------------
     Security = @{
         RequireProtectedFolders = $false
         AcceptedWriterSids      = @()
+        AcceptedModuleFileHashes = @()
     }
 
     # ---------------------------------------------------------------------
