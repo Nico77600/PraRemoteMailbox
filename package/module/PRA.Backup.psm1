@@ -20,7 +20,7 @@
 
 .NOTES
     Author  : Nicolas Fabert
-    Version : 3.3.0 (format PraDataOnlyClixml-v1)
+    Version : 3.3.1 (format PraDataOnlyClixml-v1)
 #>
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'

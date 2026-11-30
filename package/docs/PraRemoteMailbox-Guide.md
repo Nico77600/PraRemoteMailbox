@@ -1,9 +1,9 @@
 ---
 title: PRA Remote Mailbox
 subtitle: Administrator guide
-version: 3.3.0
+version: 3.3.1
 author: Nicolas Fabert
-updated: 2026-11-27
+updated: 2026-12-01
 runtime: PowerShell 7.6 (engine and window)
 safety: Backup before every change
 ---
@@ -1821,6 +1821,8 @@ Every JSON has a `.sha256` file; a mismatch is refused. **Version 2.0.0 reads th
 **From 3.1.x to 3.2.0.** The configuration file keeps working (new optional settings: `Cloud.IdentityCheck`, `Cloud.RetryBudgetObjectSeconds`, `Cloud.RetryBudgetRunMinutes`, `Retention.CheckBeforeRecover` and `Retention.ProofMaxAgeHours`). **A Recover now checks retention first** and stops when it is not covered: see the Retention section for `-AcceptRetentionRisk` and the retention proof of a two-server setup. **3.2.0 reads Microsoft Graph for every object**, shared mailboxes and runs without a licence check included, to confirm the account of the object and of each trustee: the permission `User.Read.All` (delegated, with the consent of the signing-in administrator; or application, with admin consent) must therefore be in place for every run of the cloud part, not only for the licence checks. A refusal by Graph (403, insufficient privileges) stops the object with a message that names the permission. The alternative is `Cloud.IdentityCheck = 'Off'`, which finds the accounts by UPN only and reads nothing for this purpose (a tenant whose source anchor is neither the `objectGUID` nor `ms-DS-ConsistencyGuid` needs it). Batches and backups of 3.1.x are read as before.
 
 **From 3.2.x to 3.3.0.** **PowerShell 7.6 is required**: Windows PowerShell 5.1 and PowerShell 7.5 are refused before any code runs, so install PowerShell 7.6 LTS ([chapter 4](#versions)) before you replace the package folder. Nothing else is imposed: the backups, the proofs, the packages and the configuration files of 3.2.x and of every older version are read as before, and every new setting is optional (a configuration without them behaves as 3.2.0, a new check warns first, and a refusal exists only behind a setting that you switch on). The new settings are `Transfer.*`, `Storage.Protect`, `Storage.CertificateThumbprint`, `Storage.KeyFile`, `Security.*`, `Cleanup.OlderThanDays`, `Logging.WindowsEvents`, `Logging.JournalChain`, `Logging.RequireJournalChain`, `Logging.TimestampOffset`, `Retention.RequireLiveCheck`, `Exo.ChildStart` and `Console.NetworkProbes` ([chapter 6](#6-configuration)). What you will notice: the log header lists the versions and paths in use; an Apply run as administrator registers the Windows event source (`Logging.WindowsEvents = 'Off'` prevents it); a warning names a folder that other accounts can write or read, with the command that closes it; the Preview of the AD part warns of the objects that Active Directory is likely to refuse; `-Action Cleanup` is new; and the HTML reports carry a Content-Security-Policy.
+
+**From 3.3.0 to 3.3.1.** Replace the package folder; no setting is new or changed. Each run now spends a few seconds checking the files of the Microsoft modules before it imports them.
 
 **From 1.3.6**: keep the old `Backups` folders; copy the values of `DRP-Config.psd1` into the new file (same sections; `ADConnect` → `EntraConnect`; `BackupFolder/LogFolder/ReportFolder` → `Storage/Logging/Report`; `Safety` → `Storage.ForbiddenBackupRoots`); keep the same `Environment` to use the old batches. Command mapping: see `CHANGELOG.md` (table "Changed").
 

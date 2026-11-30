@@ -4,7 +4,7 @@
     Reads the OU list for the WPF selector on the configured writable DC. No directory writes.
 .NOTES
     Author  : Nicolas Fabert
-    Version : 3.3.0
+    Version : 3.3.1
 #>
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$ConfigPath, [Parameter(Mandatory)][string]$ResultPath, [string]$Identity = '', [string]$Group = '', [string]$PackagePath = '', [string]$Environment = '', [string]$BackupFolder = '', [switch]$Import, [switch]$RequireSameDomain, [switch]$Authenticate, [switch]$RequireAuthentication, [string]$KeyFile = '', [string]$TenantId = '', [string]$ProtectMode = '', [string]$ProtectKeyFile = '', [string]$ProtectThumbprint = '')
