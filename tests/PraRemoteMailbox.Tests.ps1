@@ -14493,7 +14493,7 @@ Describe 'Release 3.2.0 - the retention proof in the entry script: the Check on 
         Test-Path -LiteralPath $proof | Should -BeTrue
         $run = Invoke-GateProcess $runtime @{Action='Recover';Mode='Apply';Phase='AD';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=$bundles.Source}
         $run.ExitCode | Should -BeIn @(0, 2)
-        $run.Output | Should -Match 'Retention: accepted from the retention proof RetentionProof-[0-9a-f]{32}-\d{17}\.json \(1(\.\d)? hours old, written by a Check on the cloud server\): the 2 object\(s\) that carry the retention tag are covered'
+        $run.Output | Should -Match 'Retention: accepted from the retention proof RetentionProof-[0-9a-f]{32}-\d{17}\.json \(1(\.\d)? hours old, written by a Check on the cloud server\): the 2 object\(s\) that carry the retention tag are covered or have no mailbox to retain'
         @($run.Events | Where-Object Operation -eq 'RetentionGate-SyntheticBarrier').Count | Should -Be 0
         @(Get-GateWrites $runtime).Count | Should -BeGreaterThan 0
         @($run.MainResult.Issues).Count | Should -Be 0
@@ -18083,11 +18083,11 @@ Describe 'Release 3.3.0 - the entry script: what a package, a backup and a proof
             [IO.File]::WriteAllText($Runtime.StatePath, [Management.Automation.PSSerializer]::Serialize($Runtime.State, 35))
         }
         function script:New-C330Proof {
-            param($Runtime, $Bundles, [string]$Folder = '', [switch]$Tamper, [System.Collections.IDictionary]$Identity)
+            param($Runtime, $Bundles, [string]$Folder = '', [switch]$Tamper, [System.Collections.IDictionary]$Identity, [string]$Verdict = 'Covered')
             if (-not $Folder) { $Folder = Join-Path $Runtime.State.BackupFolder 'Inbox' }
             $source = Get-Content -LiteralPath $Bundles.Source -Raw | ConvertFrom-Json
             $hash = (Get-FileHash -LiteralPath $Bundles.Source -Algorithm SHA256).Hash.ToLowerInvariant()
-            $objects = @($source.Records | ForEach-Object { [pscustomobject]@{ ObjectGuid = [string]$_.ObjectGuid; Upn = [string]$_.UserPrincipalName; Verdict = 'Covered' } })
+            $objects = @($source.Records | ForEach-Object { [pscustomobject]@{ ObjectGuid = [string]$_.ObjectGuid; Upn = [string]$_.UserPrincipalName; Verdict = $Verdict } })
             $parameters = @{ Folder = $Folder; BatchId = [string]$source.BatchId; SourceBackupHash = $hash; Environment = 'SYNTHETIC_GATE'; Object = $objects }
             if ($null -ne $Identity) { $parameters['Identity'] = $Identity }
             $written = Write-PraRetentionProof @parameters
@@ -18199,6 +18199,18 @@ Describe 'Release 3.3.0 - the entry script: what a package, a backup and a proof
         $goes.ExitCode | Should -BeIn @(0, 2) -Because (Get-C330Why $goes)
         (Get-C330Flat $goes) | Should -Match 'Retention\.Tag of this configuration is extensionAttribute2'
     }
+    It 'counts the objects of the proof that have no mailbox as covered in both messages of the retention check, so that one message never says all covered next to a message that says none covered' {
+        $context = New-GateContext $runtime; $context.BackupFolder = $runtime.State.BackupFolder
+        $bundles = New-GateSourceBundles $context
+        Remove-Item -LiteralPath $runtime.EventPath -Force -ErrorAction SilentlyContinue
+        $runtime.State.Case = 'RetentionUnverified'; Set-C330Converted $runtime $bundles
+        $proof = New-C330Proof $runtime $bundles -Verdict 'NoMailbox'
+        $run = Invoke-GateProcess $runtime @{Action='Recover';Mode='Apply';Phase='AD';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=$bundles.Source}
+        $run.ExitCode | Should -BeIn @(0, 2) -Because (Get-C330Why $run)
+        (Get-C330Flat $run) | Should -Match 'the 2 object\(s\) that carry the retention tag are covered or have no mailbox to retain'
+        (Get-C330Flat $run) | Should -Match ('Retention proof used: ' + [regex]::Escape((Split-Path $proof.Path -Leaf)) + ', fingerprint ' + [regex]::Escape($proof.Fingerprint) + ', \d+(\.\d)? hours old, 2 of 2 object\(s\) covered or without a mailbox in the proof, 2 object\(s\) needed by this Recover\.')
+        (Get-C330Flat $run) | Should -Not -Match '0 of 2 object\(s\) covered'
+    }
     It 'a Recover on the AD server says what decided the retention check: the proof, its fingerprint, its age, what it covers, the route, and the three reasons to prefer a live answer' {
         $context = New-GateContext $runtime; $context.BackupFolder = $runtime.State.BackupFolder
         $bundles = New-GateSourceBundles $context
@@ -18207,7 +18219,7 @@ Describe 'Release 3.3.0 - the entry script: what a package, a backup and a proof
         $proof = New-C330Proof $runtime $bundles
         $run = Invoke-GateProcess $runtime @{Action='Recover';Mode='Apply';Phase='AD';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=$bundles.Source}
         $run.ExitCode | Should -BeIn @(0, 2) -Because (Get-C330Why $run)
-        (Get-C330Flat $run) | Should -Match ('Retention proof used: ' + [regex]::Escape((Split-Path $proof.Path -Leaf)) + ', fingerprint ' + [regex]::Escape($proof.Fingerprint) + ', \d+(\.\d)? hours old, 2 of 2 object\(s\) covered in the proof, 2 object\(s\) needed by this Recover\. Route: the proof stood in for the live answer of Exchange Online\.')
+        (Get-C330Flat $run) | Should -Match ('Retention proof used: ' + [regex]::Escape((Split-Path $proof.Path -Leaf)) + ', fingerprint ' + [regex]::Escape($proof.Fingerprint) + ', \d+(\.\d)? hours old, 2 of 2 object\(s\) covered or without a mailbox in the proof, 2 object\(s\) needed by this Recover\. Route: the proof stood in for the live answer of Exchange Online\.')
         (Get-C330Flat $run) | Should -Match 'stood in for a live answer because this configuration has no certificate sign-in \(Cloud\.AppId and Cloud\.CertificateThumbprint\)'
         (Get-C330Flat $run) | Should -Match 'stood in for a live answer because -Force was given'
         (Get-C330Flat $run) | Should -Match 'Retention\.PolicyGuid is empty, so a proof that names any retention policy is accepted'
