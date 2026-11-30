@@ -298,6 +298,12 @@ $script:PraExoWorker = {
         if ([string]::IsNullOrWhiteSpace($Upn) -or $Upn -match '[\r\n\x00]') { throw 'Empty or invalid UPN.' }
         return "UserPrincipalName -eq '$($Upn.Replace("'","''"))'"
     }
+    # The REST cmdlets of Exchange Online refuse a quote inside the value of a -Filter, doubled or not. A value that holds an apostrophe (o'brien@contoso.com) is therefore never put in a filter:
+    # the object is read through a selector or an identity, which is a parameter value and cannot change a query.
+    function HasQuote {
+        param([string]$Value)
+        return $Value.Contains("'")
+    }
     # The Exchange Online object of a confirmed account is looked up by the Entra id (its ExternalDirectoryObjectId); the UPN is the key only when no id is known.
     function Confirmed {
         param([string]$Upn)
@@ -403,7 +409,8 @@ $script:PraExoWorker = {
             $matching = @($items | Where-Object { InGuidSet (V $_ 'ExchangeGuid' '') $recorded })
             if ($matching.Count -ne 1) {
                 $tellApart = if ($recorded.Count) { ' The mailbox GUID recorded for this object does not tell them apart either.' } else { ' This object has no mailbox GUID recorded (it was not an on-premises mailbox, or the record is older), so nothing tells them apart.' }
-                throw ("Exchange Online has $($items.Count) inactive mailboxes for $Upn and nothing tells which one belongs to this object: the retention cannot be checked for it.$tellApart To list them, run: Get-EXOMailbox -InactiveMailboxOnly -Filter ""$(ExactFilter $Upn)"" -Properties ExternalDirectoryObjectId,ExchangeGuid,WhenSoftDeleted,InPlaceHolds | Format-List Name,ExternalDirectoryObjectId,ExchangeGuid,WhenSoftDeleted,InPlaceHolds. Then check by hand, in the Microsoft Purview portal, the retention of the mailbox of this object.")
+                $listing = if (HasQuote $Upn) { "Get-EXOMailbox -InactiveMailboxOnly -Properties UserPrincipalName,ExternalDirectoryObjectId,ExchangeGuid,WhenSoftDeleted,InPlaceHolds -ResultSize Unlimited | Where-Object { `$_.UserPrincipalName -eq '$($Upn.Replace("'","''"))' } | Format-List" } else { "Get-EXOMailbox -InactiveMailboxOnly -Filter ""$(ExactFilter $Upn)"" -Properties ExternalDirectoryObjectId,ExchangeGuid,WhenSoftDeleted,InPlaceHolds | Format-List" }
+                throw ("Exchange Online has $($items.Count) inactive mailboxes for $Upn and nothing tells which one belongs to this object: the retention cannot be checked for it.$tellApart To list them, run: $listing Name,ExternalDirectoryObjectId,ExchangeGuid,WhenSoftDeleted,InPlaceHolds. Then check by hand, in the Microsoft Purview portal, the retention of the mailbox of this object.")
             }
             $items = $matching
         }
@@ -429,6 +436,27 @@ $script:PraExoWorker = {
             Litigation=[bool](V -Object $m -Name 'LitigationHoldEnabled' -Default $false); RetentionHold=[bool](V -Object $m -Name 'RetentionHoldEnabled' -Default $false)
             HasAddresses=[bool]$hasAddresses; Addresses=[string[]]$addressList; IdentityByUpn=[bool]$InactiveByUpn }
     }
+    function MailboxByUpn {
+        param([string]$Upn,[string[]]$Properties)
+        if ([string]::IsNullOrWhiteSpace($Upn) -or $Upn -match '[\r\n\x00]') { throw 'Empty or invalid UPN.' }
+        try { return @(Get-EXOMailbox -UserPrincipalName $Upn -Properties $Properties -ErrorAction Stop) }
+        catch { if (MissingRecipient $_ $Upn) { return @() }; throw }
+    }
+    # The UPN selector does not narrow a read of the inactive mailboxes, so they are listed and matched here by their whole UPN, ignoring the letter case.
+    function InactiveMailboxByUpn {
+        param([string]$Upn,[string[]]$Properties)
+        if ([string]::IsNullOrWhiteSpace($Upn) -or $Upn -match '[\r\n\x00]') { throw 'Empty or invalid UPN.' }
+        $listed = @($Properties) + @('UserPrincipalName') | Where-Object { $_ } | Select-Object -Unique
+        return @(Get-EXOMailbox -InactiveMailboxOnly -Properties $listed -ResultSize Unlimited -ErrorAction Stop | Where-Object { SameIgnoreCase ([string](V $_ 'UserPrincipalName' '')) $Upn })
+    }
+    function RecipientsByName {
+        param([string]$Name)
+        if ([string]::IsNullOrWhiteSpace($Name) -or $Name -match '[\r\n\x00]') { throw 'Empty or invalid recipient name.' }
+        if (-not (HasQuote $Name)) { return @(Get-EXORecipient -Filter "Name -eq '$Name'" -Properties Guid,DistinguishedName,ExternalDirectoryObjectId -ResultSize Unlimited -ErrorAction Stop) }
+        try { $found = @(Get-EXORecipient -Identity $Name -Properties Guid,DistinguishedName,ExternalDirectoryObjectId,Name -ErrorAction Stop) }
+        catch { if (MissingRecipient $_ $Name) { return @() }; throw }
+        return @($found | Where-Object { SameIgnoreCase ([string](V $_ 'Name' '')) $Name })
+    }
     function Mailbox {
         param([string]$Upn,[switch]$Hold)
         $properties = @('RecipientTypeDetails','EmailAddresses','LegacyExchangeDN','ExternalDirectoryObjectId')
@@ -445,10 +473,11 @@ $script:PraExoWorker = {
                 $items = @()
             }
         }
+        elseif (HasQuote $Upn) { $items = @(MailboxByUpn $Upn $properties) }
         else { $items = @(Get-EXOMailbox -Filter (ExactFilter $Upn) -Properties $properties -ResultSize Unlimited -ErrorAction Stop) }
         $inactiveByUpn = $false
         if ($Hold -and $items.Count -eq 0) {
-            $candidates = @(Get-EXOMailbox -Filter (ExactFilter $Upn) -Properties $properties -ResultSize Unlimited -InactiveMailboxOnly -ErrorAction Stop)
+            $candidates = if (HasQuote $Upn) { @(InactiveMailboxByUpn $Upn $properties) } else { @(Get-EXOMailbox -Filter (ExactFilter $Upn) -Properties $properties -ResultSize Unlimited -InactiveMailboxOnly -ErrorAction Stop) }
             $recordedGuids = V $P 'MailboxGuids' @()
             $pick = PickInactive $Upn $byId $recordedGuids ([bool](V $P 'GuidKept' $false)) $candidates
             if ($null -ne $pick.Earlier) { return $pick.Earlier }
@@ -520,6 +549,8 @@ $script:PraExoWorker = {
         foreach ($group in @($groups)) {
             $attribute = [string](V $group 'Attribute' ''); $value = [string](V $group 'Value' '')
             if ($attribute -notmatch '\ACustomAttribute([1-9]|1[0-5])\z' -or [string]::IsNullOrWhiteSpace($value) -or $value -match '[\r\n\x00]') { throw 'Invalid retention tag filter.' }
+            # A tag value with an apostrophe cannot be written in the filter: the rows of this group are left to the read of one mailbox.
+            if (HasQuote $value) { continue }
             $tagFilter = "($attribute -eq '$($value.Replace("'","''"))')"
             $rowsValue = V $group 'Rows' @()
             $rowList = @($rowsValue)
@@ -529,7 +560,8 @@ $script:PraExoWorker = {
                 $seenName = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
                 foreach ($row in $chunk) {
                     $rowUpn = [string](V $row 'Upn' '')
-                    if ([string]::IsNullOrWhiteSpace($rowUpn) -or $rowUpn -match '[\r\n\x00]' -or -not $seenName.Add($rowUpn)) { continue }
+                    # A UPN with an apostrophe cannot be written in the filter: it is left out here (one such object never fails the others) and read on its own.
+                    if ([string]::IsNullOrWhiteSpace($rowUpn) -or $rowUpn -match '[\r\n\x00]' -or (HasQuote $rowUpn) -or -not $seenName.Add($rowUpn)) { continue }
                     $names.Add("(UserPrincipalName -eq '$($rowUpn.Replace("'","''"))')")
                 }
                 if (-not $names.Count) { continue }
@@ -663,8 +695,7 @@ $script:PraExoWorker = {
             $ids = @([string]$delegate, [string](V $delegate 'DistinguishedName'), [string](V $delegate 'ObjectGuid'))
             if (@($ids | Where-Object { $_ -and (InSetIgnoreCase $_ $Recipient.Keys) }).Count) { return $true }
             # Exchange Online can return an ADObjectId as a Name: exact resolution, an ambiguity stops.
-            $name = ([string]$delegate).Replace("'","''")
-            $resolved = @(Get-EXORecipient -Filter "Name -eq '$name'" -Properties Guid,DistinguishedName,ExternalDirectoryObjectId -ResultSize Unlimited -ErrorAction Stop)
+            $resolved = @(RecipientsByName ([string]$delegate))
             if ($resolved.Count -gt 1) { throw "SendOnBehalf delegate not unique: $delegate" }
             foreach ($r in $resolved) {
                 foreach ($key in @('Guid','DistinguishedName','ExternalDirectoryObjectId')) {
@@ -2577,7 +2608,9 @@ function Get-PraRetentionHoldDecision {
     $h=$Hold
     $Row.CloudMailbox=[bool](Get-PraValue $h 'Found' $false)
     if ([bool](Get-PraValue $h 'EarlierAccount' $false)) {
-        $note=('{0}: not this object''s mailbox. Exchange Online has an inactive mailbox with this UPN, but it belongs to an earlier account (another ExternalDirectoryObjectId than the account confirmed for this object, or another mailbox GUID than the one recorded for it), so its retention does not count for this object. To see it, run: Get-EXOMailbox -InactiveMailboxOnly -Filter "UserPrincipalName -eq ''{1}''" -Properties ExternalDirectoryObjectId,ExchangeGuid,WhenSoftDeleted | Format-List Name,ExternalDirectoryObjectId,ExchangeGuid,WhenSoftDeleted' -f $HoldUpn, $HoldUpn.Replace("'","''"))
+        $listing = if ($HoldUpn.Contains("'")) { 'Get-EXOMailbox -InactiveMailboxOnly -Properties UserPrincipalName,ExternalDirectoryObjectId,ExchangeGuid,WhenSoftDeleted -ResultSize Unlimited | Where-Object { $_.UserPrincipalName -eq ''' + $HoldUpn.Replace("'","''") + ''' } | Format-List' }
+            else { 'Get-EXOMailbox -InactiveMailboxOnly -Filter "UserPrincipalName -eq ''' + $HoldUpn + '''" -Properties ExternalDirectoryObjectId,ExchangeGuid,WhenSoftDeleted | Format-List' }
+        $note=('{0}: not this object''s mailbox. Exchange Online has an inactive mailbox with this UPN, but it belongs to an earlier account (another ExternalDirectoryObjectId than the account confirmed for this object, or another mailbox GUID than the one recorded for it), so its retention does not count for this object. To see it, run: {1} Name,ExternalDirectoryObjectId,ExchangeGuid,WhenSoftDeleted' -f $HoldUpn, $listing)
         Write-PraItem -Context $Context -Status Warn -Text $note
         $Row.Warnings=([string](Get-PraValue $Row 'Warnings' '') + '; ' + $note).Trim(' ',';')
         throw (Get-PraRetentionVerdictError -Kind NoMailbox -Message 'No mailbox of this object to retain: the only inactive mailbox with this UPN is not this object''s mailbox (it belongs to an earlier account). Retention: Found=False; EarlierAccount=True')
