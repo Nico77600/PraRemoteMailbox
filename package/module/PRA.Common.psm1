@@ -2072,13 +2072,15 @@ function Get-PraReportHtml {
 function ConvertTo-PraCsvCell {
     <#
     .SYNOPSIS
-        Neutralises a spreadsheet formula in one text cell: a value that starts with = + - @ TAB or CR gets a leading
-        apostrophe (same rule as the CSV export of the HTML report). Values that do not start so are unchanged.
+        Makes one text cell safe to open and to print: every control character (ESC, bell, backspace, line breaks, the C1 range) and the bidirectional overrides become a visible <0xNN> placeholder, as in the console and the log, and a value that
+        starts with = + - @ TAB or CR gets a leading apostrophe (same rule as the CSV export of the HTML report) so that a spreadsheet does not run it as a formula.
     #>
     [CmdletBinding()]
     [OutputType([string])]
     param([AllowNull()][AllowEmptyString()][string]$Value)
-    if ($null -ne $Value -and $Value -match '^(?:[=+\-@\t\r]|\s+[=+\-@])') { return "'" + $Value }
+    if ($null -eq $Value) { return $Value }
+    $Value = ConvertTo-PraSafeText $Value
+    if ($Value -match '^(?:[=+\-@\t\r]|\s+[=+\-@])') { return "'" + $Value }
     return $Value
 }
 
@@ -6123,7 +6125,7 @@ function Write-PraGlobalReportHtml {
 }
 
 function Write-PraCsvFile {
-    <# Writes rows (arrays of text in the order of Fields) as a semicolon-separated CSV, UTF-8 with a byte order mark, every cell quoted, a text that starts like a formula with an apostrophe in front of it. #>
+    <# Writes rows (arrays of text in the order of Fields) as a semicolon-separated CSV, UTF-8 with a byte order mark, every cell quoted, a control character shown as a placeholder (ConvertTo-PraCsvCell), a text that starts like a formula with an apostrophe in front of it. #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string[]]$Fields, [AllowEmptyCollection()][Collections.Generic.List[string[]]]$Rows)
     $stream = New-Object IO.FileStream($Path, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
@@ -6131,7 +6133,7 @@ function Write-PraCsvFile {
     try {
         $writer.Write('"' + ($Fields -join '";"') + "`"`r`n")
         foreach ($row in $Rows) {
-            $cells = $row -replace '\A((?:[=+\-@\t\r]|\s+[=+\-@]))', '''$1' -replace '"', '""'
+            $cells = @($row | ForEach-Object { ConvertTo-PraCsvCell ([string]$_) }) -replace '"', '""'
             $writer.Write('"' + [string]::Join('";"', $cells) + "`"`r`n")
         }
     }

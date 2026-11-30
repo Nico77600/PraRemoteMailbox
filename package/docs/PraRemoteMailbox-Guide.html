@@ -2281,7 +2281,7 @@ characters or is not a JSON object is skipped and counted. <strong>Errors and wa
 <li><strong>Older batches, folders copied by hand.</strong> Without phase data (or with a file that fails its checksum, its schema or its Environment) the report is still written, and the missing side
 is listed as <em>not available (folder from an older version or copied manually)</em>; the verdicts then come from the sides that were carried.</li>
 <li><strong>Privacy.</strong> Names, statuses and messages only: no secret, no token. The plain summary is HTML-encoded and the page script shows every value as text, never as markup; spreadsheet formulas are neutralised in
-the CSV; the files are private like the other reports and backups.</li>
+the CSV, and a control character of a name (an escape sequence, a bell, a line break) is written as a visible placeholder such as &lt;0x1B&gt;, as in the console and the log, so that typing the file in a terminal runs nothing; the files are private like the other reports and backups.</li>
 <li>The <code>.sha256</code> next to a PhaseData file is an integrity check, not proof of origin: the protection against a changed file is the SHA-256 of every entry in <code>transfer.json</code>, verified at import; the report decides nothing from this data. The console only reads the header of a PhaseData file, to label a batch (cloud part done, pending, stopped, handed over), and only when its <code>.sha256</code> matches the file and the file names the batch of its folder and the Environment of that batch; a file that fails one of these counts as no data, and a file that cannot be opened just now is read again at the next refresh.</li>
 <li><strong>A cloud part completed by a later run.</strong> When the cloud part of a phase Both run failed (objects not ready in time) and <code>-Phase Cloud -Batch &lt;id&gt;</code> completed it, the verdict of the object follows the later run: the cloud error of the earlier run stays in its journey as an <em>Earlier run</em> line and does not make the object <em>failed</em>.</li>
 <li><strong>Phase Both</strong> uses the same layout (one phase). The per-phase HTML report also lists the run settings changed (the per-phase CSV keeps its 22 columns).</li>
@@ -3706,7 +3706,7 @@ $app                                               # -&gt; Cloud.AppId
 </table></div>
 <p>No defect was found in the backup, receipt and proof engine; its logic is unchanged in 2.0.0 and covered by the gate.</p>
 </div></section>
-<footer>PRA Remote Mailbox 3.3.0 · Nicolas Fabert · generated 2026-11-30 23:31 from PraRemoteMailbox-Guide.md</footer></main>
+<footer>PRA Remote Mailbox 3.3.0 · Nicolas Fabert · generated 2026-11-30 23:32 from PraRemoteMailbox-Guide.md</footer></main>
 <button type="button" id="to-top" title="Back to top"><svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 14 6-6 6 6"/></svg></button>
 <dialog id="zoom"></dialog>
 <script>

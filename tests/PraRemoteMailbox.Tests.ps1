@@ -4936,7 +4936,7 @@ Describe 'Release 2.3.0 - report CSV, shared permission CSV and private output f
     It 'neutralizes spreadsheet formulas in the server CSV exactly as the HTML export does' {
         $runtime=New-GateRuntime -Name 'csv-formulas'
         InModuleScope PRA.Common -Parameters @{ Runtime=$runtime } {
-            foreach ($case in @(@('=1+1',"'=1+1"),@('+SUM(A1)',"'+SUM(A1)"),@('-2+3',"'-2+3"),@('@cmd',"'@cmd"),("`tx","'`tx"),("`rx","'`rx"),@('plain','plain'),@('a=b','a=b'),@('','') )) {
+            foreach ($case in @(@('=1+1',"'=1+1"),@('+SUM(A1)',"'+SUM(A1)"),@('-2+3',"'-2+3"),@('@cmd',"'@cmd"),("`tx","'`tx"),("`rx",'<0x0D>x'),@('plain','plain'),@('a=b','a=b'),@('','') )) {
                 ConvertTo-PraCsvCell $case[0] | Should -BeExactly $case[1]
             }
             ConvertTo-PraCsvCell $null | Should -BeNullOrEmpty
@@ -16874,10 +16874,12 @@ Describe 'Release 3.3.0 - limits of the retention proof, documented as they are 
 
 Describe 'Release 3.3.0 - hostile directory text: the log and the console replace control characters, the CSV guards a formula after spaces, the report encodes markup (production Common module)' -Tag 'Release330a' {
     BeforeAll { Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global }
-    It 'neutralises a leading = + - @ TAB or CR in a CSV cell, also after leading spaces; a control or bidirectional character in front is still written as it is' {
-        foreach ($text in @('=cmd', '+1', '-1', '@sum', "`t=cmd", "`r=cmd", ' =cmd', '  +1', " `t=cmd", "$([char]0xA0)-1")) { (ConvertTo-PraCsvCell $text) | Should -BeExactly ("'" + $text) }
+    It 'neutralises a leading = + - @ TAB or CR in a CSV cell, also after leading spaces; a control or bidirectional character in front is written as its placeholder' {
+        foreach ($text in @('=cmd', '+1', '-1', '@sum', "`t=cmd", ' =cmd', '  +1', " `t=cmd", "$([char]0xA0)-1")) { (ConvertTo-PraCsvCell $text) | Should -BeExactly ("'" + $text) }
         foreach ($text in @('plain', 'a =b')) { (ConvertTo-PraCsvCell $text) | Should -BeExactly $text }
-        foreach ($text in @("$([char]0x202E)=cmd", "$([char]27)[31m=cmd", 'plain', 'a =b')) { (ConvertTo-PraCsvCell $text) | Should -BeExactly $text }
+        (ConvertTo-PraCsvCell "`r=cmd") | Should -BeExactly '<0x0D>=cmd' -Because 'a carriage return is a control character: its placeholder is what the cell starts with'
+        (ConvertTo-PraCsvCell "$([char]0x202E)=cmd") | Should -BeExactly '<0x202E>=cmd'
+        (ConvertTo-PraCsvCell "$([char]27)[31m=cmd") | Should -BeExactly '<0x1B>[31m=cmd'
         $row = [pscustomobject]@{ DisplayName = ' =HYPERLINK("x")'; Mail = '=1+1'; Count = 3; Ok = $true }
         $safe = InModuleScope PRA.Common -Parameters @{ Row = $row } { param($Row) ConvertTo-PraCsvRow $Row }
         $safe.DisplayName | Should -BeExactly "' =HYPERLINK(""x"")"
@@ -23341,5 +23343,54 @@ Describe 'Release 3.3.1 - the plan says how many SendAs holders come only from i
         $plan = New-PraPlan $context 'user1' 'Convert'
         & (Get-Module PRA.Directory) { param($c, $p) Write-PraAdDelta -Context $c -Plan $p } $context $plan
         @($context.WarningList | Where-Object { $_.Message -match 'come.? only from inheritance' }).Count | Should -Be 0
+    }
+}
+
+Describe 'Release 3.3.1 - the CSV files show a control character as its placeholder, the per-run CSV and the global CSV alike, and keep the guard against a formula (production Common module)' -Tag 'Release331' {
+    BeforeAll { Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global }
+    It 'replaces ESC, BEL, the other C0 controls, the C1 controls and the bidirectional overrides of a cell, keeps a tab and the text around them, and still guards a formula (<Text>)' -ForEach @(
+        @{ Text = "pralv$([char]27)]0;PWNED$([char]7)$([char]27)[31mRED$([char]27)[0m@gate.invalid"; Expected = 'pralv<0x1B>]0;PWNED<0x07><0x1B>[31mRED<0x1B>[0m@gate.invalid' }
+        @{ Text = "a$([char]0x85)b$([char]0x9B)c$([char]0x7F)d$([char]8)e"; Expected = 'a<0x85>b<0x9B>c<0x7F>d<0x08>e' }
+        @{ Text = "x$([char]0x202E)y$([char]0x2066)z"; Expected = 'x<0x202E>y<0x2066>z' }
+        @{ Text = "a`tb"; Expected = "a`tb" }
+        @{ Text = "=1+1$([char]27)@gate.invalid"; Expected = "'=1+1<0x1B>@gate.invalid" }
+        @{ Text = " $([char]27)=cmd"; Expected = ' <0x1B>=cmd' }
+        @{ Text = "line one`r`nline two"; Expected = 'line one<0x0D><0x0A>line two' }) {
+        (ConvertTo-PraCsvCell $Text) | Should -BeExactly $Expected
+    }
+    It 'leaves a null and an empty cell as they are' {
+        ConvertTo-PraCsvCell $null | Should -BeNullOrEmpty
+        ConvertTo-PraCsvCell '' | Should -BeExactly ''
+    }
+    It 'writes the CSV of a run without any raw control character in a cell, and the formula guard in front of a value that starts like a formula' {
+        $runtime = New-GateRuntime -Name 'csv-controls-331'
+        $outcome = InModuleScope PRA.Common -Parameters @{ Runtime = $runtime } {
+            param($Runtime)
+            $context = New-GateContext $Runtime -Mode Preview
+            $first = New-PraRow $context ([pscustomobject]@{ SamAccountName = 'hostile1'; UserPrincipalName = "pralv$([char]27)]0;PWNED$([char]7)$([char]27)[31mRED$([char]27)[2J@gate.invalid"; IsShared = $false })
+            $first.FinalStatus = 'Planned'; $first.Detail = "detail$([char]0x9B)31m"; $context.Rows.Add($first)
+            $second = New-PraRow $context ([pscustomobject]@{ SamAccountName = '=1+1'; UserPrincipalName = '=1+1@gate.invalid'; IsShared = $false })
+            $second.FinalStatus = 'Planned'; $context.Rows.Add($second)
+            $reports = @{ Csv = (Join-Path $Runtime.Root 'reports\controls-331.csv'); Html = '' }
+            $null = New-Item -ItemType Directory -Path (Split-Path $reports.Csv -Parent) -Force
+            Write-PraReport -Context $context -Reports $reports
+            $reports.Csv
+        }
+        $bytes = [IO.File]::ReadAllBytes($outcome)
+        @($bytes | Where-Object { ($_ -lt 32 -and $_ -ne 9 -and $_ -ne 10 -and $_ -ne 13) -or $_ -eq 127 }).Count | Should -Be 0 -Because 'no C0 control character, ESC and BEL included, is left in the file'
+        $text = [Text.Encoding]::UTF8.GetString($bytes)
+        $text.Contains([string][char]0x9B) | Should -BeFalse
+        $text | Should -Match ([regex]::Escape('pralv<0x1B>]0;PWNED<0x07><0x1B>[31mRED<0x1B>[2J@gate.invalid'))
+        $text | Should -Match ([regex]::Escape('detail<0x9B>31m'))
+        $text | Should -Match ([regex]::Escape("`"'=1+1@gate.invalid`""))
+    }
+    It 'writes the global CSV files the same way (Write-PraCsvFile)' {
+        $path = Join-Path $global:PraGate.Root ('csv-controls-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.csv')
+        $rows = New-Object 'Collections.Generic.List[string[]]'
+        $rows.Add([string[]]@("a$([char]27)[31mRED", '=cmd', "tab`there", ''))
+        InModuleScope PRA.Common -Parameters @{ Path = $path; Rows = $rows } { param($Path, $Rows) Write-PraCsvFile -Path $Path -Fields @('A', 'B', 'C', 'D') -Rows $Rows }
+        $bytes = [IO.File]::ReadAllBytes($path)
+        @($bytes | Where-Object { $_ -eq 27 -or $_ -eq 7 }).Count | Should -Be 0
+        @([IO.File]::ReadAllLines($path))[1] | Should -BeExactly "`"a<0x1B>[31mRED`";`"'=cmd`";`"tab`there`";`"`""
     }
 }
