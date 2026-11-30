@@ -23178,3 +23178,106 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
         ([regex]::Matches($text, 'Import-PraVerifiedModule')).Count | Should -BeGreaterOrEqual 3
     }
 }
+
+Describe 'Release 3.3.1 - the domain that a transfer package records is compared with the domain that the AD server reads, before any write: a warning, and a refusal with Transfer.RequireSameDomain (production Common and Directory modules, entry script functions, synthetic domain)' -Tag 'Release331' {
+    BeforeAll {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Directory.psm1') -Force -Global
+        $folder = Join-Path $global:PraGate.Root ('g331d-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '\ActiveDirectory')
+        $null = New-Item -ItemType Directory -Path $folder -Force
+        [IO.File]::WriteAllText((Join-Path $folder 'ActiveDirectory.psm1'), @'
+function Get-ADDomain {
+    [CmdletBinding()]
+    param([string]$Server)
+    $global:PraGate.G331dServers.Add([string]$Server)
+    if ($global:PraGate.G331dDomain -eq 'Fail') { throw 'SYNTHETIC: the domain cannot be read' }
+    [pscustomobject]@{ DomainSID = [Security.Principal.SecurityIdentifier]$global:PraGate.G331dDomain.Sid; DNSRoot = $global:PraGate.G331dDomain.Root }
+}
+Export-ModuleMember -Function Get-ADDomain
+'@, (New-Object Text.UTF8Encoding($true)))
+        Get-Module ActiveDirectory -All | Remove-Module -Force -ErrorAction SilentlyContinue
+        Import-Module (Join-Path $folder 'ActiveDirectory.psm1') -Force -Global
+        $tokens = $null; $errors = $null
+        $entryAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $global:PraGate.Package 'Invoke-PraRemoteMailbox.ps1'), [ref]$tokens, [ref]$errors)
+        $script:OriginFunctions = (@('Write-PraBatchOrigin', 'Stop-PraBatchOrigin') | ForEach-Object {
+                $name = $_
+                $entryAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true)[0].Extent.Text
+            }) -join "`n"
+    }
+    BeforeEach {
+        $global:PraGate.G331dServers = New-Object 'Collections.Generic.List[string]'
+        $global:PraGate.G331dDomain = @{ Sid = 'S-1-5-21-100-200-300'; Root = 'gate.invalid' }
+        $global:PraGate.G331dItems = New-Object 'Collections.Generic.List[string]'
+    }
+    AfterAll {
+        Get-Module ActiveDirectory -All | Remove-Module -Force -ErrorAction SilentlyContinue
+        foreach ($key in 'G331dServers', 'G331dDomain', 'G331dItems') { $global:PraGate.Remove($key) }
+    }
+    It 'compares only the keys that it is asked for, in any letter case, and nothing for a key that the file does not record or that the run does not know' {
+        $current = [ordered]@{ TenantId = '11111111-2222-3333-4444-555555555555'; DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }
+        $recorded = [pscustomobject]@{ TenantId = '99999999-2222-3333-4444-555555555555'; DomainSid = 's-1-5-21-9-9-9'; DomainDnsRoot = 'GATE.INVALID' }
+        @(Get-PraIdentityDifference -Recorded $recorded -Current $current -What 'package').Count | Should -Be 2
+        $domain = @(Get-PraIdentityDifference -Recorded $recorded -Current $current -What 'package' -Only @('domainsid', 'DOMAINDNSROOT'))
+        $domain.Count | Should -Be 1
+        $domain[0] | Should -Match '\AThis package records another domain than this run knows \(s-1-5-21-9-9-9 in the file, S-1-5-21-100-200-300 here\): it was made for another domain\.'
+        @(Get-PraIdentityDifference -Recorded ([pscustomobject]@{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'Gate.Invalid' }) -Current $current -What 'package' -Only @('DomainSid', 'DomainDnsRoot')).Count | Should -Be 0
+        @(Get-PraIdentityDifference -Recorded ([pscustomobject]@{ TenantId = '99999999-2222-3333-4444-555555555555' }) -Current $current -What 'package' -Only @('DomainSid', 'DomainDnsRoot')).Count | Should -Be 0 -Because 'a package of an older version records no domain'
+        @(Get-PraIdentityDifference -Recorded $recorded -Current ([ordered]@{}) -What 'package' -Only @('DomainSid', 'DomainDnsRoot')).Count | Should -Be 0 -Because 'a run that has not read the domain compares nothing'
+    }
+    It 'reads the SID and the DNS name of the domain from the domain controller of the run, and leaves them empty with one Detail line when it cannot (<Case>)' -ForEach @(
+        @{ Case = 'read'; Domain = 'Read'; Sid = 'S-1-5-21-100-200-300'; Root = 'gate.invalid'; Detail = $false }
+        @{ Case = 'cannot be read'; Domain = 'Fail'; Sid = ''; Root = ''; Detail = $true }) {
+        $global:PraGate.G331dDomain = if ($Domain -ceq 'Fail') { 'Fail' } else { @{ Sid = 'S-1-5-21-100-200-300'; Root = 'gate.invalid' } }
+        $log = Join-Path $global:PraGate.Root ('g331d-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.log')
+        $context = @{ Config = @{}; LogFile = $log; Warnings = 0; Issues = (New-Object 'Collections.Generic.List[object]'); DomainSid = 'STALE'; DomainDnsRoot = 'stale' }
+        Read-PraDomainIdentity -Context $context -Server 'dc01.gate.invalid'
+        $context.DomainSid | Should -BeExactly $Sid
+        $context.DomainDnsRoot | Should -BeExactly $Root
+        $global:PraGate.G331dServers[0] | Should -BeExactly 'dc01.gate.invalid'
+        if ($Detail) { [IO.File]::ReadAllText($log) | Should -Match '\[DETAIL\] The SID and the DNS name of the domain could not be read: SYNTHETIC' } else { Test-Path -LiteralPath $log | Should -BeFalse }
+    }
+    It 'reads the domain of the machine when no domain controller is given' {
+        $context = @{ Config = @{}; LogFile = ''; Warnings = 0; Issues = (New-Object 'Collections.Generic.List[object]') }
+        Read-PraDomainIdentity -Context $context
+        $global:PraGate.G331dServers[0] | Should -BeExactly ''
+        $context.DomainSid | Should -BeExactly 'S-1-5-21-100-200-300'
+    }
+    It 'compares the domain of the package with the domain of the run: <Case>' -ForEach @(
+        @{ Case = 'same domain, in another letter case'; Package = @{ DomainSid = 's-1-5-21-100-200-300'; DomainDnsRoot = 'GATE.INVALID' }; Run = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }; Setting = $false; Apply = $true; Warnings = 0; Stops = $false }
+        @{ Case = 'another SID, the setting off, an Apply: a warning, no refusal'; Package = @{ DomainSid = 'S-1-5-21-1-2-3'; DomainDnsRoot = 'gate.invalid' }; Run = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }; Setting = $false; Apply = $true; Warnings = 1; Stops = $false }
+        @{ Case = 'another SID and another name, the setting off: two warnings'; Package = @{ DomainSid = 'S-1-5-21-1-2-3'; DomainDnsRoot = 'other.invalid' }; Run = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }; Setting = $false; Apply = $true; Warnings = 2; Stops = $false }
+        @{ Case = 'another DNS name only, the setting off'; Package = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'other.invalid' }; Run = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }; Setting = $false; Apply = $true; Warnings = 1; Stops = $false }
+        @{ Case = 'another SID with Transfer.RequireSameDomain, an Apply: a refusal before any write'; Package = @{ DomainSid = 'S-1-5-21-1-2-3'; DomainDnsRoot = 'gate.invalid' }; Run = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }; Setting = $true; Apply = $true; Warnings = 1; Stops = $true }
+        @{ Case = 'another SID with Transfer.RequireSameDomain, a Preview: a warning and the Apply is said to stop'; Package = @{ DomainSid = 'S-1-5-21-1-2-3'; DomainDnsRoot = 'gate.invalid' }; Run = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }; Setting = $true; Apply = $false; Warnings = 1; Stops = $false }
+        @{ Case = 'a package of an older version that records no domain'; Package = @{ DomainSid = ''; DomainDnsRoot = '' }; Run = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }; Setting = $true; Apply = $true; Warnings = 0; Stops = $false }
+        @{ Case = 'no package in this run'; Package = $null; Run = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }; Setting = $true; Apply = $true; Warnings = 0; Stops = $false }
+        @{ Case = 'a run that has not read its domain'; Package = @{ DomainSid = 'S-1-5-21-1-2-3'; DomainDnsRoot = 'other.invalid' }; Run = @{ DomainSid = ''; DomainDnsRoot = '' }; Setting = $true; Apply = $true; Warnings = 0; Stops = $false }) {
+        . ([scriptblock]::Create($script:OriginFunctions))
+        function Test-PraBatchOrigin { param($Context, $Source, [switch]$IdentityOnly, [switch]$ResolveGroups) [pscustomobject]@{ ConfigMatch = [string[]]@(); Identity = [string[]]@(); Groups = [string[]]@() } }
+        function Write-PraItem { param($Context, $Status, $Icon, $Text) $global:PraGate.G331dItems.Add([string]$Status + '|' + $Text) }
+        function Get-PraCommandLine { param($ActionName, $PhaseName, $ModeName, $BatchId, [switch]$KeepFilters) 'the next command' }
+        $script:PackageIdentity = $Package
+        $script:PackageArgument = 'package.zip'
+        $Action = 'Finalize'; $Phase = ''; $Batch = ''
+        $context = @{ Config = @{ Transfer = @{ RequireConfigMatch = $false; RequireSameDomain = $Setting }; Cloud = @{ TenantId = '' } }; AllowMutation = $Apply; DomainSid = $Run.DomainSid; DomainDnsRoot = $Run.DomainDnsRoot; Source = [pscustomobject]@{ Data = [pscustomobject]@{} } }
+        $message = ''
+        try { Write-PraBatchOrigin -Source $context.Source } catch { $message = $_.Exception.Message }
+        @($global:PraGate.G331dItems | Where-Object { $_ -like 'Warn|This package records another domain*' }).Count | Should -Be $(if ($Package -and $Run.DomainSid) { $Warnings } else { 0 })
+        if ($Stops) {
+            $message | Should -Match '\ATransfer\.RequireSameDomain is on: This package records another domain than this run knows \(S-1-5-21-1-2-3 in the file, S-1-5-21-100-200-300 here\): it was made for another domain\. Check that this is the right server and the right configuration file; Transfer\.RequireSameDomain = \$true makes such a file a refusal\. Nothing was changed\.\z'
+            $context.NoChangeMade | Should -BeTrue
+        }
+        else { $message | Should -BeExactly '' }
+        if ($Setting -and -not $Apply -and $Package -and $Package.DomainSid -cne $Run.DomainSid -and $Run.DomainSid) {
+            @($global:PraGate.G331dItems | Where-Object { $_ -like 'Warn|An Apply of this run would stop here, before it writes anything: Transfer.RequireSameDomain is on: This package records another domain*' }).Count | Should -Be 1
+            @($context.ApplyBlockers).Count | Should -Be 1
+        }
+    }
+    It 'the entry script keeps what the package records of the domain when it checks the package, reads the domain of the AD server before the comparison, and compares in the places where the batch is compared (static check of the production code)' {
+        $text = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'Invoke-PraRemoteMailbox.ps1'))
+        $text | Should -Match '\$script:PackageIdentity = \[ordered\]@\{ DomainSid = \[string\]\(Get-PraValue \$package ''DomainSid'' ''''\); DomainDnsRoot = \[string\]\(Get-PraValue \$package ''DomainDnsRoot'' ''''\) \}'
+        $text | Should -Match 'Read-PraDomainIdentity -Context \$context -Server \(\[string\]\$context\.Server\) \}\r?\n\s+Write-PraBatchOrigin -Source \$context\.Source -IdentityOnly'
+        $directory = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'module\PRA.Directory.psm1'))
+        $directory | Should -Match 'Read-PraDomainIdentity -Context \$Context -Server \$server'
+    }
+}

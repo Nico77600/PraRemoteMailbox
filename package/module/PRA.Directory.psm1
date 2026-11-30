@@ -753,6 +753,25 @@ function Invoke-PraRead {
     }
 }
 
+function Read-PraDomainIdentity {
+    <#
+    .SYNOPSIS
+        The SID and the DNS name of the domain of this run (Context.DomainSid, Context.DomainDnsRoot), read from the domain controller. They are recorded in what this run writes and compared with what a transfer package records.
+    .DESCRIPTION
+        A read only, best effort: a domain that cannot be read leaves both empty, with one Detail line in the log, and the run goes on.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context, [string]$Server = '')
+    $Context.DomainSid = ''; $Context.DomainDnsRoot = ''
+    try {
+        $arguments = @{ ErrorAction = 'Stop' }
+        if ($Server) { $arguments['Server'] = $Server }
+        $domainInfo = ActiveDirectory\Get-ADDomain @arguments
+        $Context.DomainSid = [string](Get-PraValue $domainInfo 'DomainSID' ''); $Context.DomainDnsRoot = [string](Get-PraValue $domainInfo 'DNSRoot' '')
+    }
+    catch { Write-PraLog -Context $Context -Level Detail -Message ('The SID and the DNS name of the domain could not be read: ' + $_.Exception.Message) }
+}
+
 function Initialize-PraDirectory {
     <#
     .SYNOPSIS
@@ -784,13 +803,7 @@ function Initialize-PraDirectory {
     $root = @(Invoke-PraRead $Context 'Get-ADRootDSE' $server { ActiveDirectory\Get-ADRootDSE -Server $server -ErrorAction Stop })
     if ($root.Count -ne 1 -or -not (Get-PraValue $root[0] 'defaultNamingContext' '')) { throw 'AD domain partition not found.' }
     $Context.NamingContext = [string]$root[0].defaultNamingContext
-    # The SID and the DNS name of the domain are recorded in what this run writes; a domain that cannot be read leaves them out (a read-only best effort).
-    $Context.DomainSid = ''; $Context.DomainDnsRoot = ''
-    try {
-        $domainInfo = ActiveDirectory\Get-ADDomain -Server $server -ErrorAction Stop
-        $Context.DomainSid = [string](Get-PraValue $domainInfo 'DomainSID' ''); $Context.DomainDnsRoot = [string](Get-PraValue $domainInfo 'DNSRoot' '')
-    }
-    catch { Write-PraLog -Context $Context -Level Detail -Message ('The SID and the DNS name of the domain could not be read: ' + $_.Exception.Message) }
+    Read-PraDomainIdentity -Context $Context -Server $server
     Write-PraItem -Context $Context -Status Ok -Icon Directory -Text ("{0} {1} {2} {1} account {3}" -f $server, [char]0x00B7, $Context.NamingContext, [Security.Principal.WindowsIdentity]::GetCurrent().Name)
     if ($ValidateScope -and $Context.Config.Scope.SearchBase) {
         $base = [string]$Context.Config.Scope.SearchBase
@@ -3680,7 +3693,7 @@ function Invoke-PraSync {
 #endregion
 
 Export-ModuleMember -Function Test-PraBatchOrigin, Get-PraBatchServerFinding, Test-PraServerInDomain, ConvertTo-PraLdapValue, Get-PraHash, Write-PraImmutableFile, New-PraPrivateDirectory, Write-PraJournal,
-    Initialize-PraDirectory, Get-PraUser, Resolve-PraGroup, Get-PraGroupMember, Get-PraExpectedX500, Get-PraTarget, Find-PraRecoverOfBatch, Get-PraJournalTouchedObject, Assert-PraJournalChain, New-PraRow, New-PraPlan, Import-PraBackup, Invoke-PraAdPreview, Invoke-PraAdBatch,
+    Initialize-PraDirectory, Read-PraDomainIdentity, Get-PraUser, Resolve-PraGroup, Get-PraGroupMember, Get-PraExpectedX500, Get-PraTarget, Find-PraRecoverOfBatch, Get-PraJournalTouchedObject, Assert-PraJournalChain, New-PraRow, New-PraPlan, Import-PraBackup, Invoke-PraAdPreview, Invoke-PraAdBatch,
     Import-PraProof, Invoke-PraSync, Test-PraSyncServer, Start-PraSyncProbe, Invoke-PraAdReplication, Assert-PraReceipt, Assert-PraCloudProofObject, Test-PraStateEqual, Assert-PraFollowupState, Initialize-PraPermissionCache, Test-PraPlanChange
 
 # SIG # Begin signature block

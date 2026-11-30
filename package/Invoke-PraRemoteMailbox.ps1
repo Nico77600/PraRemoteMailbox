@@ -1053,11 +1053,14 @@ function Write-PraBatchOrigin {
     param([Parameter(Mandatory)]$Source, [switch]$IdentityOnly)
     $origin = Test-PraBatchOrigin -Context $context -Source $Source -IdentityOnly:$IdentityOnly -ResolveGroups:(-not $IdentityOnly)
     $context.BatchOrigin = $origin
-    foreach ($line in @($origin.ConfigMatch) + @($origin.Identity)) { Write-PraItem -Context $context -Status Warn -Icon Config -Text $line }
+    # The domain that the transfer package records, against the domain that this run has now read from its domain controller (a package without those keys is not compared).
+    $packageDomain = @(if ($null -ne $script:PackageIdentity) { Get-PraIdentityDifference -Recorded $script:PackageIdentity -Current (Get-PraRunIdentity -Context $context) -What 'package' -Only @('DomainSid', 'DomainDnsRoot') })
+    foreach ($line in @($origin.ConfigMatch) + @($origin.Identity) + $packageDomain) { Write-PraItem -Context $context -Status Warn -Icon Config -Text $line }
     $transfer = $context.Config.Transfer
     $stops = New-Object 'Collections.Generic.List[string]'
     if (@($origin.ConfigMatch).Count -and [bool]$transfer.RequireConfigMatch) { $stops.Add('Transfer.RequireConfigMatch is on and the batch does not match this configuration (' + $origin.ConfigMatch[0] + ')') }
     if (@($origin.Identity).Count -and [bool]$transfer.RequireSameDomain) { $stops.Add('Transfer.RequireSameDomain is on and the batch comes from another tenant or domain (' + $origin.Identity[0] + ')') }
+    if ($packageDomain.Count -and [bool]$transfer.RequireSameDomain) { $stops.Add('Transfer.RequireSameDomain is on: ' + $packageDomain[0].TrimEnd('.')) }
     Stop-PraBatchOrigin -Stop $stops.ToArray()
 }
 
@@ -1954,6 +1957,7 @@ $script:FromWindow = -not [string]::IsNullOrEmpty($env:PRA_EVENT_FILE)
 $script:PreviewPackage = ''
 $script:PackageArgument = ''
 $script:ImportedFolders = @()
+$script:PackageIdentity = $null
 $script:ImportUndo = $null
 $script:ConfirmBound = $PSBoundParameters.ContainsKey('Confirm')
 $script:ProtectiveKeys = @('Security.RequireProtectedFolders', 'Transfer.RequireLocalOriginal', 'Transfer.RequireConfigMatch', 'Transfer.RequireSameDomain', 'Transfer.Authenticate', 'Transfer.RequireAuthentication', 'Retention.RequireLiveCheck', 'Retention.CheckBeforeRecover', 'Logging.JournalChain', 'Logging.RequireJournalChain')
@@ -2198,6 +2202,8 @@ try {
             $origin = Test-PraPackageOrigin -Package $package -ExpectedFingerprint ([string]$ExpectedFingerprint)
             $context.PackageFingerprint = [string]$origin.Fingerprint
             foreach ($line in @($origin.Information)) { Write-PraItem -Context $context -Status Info -Icon Batch -Text $line }
+            # The domain of this run is read from the domain controller later: what the package records of it is kept to be compared then (Write-PraBatchOrigin).
+            $script:PackageIdentity = [ordered]@{ DomainSid = [string](Get-PraValue $package 'DomainSid' ''); DomainDnsRoot = [string](Get-PraValue $package 'DomainDnsRoot' '') }
             $differences = @(Get-PraIdentityDifference -Recorded $package -Current (Get-PraRunIdentity -Context $context) -What 'package')
             foreach ($line in $differences) { Write-PraItem -Context $context -Status Warn -Icon Config -Text $line }
             $authVerdict = Test-PraAuthFile -Path $packagePath -FileKind ('Package:' + [string]$package.Kind) -BatchId ([string]$package.BatchId) -CreatedUtc ([string]$package.CreatedUtc) -Sha256 ([string]$package.Sha256) -What 'transfer package'
@@ -2298,6 +2304,7 @@ try {
         if (-not (Test-PraOrdinalEqual $context.Source.Data.Operation 'Convert')) { throw 'The batch to finish must be a Convert batch.' }
         if ($context.Source.Legacy) { throw 'This batch was written by an old version and has no AD proof (State file): it cannot be finished from here. Nothing was changed.' }
         $batchFolder = Split-Path $context.Source.Path -Parent
+        if ($null -ne $script:PackageIdentity -and -not [string](Get-PraValue $context 'DomainSid' '')) { Read-PraDomainIdentity -Context $context -Server ([string]$context.Server) }
         Write-PraBatchOrigin -Source $context.Source -IdentityOnly
         $proofPath = Join-Path $batchFolder ('State-' + $context.Source.Data.BatchId + '.json')
         if (-not (Test-Path -LiteralPath $proofPath -PathType Leaf)) {

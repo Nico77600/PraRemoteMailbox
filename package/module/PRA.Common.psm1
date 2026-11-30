@@ -3614,10 +3614,11 @@ function Get-PraIdentityDifference {
         One line per difference, as a plain sentence for the operator.
     #>
     [CmdletBinding()]
-    param([AllowNull()]$Recorded, [Parameter(Mandatory)][System.Collections.IDictionary]$Current, [string]$What = 'file')
+    param([AllowNull()]$Recorded, [Parameter(Mandatory)][System.Collections.IDictionary]$Current, [string]$What = 'file', [string[]]$Only = @('TenantId', 'DomainSid', 'DomainDnsRoot'))
     $lines = New-Object 'Collections.Generic.List[string]'
     foreach ($pair in @(@('TenantId', 'tenant'), @('DomainSid', 'domain'), @('DomainDnsRoot', 'domain name'))) {
         $key = $pair[0]
+        if (-not (Test-PraOrdinalIn $key $Only -IgnoreCase)) { continue }
         $fileValue = [string](Get-PraValue $Recorded $key '')
         $now = if ($Current.Contains($key)) { [string]$Current[$key] } else { '' }
         if (-not $fileValue -or -not $now) { continue }
