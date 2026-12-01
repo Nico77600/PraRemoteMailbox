@@ -23338,7 +23338,10 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
         Get-PraPinnedModuleFileHash -Module 'MICROSOFT.GRAPH.AUTHENTICATION' -Version '2.41.1' -Relative 'dependencies\core\microsoft.graph.authentication.loader.dll' | Should -BeExactly '0A76238CDB6A063C6005ED3E0C608031ADE9D609DC6527D056E5540C4057888E'
         Get-PraPinnedModuleFileHash -Module 'Microsoft.Graph.Authentication' -Version '2.99.0' -Relative 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll' | Should -BeExactly ''
         Get-PraPinnedModuleFileHash -Module 'Microsoft.Graph.Users' -Version '2.41.1' -Relative 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll' | Should -BeExactly ''
-        @(InModuleScope PRA.Common { Get-PraPinnedModuleVersion -Module 'Microsoft.Graph.Authentication' }) | Should -BeExactly @('2.41.1')
+        Get-PraPinnedModuleFileHash -Module 'Microsoft.Graph.Authentication' -Version '2.41.2' -Relative 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll' | Should -BeExactly 'FF5AD3B7E53047D15ECC85B6F78EC6E48B877EA453D537E57658CFD0B5EB9695'
+        Get-PraPinnedModuleFileHash -Module 'Microsoft.GRAPH.Authentication' -Version '2.41.2' -Relative 'DEPENDENCIES\core\Microsoft.Graph.Authentication.LOADER.dll' | Should -BeExactly 'FF5AD3B7E53047D15ECC85B6F78EC6E48B877EA453D537E57658CFD0B5EB9695'
+        Get-PraPinnedModuleFileHash -Module 'Microsoft.Graph.Users' -Version '2.41.2' -Relative 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll' | Should -BeExactly ''
+        @(InModuleScope PRA.Common { Get-PraPinnedModuleVersion -Module 'Microsoft.Graph.Authentication' }) | Should -BeExactly @('2.41.1', '2.41.2')
     }
     It 'accepts the real unsigned loader of the pinned version, and refuses the same file under a version that has no pin, with its SHA-256 in the answer (real Microsoft.Graph.Authentication 2.41.1 when it is installed)' {
         $real = Get-Module -ListAvailable -Name 'Microsoft.Graph.Authentication' -SkipEditionCheck | Where-Object { [string]$_.Version -eq '2.41.1' } | Select-Object -First 1

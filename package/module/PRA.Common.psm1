@@ -379,6 +379,7 @@ $script:PraMinGraphVersion = '2.41.1'
 # Files of a Microsoft module that Microsoft publishes unsigned, pinned by SHA-256 for the versions that were checked. Key: module name, version and path inside the module folder.
 $script:PraPinnedModuleFileHash = @{
     'microsoft.graph.authentication|2.41.1|dependencies\core\microsoft.graph.authentication.loader.dll' = '0A76238CDB6A063C6005ED3E0C608031ADE9D609DC6527D056E5540C4057888E'
+    'microsoft.graph.authentication|2.41.2|dependencies\core\microsoft.graph.authentication.loader.dll' = 'FF5AD3B7E53047D15ECC85B6F78EC6E48B877EA453D537E57658CFD0B5EB9695'
 }
 $script:PraMinExoVersion = '3.10.1'
 
