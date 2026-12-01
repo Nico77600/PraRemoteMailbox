@@ -1333,6 +1333,7 @@ function Get-PraExoPolicyRefusal {
     if ($allSigned) { $steps += $trust }
     $Context['NextSteps'] = $steps
     $Context['NextOnFailure'] = $true
+    $Context['ModuleAdvice'] = @($Context['NextSteps'])
     return ($text + $original)
 }
 
@@ -1439,6 +1440,7 @@ function Get-PraVerifiedModule {
         $wanted = if ($null -ne $RequiredVersion) { [string]$RequiredVersion } else { '{0} or later' -f $MinimumVersion }
         $Context['NextSteps'] = @(('Install {0} {1} from the PowerShell Gallery (the tool never installs modules): {2}, in a window opened as administrator, then run the same command again.' -f $Name, $wanted, $install))
         $Context['NextOnFailure'] = $true
+        $Context['ModuleAdvice'] = @($Context['NextSteps'])
         throw ('{0} {1} is not installed, and the tool checks the signature of a module before it imports it. No sign-in or call was made with it.' -f $Name, $wanted)
     }
     $module = $pick
@@ -1455,6 +1457,7 @@ function Get-PraVerifiedModule {
             $Context['NextSteps'] = @($Context['NextSteps']) + @(Get-PraUnsignedFileAdvice -Module $Name -Version ([string]$module.Version) -Relative $unknownFile.Relative -Sha256 $unknownFile.Sha256 -Pinned (Get-PraPinnedModuleFileHash -Module $Name -Version ([string]$module.Version) -Relative $unknownFile.Relative) -ModuleBase ([string]$module.ModuleBase))
         }
         $Context['NextOnFailure'] = $true
+        $Context['ModuleAdvice'] = @($Context['NextSteps'])
         throw ('{0} {1} ({2}) is not validly signed by Microsoft: {3} problem(s) in {4} file(s), first: {5}. The tool imports only a module whose files it has checked itself, so that a copy of the same name and version placed earlier in the module path cannot run in it. The module was not imported and no sign-in or call was made with it.' -f $Name, $module.Version, [string]$module.ModuleBase, $check.ProblemCount, $check.Checked, (@($check.Problems) -join '; '))
     }
     $answer = [pscustomobject]@{ Name = $Name; ManifestPath = [string]$module.Path; ModuleBase = [string]$module.ModuleBase; Version = [string]$module.Version; MinimumVersion = $(if ($null -ne $MinimumVersion) { [string]$MinimumVersion } else { '' }) }

@@ -631,7 +631,7 @@ Export-ModuleMember -Function Get-ADSyncScheduler,Start-ADSyncSyncCycle
         }
     }
     function global:New-GateRuntime {
-        param([string]$Name='case',[string]$Case='Normal',[switch]$Preexisting,[switch]$Shared13,[ValidateRange(3,500)][int]$TrusteeCount=8,[ValidateRange(100,120)][int]$AclCount=100,[ValidateRange(2,13)][int]$UserCount=2,[hashtable]$Extra=@{},[switch]$RealCloud)
+        param([string]$Name='case',[string]$Case='Normal',[switch]$Preexisting,[switch]$Shared13,[ValidateRange(3,500)][int]$TrusteeCount=8,[ValidateRange(100,120)][int]$AclCount=100,[ValidateRange(2,13)][int]$UserCount=2,[hashtable]$Extra=@{},[switch]$RealCloud,[switch]$KeepModuleCheck)
         $caseName=$Name
         $root=Join-Path $global:PraGate.Root ([guid]::NewGuid().ToString('N').Substring(0,6))
         $modules=Join-Path $root 'modules'; $package=Join-Path $root 'package'
@@ -646,7 +646,7 @@ Export-ModuleMember -Function Get-ADSyncScheduler,Start-ADSyncSyncCycle
         Copy-Item -Path (Join-Path $global:PraGate.Package '*') -Destination $package -Recurse -Force
         # -RealCloud keeps the production PRA.Cloud module of the package (its sign-in and its retention check run); otherwise the cloud barrier takes its place.
         if (-not $RealCloud) { [IO.File]::WriteAllText((Join-Path $package 'module\PRA.Cloud.psm1'),$global:PraGate.CloudSource,(New-Object Text.UTF8Encoding($true))) }
-        else {
+        elseif (-not $KeepModuleCheck) {
             # The modules of the fixture are synthetic manifests that Microsoft never signed, and the machine may have no real module at all: only the Authenticode check of their files is substituted, in the copy of the module that the run imports. The choice of the module, its version and its import stay the production ones.
             $cloudCopy = Join-Path $package 'module\PRA.Cloud.psm1'
             $cloudText = Read-PraFixtureText $cloudCopy
@@ -23917,6 +23917,39 @@ Describe 'Release 3.3.1 - the domain that a transfer package records is compared
         $answers.Own['DomainSid'] | Should -BeExactly 'S-1-5-21-7-8-9'
         $answers.Own['DomainDnsRoot'] | Should -BeExactly 'read.invalid'
         $entry | Should -Match "-Identity \`$\(if \(Test-PraOrdinalEqual \`$Kind 'Finalize'\) \{ Get-PraCarriedIdentity \}" -Because 'only the Finalize package carries it'
+    }
+}
+Describe 'Release 3.3.1 - a refusal of a module keeps its own advice in the Next steps of a Check, a Preview and an Apply of the Exchange Online part (real main, production Cloud module, synthetic modules that Microsoft never signed)' -Tag 'Release331' {
+    BeforeEach {
+        $runtime = New-GateRuntime -Name 'advice-331' -RealCloud -KeepModuleCheck
+        $env:PRA_GATE_STATE = $runtime.StatePath
+        $env:PSModulePath = $runtime.Modules + ';' + (Join-Path $PSHOME 'Modules')
+        Remove-Module PRA.Directory -Force -ErrorAction SilentlyContinue
+        Get-Module ActiveDirectory -All | Remove-Module -Force -ErrorAction Stop
+        Import-Module (Join-Path $runtime.Modules 'ActiveDirectory\ActiveDirectory.psm1') -Force -Global
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Directory.psm1') -Force -Global
+        $context = New-GateContext $runtime
+        $context.BackupFolder = $runtime.State.BackupFolder
+        $bundles = New-GateSourceBundles $context
+        Remove-Item -LiteralPath $runtime.EventPath -Force -ErrorAction SilentlyContinue
+        Set-GateConfigText $runtime { param($text) $text.Replace("Execution=@{Phase='Both'}", "Execution=@{Phase='Both'}`r`n Cloud=@{TenantId='11111111-2222-3333-4444-555555555555';Organization='contoso.onmicrosoft.com';AppId='app';CertificateThumbprint='ABCDEF0123456789ABCDEF0123456789ABCDEF01'}") }
+    }
+    It 'the Next steps of a refused Exchange Online module say what to do with the module, then how to run the command again: <Case>' -ForEach @(
+        @{ Case = 'a Check'; Arguments = @{ Action = 'Check'; Mode = 'Preview'; Identity = 'user1@gate.invalid'; Expect = 'Provisioned' }; Rerun = '-Action Check' }
+        @{ Case = 'a Recover of the cloud part, Preview'; Arguments = @{ Action = 'Recover'; Mode = 'Preview'; Phase = 'Cloud'; Force = $true; Batch = '<recover>' }; Rerun = '-Action Recover -Phase Cloud' }
+        @{ Case = 'a Recover of the cloud part, Apply'; Arguments = @{ Action = 'Recover'; Mode = 'Apply'; Phase = 'Cloud'; Force = $true; Batch = '<recover>' }; Rerun = '-Action Recover -Phase Cloud' }) {
+        $arguments = $Arguments.Clone()
+        $arguments['ConfigPath'] = $runtime.ConfigPath
+        if ($arguments.ContainsKey('Batch')) { $arguments['Batch'] = $bundles.Recover }
+        $run = Invoke-GateProcess $runtime $arguments -TimeoutSeconds 120
+        $run.ExitCode | Should -Be 1 -Because ($run.Output + $run.Error)
+        $run.Output | Should -Match 'is not validly signed by Microsoft'
+        $steps = @($run.MainResult.NextSteps) -join "`n"
+        $steps | Should -Match 'Install the module again from the PowerShell Gallery and do not edit its files'
+        $steps | Should -Match 'delete it; the folders that PowerShell searches are listed by \$env:PSModulePath'
+        $steps | Should -Match ([regex]::Escape($Rerun))
+        $steps.IndexOf('Install the module again', [StringComparison]::Ordinal) | Should -BeLessThan $steps.IndexOf($Rerun, [StringComparison]::Ordinal) -Because 'the fix comes before the command that runs again'
+        @(Get-GateWrites $runtime).Count | Should -Be 0
     }
 }
 Describe 'Release 3.3.1 - the plan says how many SendAs holders come only from inheritance and are not reproduced, once, and never blocks (production Directory module, synthetic AD)' -Tag 'Release331' {

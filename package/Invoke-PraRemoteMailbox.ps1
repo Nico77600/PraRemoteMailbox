@@ -2770,13 +2770,15 @@ try {
                     $context.CurrentIdentity = [string](Get-PraValue $failedIssues[0] 'Identity' '')
                 }
             }
+            # What a refusal of a module (or of the execution policy) told to do stays in the Next steps: it is the fix, and the generic lines below only say to run the command again.
+            $moduleAdvice = @(Get-PraList $context 'ModuleAdvice')
             $lead = if ($throttled) { 'Microsoft 365 limited the requests of this run' } elseif ($network) { 'Microsoft 365 did not answer' } elseif ($isCheck) { 'The Exchange Online check could not be done' } else { 'Exchange Online check failed' }
             if (-not $context.AllowMutation) {
                 $again = if ($isCheck) { 'Check' } else { 'Preview' }
                 $stop = '{0}. Nothing was changed. Run the {1} again.' -f $lead, $again
                 $rerun = Get-PraCommandLine -ActionName $Action -PhaseName $(if ($isCheck) { '' } else { $effectivePhase }) -ModeName 'Preview' -BatchId $(if ($script:PreviewPackage) { $script:PreviewPackage } else { $Batch }) -KeepFilters
                 $first = if ($network) { '{0}. Nothing was changed: run the {1} again {2}:' -f $unanswered, $again, $whenAgain } else { 'Nothing was changed. Fix the problem named above, then run the {0} again:' -f $again }
-                $context.NextSteps = @($first, $rerun)
+                $context.NextSteps = @($moduleAdvice) + @($first, $rerun)
                 $context.NextOnFailure = $true
                 throw $stop
             }
@@ -2784,13 +2786,13 @@ try {
             # The command is given as the operator typed it: the package path or the batch ID.
             $typedBatch = if ($script:PackageArgument) { $script:PackageArgument } elseif ($Batch) { $Batch } else { $context.BatchId }
             if ($network -and (Test-PraOrdinalIgnoreCaseEqual $effectivePhase 'Cloud')) {
-                $context.NextSteps = @(('{0}. What this run already did is kept: run the same command again {1}:' -f $unanswered, $whenAgain), (Get-PraCommandLine -ActionName $Action -PhaseName 'Cloud' -BatchId $typedBatch -KeepFilters))
+                $context.NextSteps = @($moduleAdvice) + @(('{0}. What this run already did is kept: run the same command again {1}:' -f $unanswered, $whenAgain), (Get-PraCommandLine -ActionName $Action -PhaseName 'Cloud' -BatchId $typedBatch -KeepFilters))
                 $context.NextOnFailure = $true
             }
             elseif ((Test-PraOrdinalIgnoreCaseEqual $effectivePhase 'Cloud')) {
                 # The objects did not reach the expected state in time: the Entra Connect sync is the usual reason. The cloud phase is meant to be run again.
                 $waited = [int](Get-PraValue $context 'CloudNotReached' 0) -gt 0
-                $cloudSteps = @()
+                $cloudSteps = @($moduleAdvice)
                 if ($waited) {
                     $cloudSteps += 'If the Entra Connect sync has not run since the Active Directory changes, run it first (Start-ADSyncSyncCycle -PolicyType Delta on the Entra Connect server, or wait for the next automatic cycle, about 30 minutes).'
                     $cloudSteps += 'What this run already did is kept: run the same command again:'
@@ -2804,7 +2806,7 @@ try {
                 # The Active Directory part of the batch is written and verified (Convert or Recover): only the Exchange Online part is left, and the batch is continued by its ID.
                 $bothContinues = $true
                 $bothFirst = if ($network) { '{0}. What this run already did is kept (Active Directory is changed and verified): run the Exchange Online part {1}:' -f $unanswered, $whenAgain } else { 'What this run already did is kept (Active Directory is changed and verified). Fix the problem named above, then run the Exchange Online part:' }
-                $context.NextSteps = @($bothFirst, (Get-PraCommandLine -ActionName $Action -PhaseName 'Cloud' -BatchId $context.BatchId -KeepSelection))
+                $context.NextSteps = @($moduleAdvice) + @($bothFirst, (Get-PraCommandLine -ActionName $Action -PhaseName 'Cloud' -BatchId $context.BatchId -KeepSelection))
                 $context.NextOnFailure = $true
             }
             throw $(if ($bothContinues) { '{0}: the cloud part of this batch is not complete; Active Directory is done, see the next steps.' -f $lead } elseif ((Test-PraOrdinalIgnoreCaseEqual $Action 'Recover')) { '{0}: the cloud part of this batch is not complete, so the final restore and clean-up are not done; run it again with the same command.' -f $lead } else { '{0}: the cloud part of this batch is not complete; run it again with the same command.' -f $lead })
