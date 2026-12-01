@@ -87,7 +87,7 @@ BeforeAll {
     function global:Import-PraGateGraphProxy {
         # The production Cloud module calls Microsoft Graph with the name of its module (Microsoft.Graph.Users\Get-MgUser). The synthetic functions of a fixture live in a module of their own:
         # this loads two modules with the names and the version of the Microsoft ones, whose functions hand every call to the synthetic function of the fixture (or to the mock that replaces it).
-        param([hashtable]$Map = @{ 'Microsoft.Graph.Users' = @('Get-MgUser', 'Get-MgUserLicenseDetail'); 'Microsoft.Graph.Authentication' = @('Get-MgContext', 'Connect-MgGraph', 'Disconnect-MgGraph') })
+        param([hashtable]$Map = @{ 'Microsoft.Graph.Users' = @('Get-MgUser', 'Get-MgUserLicenseDetail'); 'Microsoft.Graph.Authentication' = @('Get-MgContext', 'Connect-MgGraph', 'Disconnect-MgGraph', 'Get-MgGraphOption', 'Set-MgGraphOption') })
         if (-not $global:PraGate.ContainsKey('GraphStub')) { $global:PraGate.GraphStub = @{} }
         foreach ($moduleName in $Map.Keys) {
             $found = @{}
@@ -3113,6 +3113,8 @@ function Connect-MgGraph {
     $s.GraphConnect++
 }
 function Disconnect-MgGraph { [CmdletBinding()]param() Assert-NativeFixture;$global:PraGate.Native.GraphClose++ }
+function Get-MgGraphOption { [CmdletBinding()]param() Assert-NativeFixture;[pscustomobject]@{DisableWAMForMSGraph=$false;DisableLoginByWAM=[bool]$(if($global:PraGate.Native.ContainsKey('GraphWam')){$global:PraGate.Native.GraphWam}else{$false})} }
+function Set-MgGraphOption { [CmdletBinding()]param([bool]$DisableLoginByWAM) Assert-NativeFixture;$global:PraGate.Native.GraphWam=$DisableLoginByWAM }
 function Get-MgContext {
     [CmdletBinding()]param()
     Assert-NativeFixture;$s=$global:PraGate.Native
@@ -3130,7 +3132,7 @@ function Get-MgUser {
     if($s.Case -eq 'GraphMismatchedIdentity'){$oid='90000000-0000-0000-0000-000000000009'}
     [pscustomobject]@{Id=$oid;UserPrincipalName=$UserId}
 }
-Export-ModuleMember -Function Get-ConnectionInformation,Get-EXORecipient,Get-EXOMailbox,Get-EXOMailboxPermission,Get-EXORecipientPermission,Add-MailboxPermission,Add-RecipientPermission,Set-Mailbox,Connect-ExchangeOnline,Disconnect-ExchangeOnline,Connect-MgGraph,Disconnect-MgGraph,Get-MgContext,Get-MgUser
+Export-ModuleMember -Function Get-MgGraphOption,Set-MgGraphOption,Get-ConnectionInformation,Get-EXORecipient,Get-EXOMailbox,Get-EXOMailboxPermission,Get-EXORecipientPermission,Add-MailboxPermission,Add-RecipientPermission,Set-Mailbox,Connect-ExchangeOnline,Disconnect-ExchangeOnline,Connect-MgGraph,Disconnect-MgGraph,Get-MgContext,Get-MgUser
 '@
         [IO.File]::WriteAllText($global:PraGate.NativeModulePath,$nativeSource,(New-Object Text.UTF8Encoding($true)))
         if (-not ('PraGateNativeRight' -as [type])) { Add-Type -TypeDefinition 'public enum PraGateNativeRight { FullAccess=1, SendAs=2 }' }
@@ -22293,7 +22295,7 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
         Mock Test-PraModuleSignature { [pscustomobject]@{ Ok = $false; Checked = 40; Problems = @('netCore\Tampered.dll: HashMismatch', 'ExchangeOnlineManagement.psm1: NotSigned'); ProblemCount = 2 } }
         & $script:SetPolicy 'AllSigned' 'CurrentUser'
         $context = & $script:NewContext 'Auto'
-        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*ExchangeOnlineManagement 3.10.1 (C:\Modules\EOM\3.10.1) is not validly signed by Microsoft: 2 problem(s) in 40 file(s), first: netCore\Tampered.dll: HashMismatch; ExchangeOnlineManagement.psm1: NotSigned*a copy of the same name and version placed earlier in the module path cannot run in it. Nothing was started and nothing was sent to Microsoft 365.'
+        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*ExchangeOnlineManagement 3.10.1 (C:\Modules\EOM\3.10.1) is not validly signed by Microsoft: 2 problem(s) in 40 file(s), first: netCore\Tampered.dll: HashMismatch; ExchangeOnlineManagement.psm1: NotSigned*a copy of the same name and version placed earlier in the module path cannot run in it. The module was not imported and no sign-in or call was made with it.'
         $global:PraGate.L330SModes.Count | Should -Be 0
         $context.NextOnFailure | Should -BeTrue
         $context.NextSteps.Count | Should -Be 2
@@ -22301,7 +22303,7 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
         $context.NextSteps[1] | Should -BeExactly 'If a file of Microsoft is reported as not valid only because this computer does not trust the Microsoft root certificates, fix that first: the tool cannot judge a module that Windows does not trust.'
         Mock Get-PraModuleCandidate { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; Version = [version]'3.9.0'; Path = 'C:\Modules\EOM\3.9.0\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\EOM\3.9.0' } }
         $context = & $script:NewContext 'Auto'
-        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*ExchangeOnlineManagement 3.10.1 or later is not installed*Nothing was sent to Microsoft 365.'
+        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*ExchangeOnlineManagement 3.10.1 or later is not installed*No sign-in or call was made with it.'
         $context.NextSteps[0] | Should -BeLike 'Install ExchangeOnlineManagement 3.10.1 or later from the PowerShell Gallery*'
         $global:PraGate.L330SModes.Count | Should -Be 0
         & $script:SetPolicy 'AllSigned' 'MachinePolicy'
@@ -22803,16 +22805,17 @@ if ($env:PRA_GATE_NONET -cne 'SYNTHETIC-NO-NETWORK') { throw 'Synthetic interloc
 function Get-MgContext { [CmdletBinding()]param() $null }
 function Connect-MgGraph { [CmdletBinding()]param($TenantId, $ContextScope, [switch]$NoWelcome, $Scopes, $ClientId, $CertificateThumbprint) throw 'SYNTHETIC BLOCK: Graph sign-in' }
 function Set-MgGraphOption { [CmdletBinding()]param([bool]$DisableLoginByWAM) throw 'SYNTHETIC BLOCK: Graph option' }
+function Get-MgGraphOption { [CmdletBinding()]param() throw 'SYNTHETIC BLOCK: Graph option' }
 function Get-MgUser { [CmdletBinding()]param($UserId, $Filter, $Property) throw 'SYNTHETIC BLOCK: Graph user' }
 function Connect-ExchangeOnline { [CmdletBinding()]param($UserPrincipalName, $AppId, $CertificateThumbprint, $Organization, [switch]$ShowBanner, [switch]$DisableWAM) throw 'SYNTHETIC BLOCK: Exchange Online sign-in' }
 function Disconnect-ExchangeOnline { [CmdletBinding(SupportsShouldProcess)]param($ConnectionId) }
 function Get-ConnectionInformation { [CmdletBinding()]param() @() }
-Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption, Get-MgUser, Connect-ExchangeOnline, Disconnect-ExchangeOnline, Get-ConnectionInformation
+Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption, Get-MgGraphOption, Get-MgUser, Connect-ExchangeOnline, Disconnect-ExchangeOnline, Get-ConnectionInformation
 '@
         [IO.File]::WriteAllText($global:PraGate.G331Path, $networkSource, (New-Object Text.UTF8Encoding($true)))
         Get-Module PRA.Cloud, PraGateG331Network -All | Remove-Module -Force -ErrorAction SilentlyContinue
         Import-Module $global:PraGate.G331Path -Global -Force
-        Import-PraGateGraphProxy -Map @{ 'Microsoft.Graph.Authentication' = @('Get-MgContext', 'Connect-MgGraph', 'Set-MgGraphOption'); 'Microsoft.Graph.Users' = @('Get-MgUser') }
+        Import-PraGateGraphProxy -Map @{ 'Microsoft.Graph.Authentication' = @('Get-MgContext', 'Connect-MgGraph', 'Set-MgGraphOption', 'Get-MgGraphOption'); 'Microsoft.Graph.Users' = @('Get-MgUser') }
         Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
         Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Cloud.psm1') -Force -Global
         $global:PraGate.G331Own = $env:PRA_OWN_CONSOLE
@@ -22826,28 +22829,32 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
         $global:PraGate.G331Context = $context
         $global:PraGate.G331Calls = New-Object 'Collections.Generic.List[string]'
         $global:PraGate.G331Notices = New-Object 'Collections.Generic.List[string]'
+        $global:PraGate.G331Wam = $false
     }
     AfterAll {
         $env:PRA_OWN_CONSOLE = $global:PraGate.G331Own
         Remove-Module PRA.Cloud, PraGateG331Network -Force -ErrorAction SilentlyContinue
-        foreach ($key in 'G331Path', 'G331Own', 'G331Runtime', 'G331Context', 'G331Calls', 'G331Notices', 'G331Case', 'G331Worker') { $global:PraGate.Remove($key) }
+        foreach ($key in 'G331Path', 'G331Own', 'G331Runtime', 'G331Context', 'G331Calls', 'G331Notices', 'G331Case', 'G331Worker', 'G331Wam') { $global:PraGate.Remove($key) }
     }
     It 'has no automatic switch to the browser: the console binding is gone, and nothing but Exo.DisableWAM turns the broker off (static check of the production code)' {
         $cloud = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'module\PRA.Cloud.psm1'))
         $common = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'module\PRA.Common.psm1'))
         $common | Should -Not -Match 'Test-PraTerminalHostedConsole|Get-PraConsoleWindowClass|PseudoConsoleWindow'
         $cloud | Should -Not -Match 'Test-PraTerminalHostedConsole|BrowserOnly'
-        ([regex]::Matches($cloud, 'Set-MgGraphOption -DisableLoginByWAM')).Count | Should -Be 1
-        $cloud | Should -Match 'if \(\$disableWam\) \{ Microsoft\.Graph\.Authentication\\Set-MgGraphOption -DisableLoginByWAM \$true \}'
+        ([regex]::Matches($cloud, 'Set-MgGraphOption -DisableLoginByWAM')).Count | Should -Be 2
+        $cloud | Should -Match 'if \(\$wamPrevious -ne \$disableWam\) \{ Microsoft\.Graph\.Authentication\\Set-MgGraphOption -DisableLoginByWAM \$disableWam'
         (Get-Command -Module PRA.Common -Name 'Test-PraTerminalHostedConsole' -ErrorAction SilentlyContinue) | Should -BeNullOrEmpty
     }
     It 'writes a notice to the console screen without failing when the process has no console to write to' {
         { Write-PraConsoleNotice 'a line for the console window' } | Should -Not -Throw
     }
     It 'Microsoft Graph interactive sign-in: with Exo.DisableWAM = $true the broker is turned off before the sign-in and the notice says the browser is used; with $false the broker stays on and the notice says where to look (<Case>)' -ForEach @(
-        @{ Case = 'opt-in'; DisableWam = $true; Calls = @('Set-MgGraphOption DisableLoginByWAM=True', 'Notice', 'Connect-MgGraph'); Like = '*on the Microsoft page that opens in your browser (Exo.DisableWAM = $true)*' }
-        @{ Case = 'default'; DisableWam = $false; Calls = @('Notice', 'Connect-MgGraph'); Like = '*a Microsoft sign-in window may open and can be hidden behind other windows: look for it in the taskbar. Exo.DisableWAM = $true signs in through the browser instead.*' }) {
+        @{ Case = 'opt-in'; DisableWam = $true; Previous = $false; Calls = @('Set-MgGraphOption DisableLoginByWAM=True', 'Notice', 'Connect-MgGraph', 'Set-MgGraphOption DisableLoginByWAM=False'); Like = '*on the Microsoft page that opens in your browser (Exo.DisableWAM = $true)*' }
+        @{ Case = 'opt-in, the profile already says true: nothing to set, nothing to put back'; DisableWam = $true; Previous = $true; Calls = @('Notice', 'Connect-MgGraph'); Like = '*on the Microsoft page that opens in your browser (Exo.DisableWAM = $true)*' }
+        @{ Case = 'default, a leftover true in the profile is turned off for this sign-in and put back'; DisableWam = $false; Previous = $true; Calls = @('Set-MgGraphOption DisableLoginByWAM=False', 'Notice', 'Connect-MgGraph', 'Set-MgGraphOption DisableLoginByWAM=True'); Like = '*a Microsoft sign-in window may open and can be hidden behind other windows: look for it in the taskbar. Exo.DisableWAM = $true signs in through the browser instead.*' }
+        @{ Case = 'default'; DisableWam = $false; Previous = $false; Calls = @('Notice', 'Connect-MgGraph'); Like = '*a Microsoft sign-in window may open and can be hidden behind other windows: look for it in the taskbar. Exo.DisableWAM = $true signs in through the browser instead.*' }) {
         $global:PraGate.G331Context.Config.Exo.DisableWAM = $DisableWam
+        $global:PraGate.G331Wam = $Previous
         $env:PRA_OWN_CONSOLE = '1'
         try {
             InModuleScope PRA.Cloud {
@@ -22855,7 +22862,8 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
                 Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '\2.41.1\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name + '\2.41.1'); Version = '2.41.1'; MinimumVersion = '' } }
                 Mock Import-PraVerifiedModule { }
                 Mock Get-MgContext { if ($global:PraGate.G331Calls.Contains('Connect-MgGraph')) { [pscustomobject]@{ TenantId = '20000000-0000-0000-0000-000000000002'; ContextScope = 'Process'; ClientId = 'client'; Account = 'admin@gate.invalid'; AuthType = 'Delegated' } } }
-                Mock Set-MgGraphOption { $global:PraGate.G331Calls.Add('Set-MgGraphOption DisableLoginByWAM=' + $DisableLoginByWAM) }
+                Mock Get-MgGraphOption { [pscustomobject]@{ DisableWAMForMSGraph = $false; DisableLoginByWAM = [bool]$global:PraGate.G331Wam } }
+                Mock Set-MgGraphOption { $global:PraGate.G331Calls.Add('Set-MgGraphOption DisableLoginByWAM=' + $DisableLoginByWAM); $global:PraGate.G331Wam = $DisableLoginByWAM }
                 Mock Connect-MgGraph { $global:PraGate.G331Calls.Add('Connect-MgGraph') }
                 Mock Write-PraConsoleNotice { $global:PraGate.G331Notices.Add($Text); $global:PraGate.G331Calls.Add('Notice') }
                 Connect-PraCloudSession $global:PraGate.G331Context $true $false
@@ -22865,10 +22873,27 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
         $global:PraGate.G331Notices.Count | Should -Be 1
         $global:PraGate.G331Notices[0] | Should -BeLike $Like
         $global:PraGate.G331Notices[0] | Should -Not -Match '[^\x20-\x7E]' -Because 'the console reads the bytes with its own code page: ASCII only'
+        $global:PraGate.G331Wam | Should -Be $Previous -Because 'the option of the profile is what it was before the sign-in'
+    }
+    It 'Microsoft Graph interactive sign-in: the Graph option is put back also when the sign-in fails, and a failure to put it back is a warning that does not hide the sign-in error' {
+        $global:PraGate.G331Context.Config.Exo.DisableWAM = $true
+        $failure = InModuleScope PRA.Cloud {
+            Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
+            Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name); Version = '2.41.1'; MinimumVersion = '' } }
+            Mock Import-PraVerifiedModule { }
+            Mock Get-MgContext { $null }
+            Mock Get-MgGraphOption { [pscustomobject]@{ DisableLoginByWAM = $false } }
+            Mock Set-MgGraphOption { $global:PraGate.G331Calls.Add('Set-MgGraphOption DisableLoginByWAM=' + $DisableLoginByWAM); if (-not $DisableLoginByWAM) { throw 'SYNTHETIC: the option file is locked' } }
+            Mock Connect-MgGraph { throw 'SYNTHETIC: sign-in failed' }
+            try { Connect-PraCloudSession $global:PraGate.G331Context $true $false; '' } catch { $_.Exception.Message }
+        }
+        $failure | Should -BeExactly 'SYNTHETIC: sign-in failed'
+        @($global:PraGate.G331Calls) | Should -BeExactly @('Set-MgGraphOption DisableLoginByWAM=True', 'Set-MgGraphOption DisableLoginByWAM=False')
+        [IO.File]::ReadAllText($global:PraGate.G331Context.LogFile) | Should -Match 'DisableLoginByWAM could not be put back to False.*SYNTHETIC: the option file is locked'
     }
     It 'Microsoft Graph interactive sign-in: no notice outside the window child, the option follows Exo.DisableWAM wherever the run is, and a certificate sign-in is never changed (<Case>)' -ForEach @(
-        @{ Case = 'not the window child'; Own = $null; AppId = ''; Calls = @('Set-MgGraphOption', 'Connect-MgGraph') }
-        @{ Case = 'another value of the variable'; Own = 'true'; AppId = ''; Calls = @('Set-MgGraphOption', 'Connect-MgGraph') }
+        @{ Case = 'not the window child'; Own = $null; AppId = ''; Calls = @('Set-MgGraphOption', 'Connect-MgGraph', 'Set-MgGraphOption') }
+        @{ Case = 'another value of the variable'; Own = 'true'; AppId = ''; Calls = @('Set-MgGraphOption', 'Connect-MgGraph', 'Set-MgGraphOption') }
         @{ Case = 'certificate sign-in in the window child, option on'; Own = '1'; AppId = '30000000-0000-0000-0000-0000000000aa'; Calls = @('Connect-MgGraph') }) {
         $global:PraGate.G331Context.Config.Exo.DisableWAM = $true
         if ($AppId) { $global:PraGate.G331Context.Config.Cloud.AppId = $AppId; $global:PraGate.G331Context.Config.Cloud.CertificateThumbprint = 'ABCDEF0123456789ABCDEF0123456789ABCDEF01' }
@@ -22880,6 +22905,7 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
                 Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name); Version = '2.41.1'; MinimumVersion = '' } }
                 Mock Import-PraVerifiedModule { }
                 Mock Get-MgContext { if ($global:PraGate.G331Calls.Contains('Connect-MgGraph')) { [pscustomobject]@{ TenantId = '20000000-0000-0000-0000-000000000002'; ContextScope = 'Process'; ClientId = $(if ($global:PraGate.G331Case.AppId) { $global:PraGate.G331Case.AppId } else { 'client' }); Account = 'admin@gate.invalid'; AuthType = 'Delegated' } } }
+                Mock Get-MgGraphOption { [pscustomobject]@{ DisableWAMForMSGraph = $false; DisableLoginByWAM = $false } }
                 Mock Set-MgGraphOption { $global:PraGate.G331Calls.Add('Set-MgGraphOption') }
                 Mock Connect-MgGraph { $global:PraGate.G331Calls.Add('Connect-MgGraph') }
                 Mock Write-PraConsoleNotice { $global:PraGate.G331Calls.Add('Notice') }
@@ -22937,16 +22963,17 @@ if ($env:PRA_GATE_NONET -cne 'SYNTHETIC-NO-NETWORK') { throw 'Synthetic interloc
 function Get-MgContext { [CmdletBinding()]param() $null }
 function Connect-MgGraph { [CmdletBinding()]param($TenantId, $ContextScope, [switch]$NoWelcome, $Scopes, $ClientId, $CertificateThumbprint) throw 'SYNTHETIC BLOCK: Graph sign-in' }
 function Set-MgGraphOption { [CmdletBinding()]param([bool]$DisableLoginByWAM) throw 'SYNTHETIC BLOCK: Graph option' }
+function Get-MgGraphOption { [CmdletBinding()]param() throw 'SYNTHETIC BLOCK: Graph option' }
 function Get-MgUser { [CmdletBinding()]param($UserId, $Filter, $Property) throw 'SYNTHETIC BLOCK: Graph user' }
 function Connect-ExchangeOnline { [CmdletBinding()]param($UserPrincipalName, $AppId, $CertificateThumbprint, $Organization, [switch]$ShowBanner, [switch]$DisableWAM) throw 'SYNTHETIC BLOCK: Exchange Online sign-in' }
 function Disconnect-ExchangeOnline { [CmdletBinding(SupportsShouldProcess)]param($ConnectionId) }
 function Get-ConnectionInformation { [CmdletBinding()]param() @() }
-Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption, Get-MgUser, Connect-ExchangeOnline, Disconnect-ExchangeOnline, Get-ConnectionInformation
+Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption, Get-MgGraphOption, Get-MgUser, Connect-ExchangeOnline, Disconnect-ExchangeOnline, Get-ConnectionInformation
 '@
         [IO.File]::WriteAllText($global:PraGate.G331bPath, $networkSource, (New-Object Text.UTF8Encoding($true)))
         Get-Module PRA.Cloud, PraGateG331bNetwork -All | Remove-Module -Force -ErrorAction SilentlyContinue
         Import-Module $global:PraGate.G331bPath -Global -Force
-        Import-PraGateGraphProxy -Map @{ 'Microsoft.Graph.Authentication' = @('Get-MgContext', 'Connect-MgGraph', 'Set-MgGraphOption'); 'Microsoft.Graph.Users' = @('Get-MgUser') }
+        Import-PraGateGraphProxy -Map @{ 'Microsoft.Graph.Authentication' = @('Get-MgContext', 'Connect-MgGraph', 'Set-MgGraphOption', 'Get-MgGraphOption'); 'Microsoft.Graph.Users' = @('Get-MgUser') }
         Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
         Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Cloud.psm1') -Force -Global
         $global:PraGate.G331bTree = Join-Path $global:PraGate.Root ('g331b-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
@@ -23018,7 +23045,7 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
             $message = try { Get-PraVerifiedModule @arguments; '' } catch { $_.Exception.Message }
             [pscustomobject]@{ Message = $message; Context = $context }
         }
-        $outcome.Message | Should -BeLike ($Name + ' ' + $Version + ' (C:\Users\someone\Documents\PowerShell\Modules\' + $Name + '\' + $Version + ') is not validly signed by Microsoft: 2 problem(s) in 12 file(s), first: Shadow.psm1: NotSigned; netCore\Shadow.dll: HashMismatch. The tool imports only a module whose files it has checked itself, so that a copy of the same name and version placed earlier in the module path cannot run in it. Nothing was started and nothing was sent to Microsoft 365.')
+        $outcome.Message | Should -BeLike ($Name + ' ' + $Version + ' (C:\Users\someone\Documents\PowerShell\Modules\' + $Name + '\' + $Version + ') is not validly signed by Microsoft: 2 problem(s) in 12 file(s), first: Shadow.psm1: NotSigned; netCore\Shadow.dll: HashMismatch. The tool imports only a module whose files it has checked itself, so that a copy of the same name and version placed earlier in the module path cannot run in it. The module was not imported and no sign-in or call was made with it.')
         $outcome.Context.NextOnFailure | Should -BeTrue
         @($outcome.Context.NextSteps).Count | Should -Be 2
         $outcome.Context.NextSteps[0] | Should -BeLike ('Install the module again from the PowerShell Gallery and do not edit its files: ' + $Install + ', in a window opened as administrator. If the folder named in the error is a copy that you did not install*delete it*$env:PSModulePath*Then run the same command again.')
@@ -23032,7 +23059,7 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
             Mock Get-PraModuleCandidate { [pscustomobject]@{ Name = 'Microsoft.Graph.Users'; Version = [version]'2.40.0'; Path = 'C:\A\2.40.0\Microsoft.Graph.Users.psd1'; ModuleBase = 'C:\A\2.40.0' } }
             try { Get-PraVerifiedModule -Context $Context -Name 'Microsoft.Graph.Users' -RequiredVersion ([version]'2.41.1'); '' } catch { $_.Exception.Message }
         }
-        $message | Should -BeExactly 'Microsoft.Graph.Users 2.41.1 is not installed, and the tool checks the signature of a module before it imports it. Nothing was sent to Microsoft 365.'
+        $message | Should -BeExactly 'Microsoft.Graph.Users 2.41.1 is not installed, and the tool checks the signature of a module before it imports it. No sign-in or call was made with it.'
         $context.NextSteps[0] | Should -BeLike 'Install Microsoft.Graph.Users 2.41.1 from the PowerShell Gallery (the tool never installs modules): Install-Module Microsoft.Graph.Users -RequiredVersion 2.41.1 -Force -Scope AllUsers, in a window opened as administrator, then run the same command again.'
     }
     It 'checks the files of a module folder the same way for Microsoft Graph: the copies for Windows PowerShell (Dependencies\Desktop) are not loaded, and the loader that Microsoft publishes unsigned is accepted only as the managed assembly of that name, in its place (<Name>)' -ForEach @(
@@ -23203,6 +23230,8 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
             }
             Mock Import-PraVerifiedModule { $global:PraGate.G331bCalls.Add('Import ' + $Module.Name) }
             Mock Get-MgContext { if ($global:PraGate.G331bCalls.Contains('Connect-MgGraph')) { [pscustomobject]@{ TenantId = '20000000-0000-0000-0000-000000000002'; ContextScope = 'Process'; ClientId = 'client'; Account = 'admin@gate.invalid'; AuthType = 'Delegated' } } }
+            Mock Get-MgGraphOption { [pscustomobject]@{ DisableLoginByWAM = $false } }
+            Mock Set-MgGraphOption { }
             Mock Connect-MgGraph { $global:PraGate.G331bCalls.Add('Connect-MgGraph') }
             try { Connect-PraCloudSession $global:PraGate.G331bContext $true $false; '' } catch { $_.Exception.Message }
         }
@@ -23229,6 +23258,38 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
                 Mock Get-ConnectionInformation { @() }
                 Mock Connect-ExchangeOnline { $global:PraGate.G331bCalls.Add('Connect-ExchangeOnline') }
                 try { Connect-PraCloudSession $global:PraGate.G331bContext $false $true; '' } catch { $_.Exception.Message }
+            }
+        } finally { InModuleScope PRA.Cloud { $script:PraExoWorker = $global:PraGate.G331bWorker }; $global:PraGate.Remove('G331bWorker') }
+        @($global:PraGate.G331bCalls) | Should -BeExactly @($Calls)
+        if ($Refuse) { $failure | Should -BeLike '*is not validly signed by Microsoft*' } else { $failure | Should -BeExactly '' }
+    }
+    It 'a run that needs Graph and Exchange Online checks the Exchange Online module first, so that a refused copy stops it before the Graph sign-in, and the Graph checks and sign-in follow when it passes' -ForEach @(
+        @{ Refuse = $true; Calls = @('Verify Exo') }
+        @{ Refuse = $false; Calls = @('Verify Exo', 'Verify Microsoft.Graph.Authentication', 'Import Microsoft.Graph.Authentication', 'Verify Microsoft.Graph.Users', 'Import Microsoft.Graph.Users', 'Connect-MgGraph', 'Import ExchangeOnlineManagement', 'Connect-ExchangeOnline') }) {
+        $global:PraGate.G331bCase = @{ Refuse = $Refuse }
+        $worker = InModuleScope PRA.Cloud { $script:PraExoWorker }
+        $global:PraGate.G331bWorker = $worker
+        try {
+            $failure = InModuleScope PRA.Cloud {
+                $script:PraExoWorker = { @{ Binding = @{ TenantId = '20000000-0000-0000-0000-000000000002' } } }
+                Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
+                Mock Get-PraExoVerifiedModule {
+                    $global:PraGate.G331bCalls.Add('Verify Exo')
+                    if ($global:PraGate.G331bCase.Refuse) { throw 'ExchangeOnlineManagement is not validly signed by Microsoft: SYNTHETIC' }
+                    [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' }
+                }
+                Mock Get-PraVerifiedModule {
+                    $global:PraGate.G331bCalls.Add('Verify ' + $Name)
+                    [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '\2.41.1\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name + '\2.41.1'); Version = '2.41.1'; MinimumVersion = '' }
+                }
+                Mock Import-PraVerifiedModule { $global:PraGate.G331bCalls.Add('Import ' + $Module.Name) }
+                Mock Get-MgContext { if ($global:PraGate.G331bCalls.Contains('Connect-MgGraph')) { [pscustomobject]@{ TenantId = '20000000-0000-0000-0000-000000000002'; ContextScope = 'Process'; ClientId = 'client'; Account = 'admin@gate.invalid'; AuthType = 'Delegated'; Scopes = @('User.Read.All') } } }
+                Mock Get-MgGraphOption { [pscustomobject]@{ DisableLoginByWAM = $false } }
+                Mock Set-MgGraphOption { }
+                Mock Connect-MgGraph { $global:PraGate.G331bCalls.Add('Connect-MgGraph') }
+                Mock Get-ConnectionInformation { @() }
+                Mock Connect-ExchangeOnline { $global:PraGate.G331bCalls.Add('Connect-ExchangeOnline') }
+                try { Connect-PraCloudSession $global:PraGate.G331bContext $true $true; '' } catch { $_.Exception.Message }
             }
         } finally { InModuleScope PRA.Cloud { $script:PraExoWorker = $global:PraGate.G331bWorker }; $global:PraGate.Remove('G331bWorker') }
         @($global:PraGate.G331bCalls) | Should -BeExactly @($Calls)

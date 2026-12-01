@@ -1420,7 +1420,7 @@ function Get-PraVerifiedModule {
         $wanted = if ($null -ne $RequiredVersion) { [string]$RequiredVersion } else { '{0} or later' -f $MinimumVersion }
         $Context['NextSteps'] = @(('Install {0} {1} from the PowerShell Gallery (the tool never installs modules): {2}, in a window opened as administrator, then run the same command again.' -f $Name, $wanted, $install))
         $Context['NextOnFailure'] = $true
-        throw ('{0} {1} is not installed, and the tool checks the signature of a module before it imports it. Nothing was sent to Microsoft 365.' -f $Name, $wanted)
+        throw ('{0} {1} is not installed, and the tool checks the signature of a module before it imports it. No sign-in or call was made with it.' -f $Name, $wanted)
     }
     $module = $pick
     $key = ([string]$module.Path).ToLowerInvariant()
@@ -1436,7 +1436,7 @@ function Get-PraVerifiedModule {
             $Context['NextSteps'] = @($Context['NextSteps']) + @(('The file {0} of {1} {2} is published unsigned and its SHA-256 is {3}, which this version of the tool does not know. Either install a version of the module that the tool pins ({4} {5}), or, after you have checked that this file is the one Microsoft published, add its SHA-256 to Security.AcceptedModuleFileHashes in the configuration file.' -f $unknownFile.Relative, $Name, $module.Version, $unknownFile.Sha256, $Name, (@(Get-PraPinnedModuleVersion -Module $Name) -join ', ')))
         }
         $Context['NextOnFailure'] = $true
-        throw ('{0} {1} ({2}) is not validly signed by Microsoft: {3} problem(s) in {4} file(s), first: {5}. The tool imports only a module whose files it has checked itself, so that a copy of the same name and version placed earlier in the module path cannot run in it. Nothing was started and nothing was sent to Microsoft 365.' -f $Name, $module.Version, [string]$module.ModuleBase, $check.ProblemCount, $check.Checked, (@($check.Problems) -join '; '))
+        throw ('{0} {1} ({2}) is not validly signed by Microsoft: {3} problem(s) in {4} file(s), first: {5}. The tool imports only a module whose files it has checked itself, so that a copy of the same name and version placed earlier in the module path cannot run in it. The module was not imported and no sign-in or call was made with it.' -f $Name, $module.Version, [string]$module.ModuleBase, $check.ProblemCount, $check.Checked, (@($check.Problems) -join '; '))
     }
     $answer = [pscustomobject]@{ Name = $Name; ManifestPath = [string]$module.Path; ModuleBase = [string]$module.ModuleBase; Version = [string]$module.Version; MinimumVersion = $(if ($null -ne $MinimumVersion) { [string]$MinimumVersion } else { '' }) }
     $Context['ModulePicked'][$pickKey] = $answer
@@ -1766,6 +1766,12 @@ function Connect-PraCloudSession {
     if ([bool]$app -ne [bool]$thumb) { throw 'Certificate sign-in incomplete: set both Cloud.AppId and Cloud.CertificateThumbprint.' }
     if ($NeedGraph -and $s.Graph) { Assert-PraGraphSession $Context }
     if ($NeedExo -and $s.Exo) { $null=Invoke-PraExo -Context $Context -Operation Probe }
+    # The Exchange Online module is checked before anything is signed in to, so that a refused copy stops the run before the Graph sign-in too.
+    $exoModule = $null
+    if ($NeedExo -and -not $s.Exo) {
+        $Context.CurrentOperation='Connect-ExchangeOnline'
+        $exoModule = Get-PraExoVerifiedModule -Context $Context
+    }
     # Graph is connected before Exchange Online.
     if ($NeedGraph -and -not $s.Graph) {
         $Context.CurrentOperation='Connect-MgGraph'
@@ -1777,11 +1783,14 @@ function Connect-PraCloudSession {
         if ($null -ne (Microsoft.Graph.Authentication\Get-MgContext -ErrorAction Stop)) { throw 'A Microsoft Graph session already exists in this console: run the tool in a new PowerShell 7 window.' }
         $connect=@{ TenantId=$tenant; ContextScope='Process'; NoWelcome=$true; ErrorAction='Stop' }
         if ($app) { $connect.ClientId=$app; $connect.CertificateThumbprint=$thumb } else { $connect.Scopes=@('User.Read.All') }
+        $wamChanged=$false; $wamPrevious=$false
         if (-not $app) {
             # Exo.DisableWAM is the one opt-in for the browser sign-in: Exchange Online gets -DisableWAM, Microsoft Graph gets its own option.
+            # The Graph option is kept by the module in the profile of the user: it is read, set for this sign-in only, and put back after it.
             $disableWam=Get-PraValue (Get-PraValue $Context.Config 'Exo' @{}) 'DisableWAM' $false
             if ($disableWam -isnot [bool]) { throw 'Exo.DisableWAM must be $true or $false.' }
-            if ($disableWam) { Microsoft.Graph.Authentication\Set-MgGraphOption -DisableLoginByWAM $true }
+            $wamPrevious=[bool](Get-PraValue (Microsoft.Graph.Authentication\Get-MgGraphOption) 'DisableLoginByWAM' $false)
+            if ($wamPrevious -ne $disableWam) { Microsoft.Graph.Authentication\Set-MgGraphOption -DisableLoginByWAM $disableWam; $wamChanged=$true }
             Show-PraSignInNotice -Service 'Microsoft Graph' -Browser $disableWam
         }
         $s.GraphAttempted=$true
@@ -1792,7 +1801,13 @@ function Connect-PraCloudSession {
             }
             throw
         }
-        finally { $s.GraphContext=Microsoft.Graph.Authentication\Get-MgContext -ErrorAction Stop }
+        finally {
+            if ($wamChanged) {
+                try { Microsoft.Graph.Authentication\Set-MgGraphOption -DisableLoginByWAM $wamPrevious }
+                catch { $null = Write-PraLog -Context $Context -Message ('The Microsoft Graph option DisableLoginByWAM could not be put back to {0} (it is kept in the .mg folder of your profile): {1}' -f $wamPrevious, $_.Exception.Message) -Level Warning }
+            }
+            $s.GraphContext=Microsoft.Graph.Authentication\Get-MgContext -ErrorAction Stop
+        }
         $s.Graph=$true
         Assert-PraGraphSession $Context
         $null = Write-PraLog -Context $Context -Message ('Microsoft Graph connected ({0}, tenant verified)' -f $(if ($app) { 'certificate' } else { [string](Get-PraValue $s.GraphContext 'Account' 'interactive') })) -Level Success
@@ -1810,7 +1825,6 @@ function Connect-PraCloudSession {
             $probe = Invoke-PraExo $Context 'Probe'
             if ((Get-PraValue $probe 'Connected' $false) -ne $true) { throw 'Exchange Online child process connection not confirmed.' }
         } else {
-            $exoModule = Get-PraExoVerifiedModule -Context $Context
             try { Import-PraVerifiedModule -Module $exoModule }
             catch {
                 if (Test-PraExoSecurityError $_) {
