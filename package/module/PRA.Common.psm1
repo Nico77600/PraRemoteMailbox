@@ -3168,6 +3168,7 @@ function Import-PraTransferPackage {
     return [pscustomobject][ordered]@{
         Kind = $info.Kind; BatchId = $info.BatchId; Folders = [string[]]$info.FolderPaths; Created = [string[]]$info.Created; Existing = [string[]]$info.Existing
         Name = $info.Name; Direction = $info.Direction; Sha256 = $info.Sha256; Fingerprint = $info.Fingerprint; CreatedUtc = $info.CreatedUtc; Entries = @($info.Entries); Selection = $info.Selection
+        TenantId = $info.TenantId; DomainSid = $info.DomainSid; DomainDnsRoot = $info.DomainDnsRoot
     }
 }
 

@@ -391,7 +391,7 @@ $script:PraExoWorker = {
     # Used by the read of one mailbox and by the in-memory match of a bulk read: one rule set.
     function PickInactive {
         param([string]$Upn,[string]$ById,[object[]]$Guids,[bool]$GuidKept,[object[]]$Items)
-        $items=@($Items)
+        $items=@($Items | Where-Object { $null -ne $_ })
         $earlier={ param([int]$Count) @{ Found=$false; Type=$null; Holds=@(); IsInactive=$false; Litigation=$false; RetentionHold=$false; HasAddresses=$false; Addresses=[string[]]@(); EarlierAccount=$true; EarlierCount=$Count } }
         if ($ById) {
             $own = @($items | Where-Object { SameIgnoreCase ([string](V $_ 'ExternalDirectoryObjectId' '')) $ById })
@@ -489,7 +489,8 @@ $script:PraExoWorker = {
         else { $items = @(Get-EXOMailbox -Filter (ExactFilter $Upn) -Properties $properties -ResultSize Unlimited -ErrorAction Stop) }
         $inactiveByUpn = $false
         if ($Hold -and $items.Count -eq 0) {
-            $candidates = if (HasQuote $Upn) { @(InactiveMailboxByUpn $Upn $properties) } else { @(Get-EXOMailbox -Filter (ExactFilter $Upn) -Properties $properties -ResultSize Unlimited -InactiveMailboxOnly -ErrorAction Stop) }
+            # The candidates are always an array: the value of an `if` that outputs nothing is $null, and PickInactive would then count one item.
+            $candidates = @(if (HasQuote $Upn) { InactiveMailboxByUpn $Upn $properties } else { Get-EXOMailbox -Filter (ExactFilter $Upn) -Properties $properties -ResultSize Unlimited -InactiveMailboxOnly -ErrorAction Stop })
             $recordedGuids = V $P 'MailboxGuids' @()
             $pick = PickInactive $Upn $byId $recordedGuids ([bool](V $P 'GuidKept' $false)) $candidates
             if ($null -ne $pick.Earlier) { return $pick.Earlier }

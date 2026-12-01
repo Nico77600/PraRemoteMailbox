@@ -14954,7 +14954,15 @@ Export-ModuleMember -Function Get-EXOMailbox, Get-EXORecipient, Get-Mailbox, Get
             param($Identity, $ExternalDirectoryObjectId, $Filter, $Properties, $ResultSize, $InactiveMailboxOnly, $UserPrincipalName)
             $global:PraGate.G320Calls.Add([pscustomobject]@{ Filter = [string]$Filter; Id = [string]$ExternalDirectoryObjectId; Upn = [string]$UserPrincipalName; Inactive = [bool]$InactiveMailboxOnly; Properties = @($Properties); ResultSize = [string]$ResultSize })
             $store = @($global:PraGate.G320Store | Where-Object { [bool]$_.IsInactiveMailbox -eq [bool]$InactiveMailboxOnly })
-            if ($ExternalDirectoryObjectId) { return @($store | Where-Object { $_.ExternalDirectoryObjectId -ieq $ExternalDirectoryObjectId }) }
+            if ($ExternalDirectoryObjectId) {
+                $byIdHit = @($store | Where-Object { $_.ExternalDirectoryObjectId -ieq $ExternalDirectoryObjectId })
+                if (-not $byIdHit.Count -and $global:PraGate.ContainsKey('G320IdAbsent404') -and $global:PraGate.G320IdAbsent404) {
+                    $message = "Error executing request. The operation couldn't be performed because object '$ExternalDirectoryObjectId' couldn't be found on 'SYNTHETIC'."
+                    $payload = @{ error = @{ code = 'NotFound'; message = $message; details = @(@{ code = 'Context'; message = ('Ex6F9304|Microsoft.Exchange.Configuration.Tasks.ManagementObjectNotFoundException|' + $message); target = '' }) } }
+                    throw ('Error while querying REST service. HttpStatusCode=404 ErrorMessage=' + ($payload | ConvertTo-Json -Depth 6 -Compress))
+                }
+                return $byIdHit
+            }
             if ($UserPrincipalName) {
                 # The service does not narrow a read of the inactive mailboxes by the UPN selector: every inactive mailbox comes back.
                 if ($InactiveMailboxOnly) { return @($store) }
@@ -15022,6 +15030,7 @@ Export-ModuleMember -Function Get-EXOMailbox, Get-EXORecipient, Get-Mailbox, Get
         $global:PraGate.G320RecipientCalls = New-Object 'Collections.Generic.List[object]'
         $global:PraGate.G320Recipients = @{}
         $global:PraGate.G320SharedMailbox = $null
+        $global:PraGate.G320IdAbsent404 = $false
         InModuleScope PRA.Cloud { $script:PraInactiveCache = $null }
     }
     AfterAll {
@@ -15185,6 +15194,23 @@ Export-ModuleMember -Function Get-EXOMailbox, Get-EXORecipient, Get-Mailbox, Get
         $byName.Count | Should -Be 1
         $byName[0].Filter | Should -BeExactly ''
         @($global:PraGate.G320RecipientCalls | Where-Object { $_.Filter -and $_.Filter -like 'Name -eq*' }).Count | Should -Be 0
+    }
+    It 'answers "no mailbox" for an object that has no mailbox, active or inactive, on every lookup path, never an error: <Case> (<Operation>)' -ForEach @(
+        @{ Case = 'a UPN without an apostrophe, no account id'; Upn = 'user77@gate.invalid'; Ids = @{}; Absent404 = $false; Operation = 'Hold' }
+        @{ Case = 'a UPN without an apostrophe, no account id'; Upn = 'user77@gate.invalid'; Ids = @{}; Absent404 = $false; Operation = 'Mailbox' }
+        @{ Case = 'a UPN without an apostrophe, the account id answers an empty result'; Upn = 'user77@gate.invalid'; Ids = @{ 'user77@gate.invalid' = 'aaaaaaaa-0000-0000-0000-000000000077' }; Absent404 = $false; Operation = 'Hold' }
+        @{ Case = 'a UPN without an apostrophe, the account id answers 404'; Upn = 'user77@gate.invalid'; Ids = @{ 'user77@gate.invalid' = 'aaaaaaaa-0000-0000-0000-000000000077' }; Absent404 = $true; Operation = 'Hold' }
+        @{ Case = 'a UPN without an apostrophe, the account id answers 404'; Upn = 'user77@gate.invalid'; Ids = @{ 'user77@gate.invalid' = 'aaaaaaaa-0000-0000-0000-000000000077' }; Absent404 = $true; Operation = 'Mailbox' }
+        @{ Case = 'a UPN with an apostrophe, no account id (the selector answers 404, the inactive list is empty)'; Upn = "O'Brien77@gate.invalid"; Ids = @{}; Absent404 = $false; Operation = 'Hold' }
+        @{ Case = 'a UPN with an apostrophe, no account id'; Upn = "O'Brien77@gate.invalid"; Ids = @{}; Absent404 = $false; Operation = 'Mailbox' }
+        @{ Case = 'a UPN with an apostrophe, the account id answers 404'; Upn = "O'Brien77@gate.invalid"; Ids = @{ "O'Brien77@gate.invalid" = 'aaaaaaaa-0000-0000-0000-000000000078' }; Absent404 = $true; Operation = 'Hold' }) {
+        $global:PraGate.G320Store = @((New-G320Mailbox 1 -Upn 'other@gate.invalid'), (New-G320Mailbox 2 -Upn 'inactive@gate.invalid' -Inactive $true -Id ''))
+        $global:PraGate.G320IdAbsent404 = $Absent404
+        $answer = Invoke-G320Worker $Operation @{ Upn = $Upn; VerifiedObjectIds = $Ids; MailboxGuids = [string[]]@(); GuidKept = $false; AbsenceConfirms = $true }
+        $answer.Found | Should -BeFalse
+        $answer.Type | Should -BeNullOrEmpty
+        @($answer.Holds).Count | Should -Be 0
+        if ($Operation -eq 'Hold') { @($global:PraGate.G320Calls | Where-Object { $_.Inactive }).Count | Should -BeGreaterThan 0 -Because 'the inactive mailboxes are looked at too' }
     }
     It 'lists the inactive mailboxes once for the Exchange Online session of the run: an object read again, or another object, does not list them again, and the UPN is matched whatever its letter case' {
         $global:PraGate.G320Store = @((New-G320Mailbox 1 -Upn "O'Brien@Gate.Invalid" -Inactive $true -Id ''), (New-G320Mailbox 3 -Upn "d'arcy@gate.invalid" -Inactive $true -Id ''))
@@ -23650,7 +23676,7 @@ Export-ModuleMember -Function Get-ADDomain
         Import-Module (Join-Path $folder 'ActiveDirectory.psm1') -Force -Global
         $tokens = $null; $errors = $null
         $entryAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $global:PraGate.Package 'Invoke-PraRemoteMailbox.ps1'), [ref]$tokens, [ref]$errors)
-        $script:OriginFunctions = (@('Write-PraBatchOrigin', 'Stop-PraBatchOrigin') | ForEach-Object {
+        $script:OriginFunctions = (@('Get-PraPackageIdentity', 'Write-PraBatchOrigin', 'Stop-PraBatchOrigin') | ForEach-Object {
                 $name = $_
                 $entryAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true)[0].Extent.Text
             }) -join "`n"
@@ -23707,10 +23733,9 @@ Export-ModuleMember -Function Get-ADDomain
         function Test-PraBatchOrigin { param($Context, $Source, [switch]$IdentityOnly, [switch]$ResolveGroups) [pscustomobject]@{ ConfigMatch = [string[]]@(); Identity = [string[]]@(); Groups = [string[]]@() } }
         function Write-PraItem { param($Context, $Status, $Icon, $Text) $global:PraGate.G331dItems.Add([string]$Status + '|' + $Text) }
         function Get-PraCommandLine { param($ActionName, $PhaseName, $ModeName, $BatchId, [switch]$KeepFilters) 'the next command' }
-        $script:PackageIdentity = $Package
         $script:PackageArgument = 'package.zip'
         $Action = 'Finalize'; $Phase = ''; $Batch = ''
-        $context = @{ Config = @{ Transfer = @{ RequireConfigMatch = $false; RequireSameDomain = $Setting }; Cloud = @{ TenantId = '' } }; AllowMutation = $Apply; DomainSid = $Run.DomainSid; DomainDnsRoot = $Run.DomainDnsRoot; Source = [pscustomobject]@{ Data = [pscustomobject]@{} } }
+        $context = @{ Config = @{ Transfer = @{ RequireConfigMatch = $false; RequireSameDomain = $Setting }; Cloud = @{ TenantId = '' } }; AllowMutation = $Apply; DomainSid = $Run.DomainSid; DomainDnsRoot = $Run.DomainDnsRoot; PackageIdentity = $Package; Source = [pscustomobject]@{ Data = [pscustomobject]@{} } }
         $message = ''
         try { Write-PraBatchOrigin -Source $context.Source } catch { $message = $_.Exception.Message }
         @($global:PraGate.G331dItems | Where-Object { $_ -like 'Warn|This package records another domain*' }).Count | Should -Be $(if ($Package -and $Run.DomainSid) { $Warnings } else { 0 })
@@ -23734,10 +23759,9 @@ Export-ModuleMember -Function Get-ADDomain
         function Test-PraBatchOrigin { param($Context, $Source, [switch]$IdentityOnly, [switch]$ResolveGroups) [pscustomobject]@{ ConfigMatch = [string[]]@(); Identity = [string[]]@(); Groups = [string[]]@() } }
         function Write-PraItem { param($Context, $Status, $Icon, $Text) $global:PraGate.G331dItems.Add([string]$Status + '|' + $Text) }
         function Get-PraCommandLine { param($ActionName, $PhaseName, $ModeName, $BatchId, [switch]$KeepFilters) 'the next command' }
-        $script:PackageIdentity = $Package
         $script:PackageArgument = 'package.zip'
         $Action = 'Finalize'; $Phase = ''; $Batch = ''
-        $context = @{ Config = @{ Transfer = @{ RequireConfigMatch = $false; RequireSameDomain = $Setting }; Cloud = @{ TenantId = '' } }; AllowMutation = $Apply; Source = [pscustomobject]@{ Data = [pscustomobject]@{} } }
+        $context = @{ Config = @{ Transfer = @{ RequireConfigMatch = $false; RequireSameDomain = $Setting }; Cloud = @{ TenantId = '' } }; AllowMutation = $Apply; PackageIdentity = $Package; Source = [pscustomobject]@{ Data = [pscustomobject]@{} } }
         $message = ''
         try { Write-PraBatchOrigin -Source $context.Source -DomainRead } catch { $message = $_.Exception.Message }
         @($global:PraGate.G331dItems | Where-Object { $_ -like 'Warn|This package records the domain *, but this run could not read the domain of its Active Directory server*' }).Count | Should -Be $Warns
@@ -23761,10 +23785,9 @@ Export-ModuleMember -Function Get-ADDomain
         function Test-PraBatchOrigin { param($Context, $Source, [switch]$IdentityOnly, [switch]$ResolveGroups) [pscustomobject]@{ ConfigMatch = [string[]]@(); Identity = [string[]]@(); Groups = [string[]]@() } }
         function Write-PraItem { param($Context, $Status, $Icon, $Text) $global:PraGate.G331dItems.Add([string]$Status + '|' + $Text) }
         function Get-PraCommandLine { param($ActionName, $PhaseName, $ModeName, $BatchId, [switch]$KeepFilters) 'the next command' }
-        $script:PackageIdentity = $Package
         $script:PackageArgument = 'package.zip'
         $Action = 'Finalize'; $Phase = ''; $Batch = ''
-        $context = @{ Config = @{ Transfer = @{ RequireConfigMatch = $false; RequireSameDomain = $Setting }; Cloud = @{ TenantId = '' } }; AllowMutation = $Apply; DomainSid = $Run.DomainSid; DomainDnsRoot = $Run.DomainDnsRoot; Source = [pscustomobject]@{ Data = [pscustomobject]@{} } }
+        $context = @{ Config = @{ Transfer = @{ RequireConfigMatch = $false; RequireSameDomain = $Setting }; Cloud = @{ TenantId = '' } }; AllowMutation = $Apply; DomainSid = $Run.DomainSid; DomainDnsRoot = $Run.DomainDnsRoot; PackageIdentity = $Package; Source = [pscustomobject]@{ Data = [pscustomobject]@{} } }
         $message = ''
         try { Write-PraBatchOrigin -Source $context.Source -DomainRead } catch { $message = $_.Exception.Message }
         @($global:PraGate.G331dItems | Where-Object { $_ -like 'Warn|This package records only the *of its domain*could not be compared*' }).Count | Should -Be $Warns
@@ -23783,13 +23806,119 @@ Export-ModuleMember -Function Get-ADDomain
     }
     It 'the entry script keeps what the package records of the domain when it checks the package, reads the domain of the AD server before the comparison, and compares in the places where the batch is compared (static check of the production code)' {
         $text = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'Invoke-PraRemoteMailbox.ps1'))
-        $text | Should -Match '\$script:PackageIdentity = \[ordered\]@\{ DomainSid = \[string\]\(Get-PraValue \$package ''DomainSid'' ''''\); DomainDnsRoot = \[string\]\(Get-PraValue \$package ''DomainDnsRoot'' ''''\) \}'
+        $text | Should -Match '\$context\.PackageIdentity = \[ordered\]@\{ DomainSid = \[string\]\(Get-PraValue \$imported ''DomainSid'' ''''\); DomainDnsRoot = \[string\]\(Get-PraValue \$imported ''DomainDnsRoot'' ''''\) \}'
         $text | Should -Match 'Read-PraDomainIdentity -Context \$context -Server \(\[string\]\$context\.Server\) \}\r?\n\s+Write-PraBatchOrigin -Source \$context\.Source -IdentityOnly'
         $directory = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'module\PRA.Directory.psm1'))
         $directory | Should -Match 'Read-PraDomainIdentity -Context \$Context -Server \$server'
     }
 }
 
+Describe 'Release 3.3.1 - the domain that a transfer package records is compared with the domain of the AD server through the real import and the real entry script, and a refusal writes nothing (tampered packages, synthetic AD)' -Tag 'Release331' {
+    BeforeAll {
+        function script:Set-D331Package {
+            # A copy of a package whose transfer.json keys are set or removed, with its .sha256 recomputed (no .auth: the run does not authenticate).
+            param([string]$Path, [string]$Destination, [hashtable]$Set = @{}, [string[]]$Remove = @())
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $source = [IO.Compression.ZipFile]::OpenRead($Path); $data = [ordered]@{}
+            foreach ($entry in $source.Entries) { $memory = New-Object IO.MemoryStream; $stream = $entry.Open(); $stream.CopyTo($memory); $stream.Close(); $data[$entry.FullName] = $memory.ToArray() }
+            $source.Dispose()
+            $transfer = [Text.Encoding]::UTF8.GetString($data['transfer.json']) | ConvertFrom-Json -DateKind String
+            foreach ($key in $Set.Keys) { if ($transfer.PSObject.Properties[$key]) { $transfer.$key = $Set[$key] } else { $transfer | Add-Member -NotePropertyName $key -NotePropertyValue $Set[$key] } }
+            foreach ($key in $Remove) { [void]$transfer.PSObject.Properties.Remove($key) }
+            $data['transfer.json'] = [Text.Encoding]::UTF8.GetBytes(($transfer | ConvertTo-Json -Depth 8))
+            $file = [IO.File]::Open($Destination, 'CreateNew'); $archive = New-Object IO.Compression.ZipArchive($file, [IO.Compression.ZipArchiveMode]::Create)
+            foreach ($key in $data.Keys) { $item = $archive.CreateEntry($key); $writer = $item.Open(); $writer.Write($data[$key], 0, $data[$key].Length); $writer.Close() }
+            $archive.Dispose(); $file.Close()
+            [IO.File]::WriteAllText($Destination + '.sha256', (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash.ToLowerInvariant())
+        }
+        function script:Set-D331Config {
+            param($Runtime, [bool]$RequireSameDomain, [bool]$ReadDomain)
+            $original = $global:PraGate.D331ConfigText
+            $changed = $original
+            if ($RequireSameDomain) { $changed = $changed.Replace("Execution=@{Phase='Both'}", "Execution=@{Phase='Both'}`r`n Transfer=@{RequireSameDomain=`$true}") }
+            if ($ReadDomain) { $changed = $changed.Replace("DomainController=''", "DomainController='dc01.gate.invalid'") }
+            [IO.File]::WriteAllText($Runtime.ConfigPath, $changed, (New-Object Text.UTF8Encoding($true)))
+        }
+    }
+    BeforeEach {
+        if (-not $global:PraGate.ContainsKey('D331Runtime')) {
+            $global:PraGate.D331Runtime = New-GateRuntime -Name 'domain-331'
+            $global:PraGate.D331ConfigText = [IO.File]::ReadAllText($global:PraGate.D331Runtime.ConfigPath)
+            Set-D331Config $global:PraGate.D331Runtime $false $true
+            $first = Invoke-GateProcess $global:PraGate.D331Runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$global:PraGate.D331Runtime.ConfigPath} -TimeoutSeconds 120
+            $first.ExitCode | Should -Be 2 -Because ($first.Output + $first.Error)
+            $global:PraGate.D331Zip = [string]$first.MainResult.TransferPackage
+            $global:PraGate.D331Writes = @(Get-GateWrites $global:PraGate.D331Runtime).Count
+            $global:PraGate.D331Index = 0
+        }
+    }
+    It 'warns, stops or says that the Apply would stop, and never writes, for a package that records another domain, one half of it, or a domain that this run cannot read: <Case>' -ForEach @(
+        @{ Case = 'another SID, the setting off, a Preview: a warning'; Set = @{ DomainSid = 'S-1-5-21-1-2-3' }; Remove = @(); Required = $false; Read = $true; Mode = 'Preview'; Exit = @(0); Match = 'This package records another domain than this run knows \(S-1-5-21-1-2-3 in the file, S-1-5-21-100-200-300 here\)'; Blocker = $false }
+        @{ Case = 'another SID and another DNS name, the setting off, an Apply: two warnings, the run goes on'; Set = @{ DomainSid = 'S-1-5-21-1-2-3'; DomainDnsRoot = 'other.invalid' }; Remove = @(); Required = $false; Read = $true; Mode = 'Apply'; Exit = @(0, 2); Match = 'This package records another domain name than this run knows \(other\.invalid in the file, gate\.invalid here\)'; Blocker = $false }
+        @{ Case = 'another DNS name, the setting on, a Preview: a warning and the Apply is said to stop'; Set = @{ DomainDnsRoot = 'other.invalid' }; Remove = @(); Required = $true; Read = $true; Mode = 'Preview'; Exit = @(0); Match = 'An Apply of this run would stop here, before it writes anything: Transfer\.RequireSameDomain is on: This package records another domain name'; Blocker = $true }
+        @{ Case = 'another SID, the setting on, an Apply: it stops before any write'; Set = @{ DomainSid = 'S-1-5-21-1-2-3' }; Remove = @(); Required = $true; Read = $true; Mode = 'Apply'; Exit = @(1); Match = 'Transfer\.RequireSameDomain is on: This package records another domain than this run knows.*Nothing was changed'; Blocker = $false }
+        @{ Case = 'only a wrong SID recorded (the DNS name left out), the setting on, an Apply: it stops'; Set = @{ DomainSid = 'S-1-5-21-1-2-3' }; Remove = @('DomainDnsRoot'); Required = $true; Read = $true; Mode = 'Apply'; Exit = @(1); Match = 'Transfer\.RequireSameDomain is on: This package records another domain than this run knows'; Blocker = $false }
+        @{ Case = 'only a wrong DNS name recorded (the SID left out), the setting on, a Preview: the Apply is said to stop'; Set = @{ DomainDnsRoot = 'other.invalid' }; Remove = @('DomainSid'); Required = $true; Read = $true; Mode = 'Preview'; Exit = @(0); Match = 'An Apply of this run would stop here, before it writes anything: Transfer\.RequireSameDomain is on: This package records another domain name'; Blocker = $true }
+        @{ Case = 'the domain of the server cannot be read, the setting off, an Apply: a warning and the run goes on'; Set = @{}; Remove = @(); Required = $false; Read = $false; Mode = 'Apply'; Exit = @(0, 2); Match = 'This package records the domain gate\.invalid, but this run could not read the domain of its Active Directory server'; Blocker = $false }
+        @{ Case = 'the domain of the server cannot be read, the setting on, an Apply: it stops'; Set = @{}; Remove = @(); Required = $true; Read = $false; Mode = 'Apply'; Exit = @(1); Match = 'Transfer\.RequireSameDomain is on and this run could not read the domain of its Active Directory server, so it cannot check the domain that the package records\. Nothing was changed'; Blocker = $false }
+        @{ Case = 'the domain of the server cannot be read, the setting on, a Preview: the Apply is said to stop'; Set = @{}; Remove = @(); Required = $true; Read = $false; Mode = 'Preview'; Exit = @(0); Match = 'An Apply of this run would stop here, before it writes anything: Transfer\.RequireSameDomain is on and this run could not read the domain'; Blocker = $true }
+        @{ Case = 'the same domain, the setting on, an Apply: nothing to say'; Set = @{}; Remove = @(); Required = $true; Read = $true; Mode = 'Apply'; Exit = @(0, 2); Match = ''; Blocker = $false }) {
+        $runtime = $global:PraGate.D331Runtime
+        $global:PraGate.D331Index++
+        $variant = Join-Path $runtime.Root ('variant-' + $global:PraGate.D331Index + '.zip')
+        Set-D331Package -Path $global:PraGate.D331Zip -Destination $variant -Set $Set -Remove $Remove
+        Set-D331Config $runtime $Required $Read
+        $arguments = @{Action='Convert';Phase='AD';Mode=$Mode;ConfigPath=$runtime.ConfigPath;Batch=$variant}
+        if ($Mode -eq 'Apply') { $arguments['Force'] = $true }
+        $run = Invoke-GateProcess $runtime $arguments -TimeoutSeconds 120
+        $run.ExitCode | Should -BeIn $Exit -Because ($run.Output + $run.Error)
+        $flat = $run.Output -replace '\s+', ' '
+        if ($Match) { $flat | Should -Match $Match }
+        else { $flat | Should -Not -Match 'records another domain|could not read the domain|RequireSameDomain is on' }
+        @(Get-GateWrites $runtime).Count | Should -Be $global:PraGate.D331Writes -Because 'no write to Active Directory'
+    }
+    It 'hands the domain that a package records to the entry script through the result of the real import, with the tenant, and not through a variable of the check that runs inside it' {
+        $work = Join-Path $global:PraGate.Root ('import-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $null = New-Item -ItemType Directory -Path $work -Force
+        $id = 'aaaaaaaa11111111aaaaaaaa11111111'
+        $folder = Join-Path $work "src\Batch-$id"
+        $null = New-Item -ItemType Directory -Path $folder -Force
+        [IO.File]::WriteAllText((Join-Path $folder 'Convert-x.json'), '{"a":1}')
+        $identity = [ordered]@{ TenantId = '11111111-2222-3333-4444-555555555555'; DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }
+        $package = New-PraTransferPackage -Kind Convert -Environment LAB -BatchId $id -Folders $folder -OutboxFolder (Join-Path $work 'out') -Identity $identity
+        $seen = New-Object 'Collections.Generic.List[string]'
+        $imported = Import-PraTransferPackage -Path $package.Path -BackupFolder (Join-Path $work 'backups') -Environment LAB -ExpectedKind Convert -BeforeExtract { param($info) $seen.Add([string]$info.DomainSid) }
+        $seen.Count | Should -Be 1
+        $seen[0] | Should -BeExactly 'S-1-5-21-100-200-300'
+        $imported.TenantId | Should -BeExactly '11111111-2222-3333-4444-555555555555'
+        $imported.DomainSid | Should -BeExactly 'S-1-5-21-100-200-300'
+        $imported.DomainDnsRoot | Should -BeExactly 'gate.invalid'
+        $entry = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'Invoke-PraRemoteMailbox.ps1'))
+        $entry | Should -Not -Match '\$script:PackageIdentity' -Because 'a variable that the check inside the import writes is not the one that the run reads'
+        $entry | Should -Match '\$context\.PackageIdentity = \[ordered\]@\{ DomainSid = \[string\]\(Get-PraValue \$imported ''DomainSid'' ''''\)'
+    }
+    It 'a Finalize package records the domain of the package that the cloud server imported, when that server cannot read a domain, and never replaces a domain that it read itself' {
+        $entry = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'Invoke-PraRemoteMailbox.ps1'))
+        $function = [regex]::Match($entry, '(?s)function Get-PraPackageIdentity \{.*?\r?\n\}\r?\n\r?\nfunction Get-PraCarriedIdentity \{.*?\r?\n\}\r?\n').Value
+        $function | Should -Not -BeNullOrEmpty
+        $answers = & {
+            . ([scriptblock]::Create($function))
+            $context = @{ Config = @{ Cloud = @{ TenantId = '11111111-2222-3333-4444-555555555555' } } }
+            $none = Get-PraCarriedIdentity
+            $context['PackageIdentity'] = [ordered]@{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = '' }
+            $carried = Get-PraCarriedIdentity
+            $context['DomainSid'] = 'S-1-5-21-7-8-9'; $context['DomainDnsRoot'] = 'read.invalid'
+            $own = Get-PraCarriedIdentity
+            [pscustomobject]@{ None = $none; Carried = $carried; Own = $own }
+        }
+        @($answers.None.Keys) | Should -BeExactly @('TenantId')
+        $answers.Carried['DomainSid'] | Should -BeExactly 'S-1-5-21-100-200-300'
+        $answers.Carried.Contains('DomainDnsRoot') | Should -BeFalse -Because 'what the package does not record is not made up'
+        $answers.Own['DomainSid'] | Should -BeExactly 'S-1-5-21-7-8-9'
+        $answers.Own['DomainDnsRoot'] | Should -BeExactly 'read.invalid'
+        $entry | Should -Match "-Identity \`$\(if \(Test-PraOrdinalEqual \`$Kind 'Finalize'\) \{ Get-PraCarriedIdentity \}" -Because 'only the Finalize package carries it'
+    }
+}
 Describe 'Release 3.3.1 - the plan says how many SendAs holders come only from inheritance and are not reproduced, once, and never blocks (production Directory module, synthetic AD)' -Tag 'Release331' {
     BeforeEach {
         $global:PraGate.Runtime = New-GateRuntime -Name 'inherited-331' -Shared13

@@ -817,6 +817,23 @@ function Copy-PraBackupBundle {
     }
 }
 
+function Get-PraPackageIdentity {
+    <# What the package that this run imported records of its domain (DomainSid, DomainDnsRoot), or $null when this run imported no package. Kept in the context: the check that runs inside the import cannot write a variable of this script. #>
+    return (Get-PraValue $context 'PackageIdentity' $null)
+}
+
+function Get-PraCarriedIdentity {
+    <# The tenant and the domain that this run knows, and, for the domain that this server cannot read (the cloud server has no domain controller), the one that the package it imported records: what the AD server then compares. #>
+    $identity = Get-PraRunIdentity -Context $context
+    if ($null -ne (Get-PraPackageIdentity)) {
+        foreach ($key in @('DomainSid', 'DomainDnsRoot')) {
+            $carried = [string](Get-PraValue (Get-PraPackageIdentity) $key '')
+            if (-not $identity.Contains($key) -and $carried) { $identity[$key] = $carried }
+        }
+    }
+    return $identity
+}
+
 function Save-PraFinalizePackage {
     <#
     .SYNOPSIS
@@ -845,7 +862,7 @@ function Save-PraFinalizePackage {
         SourceBackupFile = [IO.Path]::GetFileName($context.Source.Path); SourceBackupHash = $context.Source.Hash
         StateFile = [IO.Path]::GetFileName($proof.Path); StateHash = $proof.Hash; Items = $items
     }
-    $runIdentity = Get-PraRunIdentity -Context $context
+    $runIdentity = Get-PraCarriedIdentity
     foreach ($identityKey in @($runIdentity.Keys)) { $manifest[[string]$identityKey] = [string]$runIdentity[$identityKey] }
     Write-PraImmutableFile $path ($manifest | ConvertTo-Json -Depth 20) -Protect
     Write-PraImmutableFile ($path + '.sha256') (Get-PraHash $path)
@@ -1054,16 +1071,16 @@ function Write-PraBatchOrigin {
     $origin = Test-PraBatchOrigin -Context $context -Source $Source -IdentityOnly:$IdentityOnly -ResolveGroups:(-not $IdentityOnly)
     $context.BatchOrigin = $origin
     # The domain that the transfer package records, against the domain that this run has now read from its domain controller (a package without those keys is not compared).
-    $packageDomain = @(if ($null -ne $script:PackageIdentity) { Get-PraIdentityDifference -Recorded $script:PackageIdentity -Current (Get-PraRunIdentity -Context $context) -What 'package' -Only @('DomainSid', 'DomainDnsRoot') })
+    $packageDomain = @(if ($null -ne (Get-PraPackageIdentity)) { Get-PraIdentityDifference -Recorded (Get-PraPackageIdentity) -Current (Get-PraRunIdentity -Context $context) -What 'package' -Only @('DomainSid', 'DomainDnsRoot') })
     # A run that connected to Active Directory and still has no domain to compare with cannot say whether the package comes from this domain.
     $domainUnread = ''; $domainUnreadStop = ''
-    if ($DomainRead -and $null -ne $script:PackageIdentity) {
-        $recordedDomain = @(@([string](Get-PraValue $script:PackageIdentity 'DomainDnsRoot' ''), [string](Get-PraValue $script:PackageIdentity 'DomainSid' '')) | Where-Object { $_ })
+    if ($DomainRead -and $null -ne (Get-PraPackageIdentity)) {
+        $recordedDomain = @(@([string](Get-PraValue (Get-PraPackageIdentity) 'DomainDnsRoot' ''), [string](Get-PraValue (Get-PraPackageIdentity) 'DomainSid' '')) | Where-Object { $_ })
         $runDomain = Get-PraRunIdentity -Context $context
         $kinds = @(@('DomainSid', 'SID'), @('DomainDnsRoot', 'DNS name'))
-        $recordedKinds = @($kinds | Where-Object { [string](Get-PraValue $script:PackageIdentity $_[0] '') } | ForEach-Object { $_[1] })
+        $recordedKinds = @($kinds | Where-Object { [string](Get-PraValue (Get-PraPackageIdentity) $_[0] '') } | ForEach-Object { $_[1] })
         $runKinds = @($kinds | Where-Object { $runDomain.Contains($_[0]) } | ForEach-Object { $_[1] })
-        $comparable = @($kinds | Where-Object { [string](Get-PraValue $script:PackageIdentity $_[0] '') -and $runDomain.Contains($_[0]) }).Count
+        $comparable = @($kinds | Where-Object { [string](Get-PraValue (Get-PraPackageIdentity) $_[0] '') -and $runDomain.Contains($_[0]) }).Count
         if ($recordedKinds.Count -and $runKinds.Count -and -not $comparable) {
             $domainUnread = 'This package records only the {0} of its domain ({1}), but this run could read only the {2} of the domain of its Active Directory server ({3}), so the two could not be compared. Check that the account can read the whole domain (the Detail line of the log says what could not be read), or use a package written by this version, then run the same command again. Transfer.RequireSameDomain = $true makes this a refusal.' -f ($recordedKinds -join ' and '), $recordedDomain[0], ($runKinds -join ' and '), (@($kinds | Where-Object { $runDomain.Contains($_[0]) } | ForEach-Object { [string]$runDomain[$_[0]] })[0])
             $domainUnreadStop = 'Transfer.RequireSameDomain is on and this run read only the {0} of the domain of its Active Directory server while the package records only the {1}, so it cannot check the domain that the package records' -f ($runKinds -join ' and '), ($recordedKinds -join ' and ')
@@ -1199,7 +1216,7 @@ function Publish-PraTransferPackage {
         else { $selectedScope = if ($selectedIdentity -or -not (Test-PraSelectionNarrows)) { '' } else { Get-PraSelectionScope } }
         $selection = @{ Identity = $selectedIdentity; Scope = $selectedScope }
         $package = New-PraTransferPackage -Kind $Kind -Environment $context.Config.Environment -BatchId $BatchId -Folders $Folders `
-            -OutboxFolder (Join-Path $context.BackupFolder 'Outbox') -NextCommand $(if ($command.Length -le 1000) { $command } else { '' }) -ToolVersion $context.Version -Identity (Get-PraRunIdentity -Context $context) -Selection $selection
+            -OutboxFolder (Join-Path $context.BackupFolder 'Outbox') -NextCommand $(if ($command.Length -le 1000) { $command } else { '' }) -ToolVersion $context.Version -Identity $(if (Test-PraOrdinalEqual $Kind 'Finalize') { Get-PraCarriedIdentity } else { Get-PraRunIdentity -Context $context }) -Selection $selection
         $context.TransferPackage = $package.Path; $context.TransferPackageKind = $Kind; $context.TransferPackageFingerprint = [string]$package.Fingerprint
         $context.TransferPackageIdentity = [string]$selection.Identity; $context.TransferPackageScope = [string]$selection.Scope
         Write-PraItem -Context $context -Status Ok -Icon Batch -Text ('Transfer package {0} written ({1}, checksums verified)' -f $package.Name, (Format-PraByteSize $package.SizeBytes)) -Detail $package.Path
@@ -1977,7 +1994,6 @@ $script:FromWindow = -not [string]::IsNullOrEmpty($env:PRA_EVENT_FILE)
 $script:PreviewPackage = ''
 $script:PackageArgument = ''
 $script:ImportedFolders = @()
-$script:PackageIdentity = $null
 $script:ImportUndo = $null
 $script:ConfirmBound = $PSBoundParameters.ContainsKey('Confirm')
 $script:ProtectiveKeys = @('Security.RequireProtectedFolders', 'Transfer.RequireLocalOriginal', 'Transfer.RequireConfigMatch', 'Transfer.RequireSameDomain', 'Transfer.Authenticate', 'Transfer.RequireAuthentication', 'Retention.RequireLiveCheck', 'Retention.CheckBeforeRecover', 'Logging.JournalChain', 'Logging.RequireJournalChain')
@@ -2222,8 +2238,6 @@ try {
             $origin = Test-PraPackageOrigin -Package $package -ExpectedFingerprint ([string]$ExpectedFingerprint)
             $context.PackageFingerprint = [string]$origin.Fingerprint
             foreach ($line in @($origin.Information)) { Write-PraItem -Context $context -Status Info -Icon Batch -Text $line }
-            # The domain of this run is read from the domain controller later: what the package records of it is kept to be compared then (Write-PraBatchOrigin).
-            $script:PackageIdentity = [ordered]@{ DomainSid = [string](Get-PraValue $package 'DomainSid' ''); DomainDnsRoot = [string](Get-PraValue $package 'DomainDnsRoot' '') }
             $differences = @(Get-PraIdentityDifference -Recorded $package -Current (Get-PraRunIdentity -Context $context) -What 'package')
             foreach ($line in $differences) { Write-PraItem -Context $context -Status Warn -Icon Config -Text $line }
             $authVerdict = Test-PraAuthFile -Path $packagePath -FileKind ('Package:' + [string]$package.Kind) -BatchId ([string]$package.BatchId) -CreatedUtc ([string]$package.CreatedUtc) -Sha256 ([string]$package.Sha256) -What 'transfer package'
@@ -2241,6 +2255,8 @@ try {
             if ($leftover.Success) { $context.NextSteps = @(Get-PraLeftoverFolderStep -Root $importRoot -Name $leftover.Groups['name'].Value -Mode $effectiveMode -Phase $Phase); $context.NextOnFailure = $true; $context.NoChangeMade = $true }
             throw
         }
+        # The domain of this run is read from the domain controller later: what the package records of it is kept to be compared then (Write-PraBatchOrigin). It is taken from the result of the import, never from the check that runs inside it (that check runs in the scope of the module).
+        $context.PackageIdentity = [ordered]@{ DomainSid = [string](Get-PraValue $imported 'DomainSid' ''); DomainDnsRoot = [string](Get-PraValue $imported 'DomainDnsRoot' '') }
         # What this import leaves behind is taken back when the run stops before it has loaded the package (see Undo-PraRunImport).
         if ((Test-PraOrdinalIgnoreCaseEqual $effectiveMode 'Apply')) { $script:ImportUndo = New-PraImportUndo -BackupFolder $importRoot -CreatedFolder @($imported.Created) -Entry @($imported.Entries) -MarkerPath @(Get-PraImportMarkerPath -BackupFolder $importRoot -BatchId ([string]$imported.BatchId) -FolderPath @($imported.Folders)) }
         Write-PraItem -Context $context -Status Ok -Icon Batch -Text ('Transfer package {0} verified (checksums, Environment, names): {1} folder(s) extracted, {2} already present and identical' -f $imported.Name, $imported.Created.Count, $imported.Existing.Count)
@@ -2324,7 +2340,7 @@ try {
         if (-not (Test-PraOrdinalEqual $context.Source.Data.Operation 'Convert')) { throw 'The batch to finish must be a Convert batch.' }
         if ($context.Source.Legacy) { throw 'This batch was written by an old version and has no AD proof (State file): it cannot be finished from here. Nothing was changed.' }
         $batchFolder = Split-Path $context.Source.Path -Parent
-        if ($null -ne $script:PackageIdentity -and -not [string](Get-PraValue $context 'DomainSid' '')) { Read-PraDomainIdentity -Context $context -Server ([string]$context.Server) }
+        if ($null -ne (Get-PraPackageIdentity) -and -not [string](Get-PraValue $context 'DomainSid' '')) { Read-PraDomainIdentity -Context $context -Server ([string]$context.Server) }
         Write-PraBatchOrigin -Source $context.Source -IdentityOnly -DomainRead
         $proofPath = Join-Path $batchFolder ('State-' + $context.Source.Data.BatchId + '.json')
         if (-not (Test-Path -LiteralPath $proofPath -PathType Leaf)) {
