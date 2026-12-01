@@ -8,15 +8,16 @@ a PATCH version fixes a defect. The backup formats have their own version (see t
 
 ### Fixed
 - A UPN or a name with an apostrophe (`o'brien@contoso.com`) is read correctly in Exchange Online; in the retention check, one such object no longer makes the search of the 49 others fail.
-- The cloud sign-in of the console no longer waits for ever with nothing on the screen when Windows Terminal is the default terminal application: the sign-in then uses the browser, and the console window says where it waits.
-- A module of the same name and version found earlier in the module path can no longer run inside the tool: the files of Microsoft Graph and ExchangeOnlineManagement must have a valid Microsoft signature before they are imported, by the full path of the checked copy, in the process and in the Exchange Online child process. The check takes a few seconds, once per run.
+- An interactive cloud sign-in that waits behind other windows is easier to find: a notice in the cloud window says where it waits, and `Exo.DisableWAM` now also covers Microsoft Graph (`$true` signs in through the browser for both; the Graph option is set for the sign-in only and put back afterwards).
+- A module of the same name and version found earlier in the module path can no longer run inside the tool: the files of Microsoft Graph and ExchangeOnlineManagement must have a valid Microsoft signature before they are imported, by the full path of the checked copy, in the process and in the Exchange Online child process. The check takes a few seconds, once per run. The one file that Microsoft publishes unsigned (the Graph loader) is accepted only by its SHA-256: pinned for Microsoft.Graph.Authentication 2.41.1, or listed in the new `Security.AcceptedModuleFileHashes`.
 - A transfer package that records another domain than the one the AD server reads is warned about, and refused with `Transfer.RequireSameDomain`, before any write.
 
 ### Changed
 - The plan warns once about the SendAs holders of a shared mailbox that come only from inheritance and are not reproduced.
 - The CSV files show the control characters of a name as placeholders.
 - The retention gate counts the objects without a mailbox as covered, in both of its messages.
-- Guides: Windows Terminal, the interactive sign-in under `AllSigned`, the check of the modules, and the replication right that takes effect once it has replicated.
+- Guides: the interactive sign-in, the interactive sign-in under `AllSigned`, the check of the modules, and the replication right that takes effect once it has replicated.
+
 ## 3.3.0 — 2026-11-27
 
 **PowerShell 7.6 is now required.** Windows PowerShell 5.1 and PowerShell 7.5 are refused before any code runs: install PowerShell 7.6 LTS before replacing the package folder. Files written by older versions are still read, every new setting is optional, and a new check warns before it refuses.
