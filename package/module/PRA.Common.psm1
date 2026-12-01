@@ -2857,13 +2857,13 @@ function Get-PraRetentionProof {
         sets one) must agree with the proof; a -PolicyGuid that is not a GUID refuses it (PolicyGuidInvalid). -IgnoreProof (a file name, or a full path) leaves out the one proof it names, as if the file was not there;
         Ignored holds its full path.
     .OUTPUTS
-        Found (the newest proof is usable), Complete, Refusal, Reason, Path, Sha256, CreatedUtc, AgeHours, ObjectCount, CoveredCount, NoMailbox (objects that the proof says have no mailbox), Missing, Blocked (Upn, ObjectGuid, Verdict, Proof),
+        Found (the newest proof is usable), Complete, Refusal, Reason, Path, Sha256, CreatedUtc, AgeHours, ObjectCount, CoveredCount, NoMailboxCount (the objects of the whole proof that have no mailbox, like CoveredCount and ObjectCount), NoMailbox (those of them that this call asks about: all of them without -Row), Missing, Blocked (Upn, ObjectGuid, Verdict, Proof),
         PolicyGuid, Proofs (the proof that decided: Path, Sha256, CreatedUtc, PolicyGuid, ObjectCount), FutureDated, PolicyGuidInvalid, Candidates (files looked at, copies included) and Duplicates (copies counted once).
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Folder, [Parameter(Mandatory)][string]$BatchId, [Parameter(Mandatory)][string]$Environment,
         [ValidateRange(1, 720)][int]$MaxAgeHours = 24, [AllowEmptyCollection()][object[]]$Row, [hashtable]$Cache, [string]$SourceBackupHash = '', [string]$PolicyGuid = '', [string]$IgnoreProof = '', [string[]]$ExcludePath = @())
-    $result = [pscustomobject][ordered]@{ Found = $false; Complete = $false; Refusal = ''; Reason = ''; Path = ''; Sha256 = ''; CreatedUtc = [datetime]::MinValue; AgeHours = [double]0; ObjectCount = 0; CoveredCount = 0; NoMailbox = @(); Missing = [string[]]@(); Blocked = @(); PolicyGuid = [string[]]@(); Proofs = @(); FutureDated = $false; PolicyGuidInvalid = $false; RefusedPath = ''; Candidates = 0; Duplicates = 0
+    $result = [pscustomobject][ordered]@{ Found = $false; Complete = $false; Refusal = ''; Reason = ''; Path = ''; Sha256 = ''; CreatedUtc = [datetime]::MinValue; AgeHours = [double]0; ObjectCount = 0; CoveredCount = 0; NoMailboxCount = 0; NoMailbox = @(); Missing = [string[]]@(); Blocked = @(); PolicyGuid = [string[]]@(); Proofs = @(); FutureDated = $false; PolicyGuidInvalid = $false; RefusedPath = ''; Candidates = 0; Duplicates = 0
         Fingerprint = ''; Ignored = [string[]]@(); IgnoreNotApplied = ''; TenantId = ''; DomainSid = ''; DomainDnsRoot = '' }
     $wantedPolicy = [guid]::Empty
     if ($PolicyGuid -and (-not [guid]::TryParse($PolicyGuid, [ref]$wantedPolicy) -or $wantedPolicy -eq [guid]::Empty)) {
@@ -2954,7 +2954,7 @@ function Get-PraRetentionProof {
     }
     if ($why) { $result.Reason = ('{0}: {1}' -f $newest.File.Path, $why); $result.Refusal = $action; $result.RefusedPath = [string]$newest.File.Path; return $result }
     $result.Found = $true; $result.Path = $proof.Path; $result.Sha256 = $proof.Sha256; $result.CreatedUtc = $proof.CreatedUtc; $result.AgeHours = [Math]::Max(0.0, ($now - $proof.CreatedUtc).TotalHours)
-    $result.ObjectCount = $proof.ObjectCount; $result.CoveredCount = $proof.CoveredCount; $result.PolicyGuid = $proof.PolicyGuid
+    $result.ObjectCount = $proof.ObjectCount; $result.CoveredCount = $proof.CoveredCount; $result.NoMailboxCount = $proof.NoMailboxCount; $result.PolicyGuid = $proof.PolicyGuid
     $result.Fingerprint = Format-PraFingerprint ([string]$proof.Sha256); $result.TenantId = [string]$proof.TenantId; $result.DomainSid = [string]$proof.DomainSid; $result.DomainDnsRoot = [string]$proof.DomainDnsRoot
     $result.Proofs = @([pscustomobject]@{ Path = [string]$proof.Path; Sha256 = [string]$proof.Sha256; CreatedUtc = $proof.CreatedUtc; PolicyGuid = [string[]]@($proof.PolicyGuid); ObjectCount = [int]$proof.ObjectCount; Fingerprint = $result.Fingerprint; CoveredCount = [int]$proof.CoveredCount })
     $withRows = $PSBoundParameters.ContainsKey('Row') -and $null -ne $Row

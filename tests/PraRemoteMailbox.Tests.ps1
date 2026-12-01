@@ -14310,6 +14310,21 @@ Describe 'Release 3.2.0 - the retention proof of the cloud server: written intac
         Remove-Item -LiteralPath 'Function:\New-E320Folder', 'Function:\New-E320Objects', 'Function:\New-E320Rows2' -ErrorAction SilentlyContinue
         $global:PraGate.Remove('E320BatchId')
     }
+    It 'counts the objects of the whole proof that have no mailbox in NoMailboxCount, whatever the rows that the call asks about: a proof of 3 objects and a Recover of 1' {
+        $folder = New-E320Folder
+        $objects = @((New-E320Objects 1 -Verdict 'Covered') + [pscustomobject]@{ ObjectGuid = '00000000-0000-0000-0000-000000000002'; Upn = 'User2@Contoso.Invalid'; Verdict = 'NoMailbox' } + [pscustomobject]@{ ObjectGuid = '00000000-0000-0000-0000-000000000003'; Upn = 'User3@Contoso.Invalid'; Verdict = 'NoMailbox' })
+        $null = Write-PraRetentionProof -Folder $folder -BatchId $global:PraGate.E320BatchId -SourceBackupHash 'abc' -Environment 'Prod' -Object $objects
+        $one = Get-PraRetentionProof -Folder @($folder) -BatchId $global:PraGate.E320BatchId -Environment 'PROD' -MaxAgeHours 24 -Row @([pscustomobject]@{ ObjectGuid = '00000000-0000-0000-0000-000000000002'; UserPrincipalName = 'user2@contoso.invalid' })
+        $one.Complete | Should -BeTrue
+        $one.ObjectCount | Should -Be 3
+        $one.CoveredCount | Should -Be 1
+        $one.NoMailboxCount | Should -Be 2 -Because 'it counts the proof, like ObjectCount and CoveredCount'
+        @($one.NoMailbox).Count | Should -Be 1 -Because 'it lists the objects of this Recover'
+        ([int]$one.CoveredCount + [int]$one.NoMailboxCount) | Should -Be $one.ObjectCount
+        $all = Get-PraRetentionProof -Folder @($folder) -BatchId $global:PraGate.E320BatchId -Environment 'PROD' -MaxAgeHours 24
+        $all.NoMailboxCount | Should -Be 2
+        @($all.NoMailbox).Count | Should -Be 2
+    }
     It 'writes the proof and its checksum file, never replaces a file, and reads it back whatever the letter case of the batch, the Environment and the UPNs' {
         $folder = New-E320Folder
         $written = Write-PraRetentionProof -Folder $folder -BatchId $global:PraGate.E320BatchId -SourceBackupHash 'abc' -Environment 'Prod' -PolicyGuid @('40000000000000000000000000000004') -Object (New-E320Objects 3)
@@ -18090,12 +18105,12 @@ Describe 'Release 3.3.0 - the entry script: what a package, a backup and a proof
             [IO.File]::WriteAllText($Runtime.StatePath, [Management.Automation.PSSerializer]::Serialize($Runtime.State, 35))
         }
         function script:New-C330Proof {
-            param($Runtime, $Bundles, [string]$Folder = '', [switch]$Tamper, [System.Collections.IDictionary]$Identity, [string]$Verdict = 'Covered')
+            param($Runtime, $Bundles, [string]$Folder = '', [switch]$Tamper, [System.Collections.IDictionary]$Identity, [string]$Verdict = 'Covered', [object[]]$ExtraObject = @())
             if (-not $Folder) { $Folder = Join-Path $Runtime.State.BackupFolder 'Inbox' }
             $source = Get-Content -LiteralPath $Bundles.Source -Raw | ConvertFrom-Json
             $hash = (Get-FileHash -LiteralPath $Bundles.Source -Algorithm SHA256).Hash.ToLowerInvariant()
             $objects = @($source.Records | ForEach-Object { [pscustomobject]@{ ObjectGuid = [string]$_.ObjectGuid; Upn = [string]$_.UserPrincipalName; Verdict = $Verdict } })
-            $parameters = @{ Folder = $Folder; BatchId = [string]$source.BatchId; SourceBackupHash = $hash; Environment = 'SYNTHETIC_GATE'; Object = $objects }
+            $parameters = @{ Folder = $Folder; BatchId = [string]$source.BatchId; SourceBackupHash = $hash; Environment = 'SYNTHETIC_GATE'; Object = @($objects + @($ExtraObject)) }
             if ($null -ne $Identity) { $parameters['Identity'] = $Identity }
             $written = Write-PraRetentionProof @parameters
             if ($Tamper) { [IO.File]::WriteAllText($written.Sidecar, ('0' * 64)) }
@@ -18217,6 +18232,17 @@ Describe 'Release 3.3.0 - the entry script: what a package, a backup and a proof
         (Get-C330Flat $run) | Should -Match 'the 2 object\(s\) that carry the retention tag are covered or have no mailbox to retain'
         (Get-C330Flat $run) | Should -Match ('Retention proof used: ' + [regex]::Escape((Split-Path $proof.Path -Leaf)) + ', fingerprint ' + [regex]::Escape($proof.Fingerprint) + ', \d+(\.\d)? hours old, 2 of 2 object\(s\) covered or without a mailbox in the proof, 2 object\(s\) needed by this Recover\.')
         (Get-C330Flat $run) | Should -Not -Match '0 of 2 object\(s\) covered'
+    }
+    It 'counts the whole proof in the message of the retention check when the proof holds more objects than the Recover: 3 of 3, never a count that mixes the proof and the rows' {
+        $context = New-GateContext $runtime; $context.BackupFolder = $runtime.State.BackupFolder
+        $bundles = New-GateSourceBundles $context
+        Remove-Item -LiteralPath $runtime.EventPath -Force -ErrorAction SilentlyContinue
+        $runtime.State.Case = 'RetentionUnverified'; Set-C330Converted $runtime $bundles
+        $extra = [pscustomobject]@{ ObjectGuid = '00000000-0000-0000-0000-0000000000f1'; Upn = 'elsewhere@gate.invalid'; Verdict = 'NoMailbox' }
+        $proof = New-C330Proof $runtime $bundles -Verdict 'NoMailbox' -ExtraObject @($extra)
+        $run = Invoke-GateProcess $runtime @{Action='Recover';Mode='Apply';Phase='AD';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=$bundles.Source}
+        $run.ExitCode | Should -BeIn @(0, 2) -Because (Get-C330Why $run)
+        (Get-C330Flat $run) | Should -Match ('Retention proof used: ' + [regex]::Escape((Split-Path $proof.Path -Leaf)) + ', fingerprint ' + [regex]::Escape($proof.Fingerprint) + ', \d+(\.\d)? hours old, 3 of 3 object\(s\) covered or without a mailbox in the proof, 2 object\(s\) needed by this Recover')
     }
     It 'a Recover on the AD server says what decided the retention check: the proof, its fingerprint, its age, what it covers, the route, and the three reasons to prefer a live answer' {
         $context = New-GateContext $runtime; $context.BackupFolder = $runtime.State.BackupFolder
