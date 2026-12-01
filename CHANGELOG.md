@@ -4,7 +4,7 @@ All notable changes of PRA Remote Mailbox. Author: Nicolas Fabert. Versions foll
 a MAJOR version changes the command line or the configuration file, a MINOR version adds a feature,
 a PATCH version fixes a defect. The backup formats have their own version (see the guide, annex D).
 
-## 3.3.1 — 2026-12-01
+## 3.3.1 — 2026-12-02
 
 ### Fixed
 - A UPN or a name with an apostrophe (`o'brien@contoso.com`) is read correctly in Exchange Online; in the retention check, one such object no longer makes the search of the 49 others fail.

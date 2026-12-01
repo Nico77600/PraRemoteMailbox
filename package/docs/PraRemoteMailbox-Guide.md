@@ -3,7 +3,7 @@ title: PRA Remote Mailbox
 subtitle: Administrator guide
 version: 3.3.1
 author: Nicolas Fabert
-updated: 2026-12-01
+updated: 2026-12-02
 runtime: PowerShell 7.6 (engine and window)
 safety: Backup before every change
 ---
