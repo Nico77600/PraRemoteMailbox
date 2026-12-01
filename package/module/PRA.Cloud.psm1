@@ -1447,7 +1447,7 @@ function Get-PraVerifiedModule {
         $unknownFiles = @(Get-PraList $check 'UnknownFiles')
         if ($unknownFiles.Count) {
             $unknownFile = $unknownFiles[0]
-            $Context['NextSteps'] = @($Context['NextSteps']) + @(Get-PraUnsignedFileAdvice -Module $Name -Version ([string]$module.Version) -Relative $unknownFile.Relative -Sha256 $unknownFile.Sha256 -Pinned (Get-PraPinnedModuleFileHash -Module $Name -Version ([string]$module.Version) -Relative $unknownFile.Relative))
+            $Context['NextSteps'] = @($Context['NextSteps']) + @(Get-PraUnsignedFileAdvice -Module $Name -Version ([string]$module.Version) -Relative $unknownFile.Relative -Sha256 $unknownFile.Sha256 -Pinned (Get-PraPinnedModuleFileHash -Module $Name -Version ([string]$module.Version) -Relative $unknownFile.Relative) -ModuleBase ([string]$module.ModuleBase))
         }
         $Context['NextOnFailure'] = $true
         throw ('{0} {1} ({2}) is not validly signed by Microsoft: {3} problem(s) in {4} file(s), first: {5}. The tool imports only a module whose files it has checked itself, so that a copy of the same name and version placed earlier in the module path cannot run in it. The module was not imported and no sign-in or call was made with it.' -f $Name, $module.Version, [string]$module.ModuleBase, $check.ProblemCount, $check.Checked, (@($check.Problems) -join '; '))
@@ -1844,9 +1844,7 @@ function Connect-PraCloudSession {
         $modules = Get-PraCloudModuleReport -MinExo ([string](Get-PraValue (Get-PraValue $Context.Config 'Exo' @{}) 'MinModuleVersion' '3.10.1')) -AcceptedHash @(Get-PraList (Get-PraValue $Context.Config 'Security' @{}) 'AcceptedModuleFileHashes')
         if (-not $modules.Graph.Ok) { throw $modules.Graph.Message }
         $graphVersion = [version]$modules.Graph.Version
-        foreach ($skippedGraph in @(Get-PraList $modules.Graph 'Skipped')) {
-            if ([version]$skippedGraph.Version -gt $graphVersion) { $null = Write-PraLog -Context $Context -Message ('Microsoft Graph {0} is installed but not used: the file {1} of Microsoft.Graph.Authentication {0} is {2} (SHA-256 {3}); Microsoft Graph {4} is used instead.' -f $skippedGraph.Version, $skippedGraph.Relative, $(if ($skippedGraph.Pinned) { 'not the one that Microsoft published for this version' } else { 'not known to this version of the tool' }), $skippedGraph.Sha256, $graphVersion) -Level Detail }
-        }
+        Write-PraGraphSkippedNotice -Context $Context -Skipped @(Get-PraList $modules.Graph 'Skipped') -UsedVersion $graphVersion
         foreach ($graphModule in @('Microsoft.Graph.Authentication', 'Microsoft.Graph.Users')) { Import-PraVerifiedModule -Module (Get-PraVerifiedModule -Context $Context -Name $graphModule -RequiredVersion $graphVersion) }
         Restore-PraGraphOption -Context $Context
         if ($null -ne (Microsoft.Graph.Authentication\Get-MgContext -ErrorAction Stop)) { throw 'A Microsoft Graph session already exists in this console: run the tool in a new PowerShell 7 window.' }
@@ -1859,8 +1857,17 @@ function Connect-PraCloudSession {
             $disableWam=Get-PraValue (Get-PraValue $Context.Config 'Exo' @{}) 'DisableWAM' $false
             if ($disableWam -isnot [bool]) { throw 'Exo.DisableWAM must be $true or $false.' }
             $wamPrevious=[bool](Get-PraValue (Microsoft.Graph.Authentication\Get-MgGraphOption) 'DisableLoginByWAM' $false)
-            if ($wamPrevious -ne $disableWam) { Write-PraGraphOptionMarker -Context $Context -Previous $wamPrevious; Microsoft.Graph.Authentication\Set-MgGraphOption -DisableLoginByWAM $disableWam; $wamChanged=$true }
-            Show-PraSignInNotice -Service 'Microsoft Graph' -Browser $disableWam
+            $wamWanted = $disableWam
+            if ($wamPrevious -ne $disableWam) {
+                # A marker that is still there keeps the value of an earlier sign-in that could not be put back: it is never overwritten, and the option is left as it is for this run.
+                $markerPath = Get-PraGraphOptionMarkerPath -Context $Context
+                if ([IO.File]::Exists($markerPath)) {
+                    $wamWanted = $wamPrevious
+                    $null = Write-PraLog -Context $Context -Level Detail -Message ('The Microsoft Graph option DisableLoginByWAM is left as it is for this sign-in: the file {0} still keeps the value to put back from an earlier sign-in, and it is not overwritten. Delete it, or put the option back with Set-MgGraphOption -DisableLoginByWAM, once you have checked the value.' -f $markerPath)
+                }
+                else { Write-PraGraphOptionMarker -Context $Context -Previous $wamPrevious; Microsoft.Graph.Authentication\Set-MgGraphOption -DisableLoginByWAM $disableWam; $wamChanged=$true }
+            }
+            Show-PraSignInNotice -Service 'Microsoft Graph' -Browser $wamWanted
         }
         $s.GraphAttempted=$true
         try { Microsoft.Graph.Authentication\Connect-MgGraph @connect | Out-Null }

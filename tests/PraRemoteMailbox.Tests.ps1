@@ -22900,7 +22900,7 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
         $common | Should -Not -Match 'Test-PraTerminalHostedConsole|Get-PraConsoleWindowClass|PseudoConsoleWindow'
         $cloud | Should -Not -Match 'Test-PraTerminalHostedConsole|BrowserOnly'
         ([regex]::Matches($cloud, 'Microsoft\.Graph\.Authentication\\Set-MgGraphOption -DisableLoginByWAM')).Count | Should -Be 3
-        $cloud | Should -Match 'if \(\$wamPrevious -ne \$disableWam\) \{ Write-PraGraphOptionMarker -Context \$Context -Previous \$wamPrevious; Microsoft\.Graph\.Authentication\\Set-MgGraphOption -DisableLoginByWAM \$disableWam'
+        $cloud | Should -Match '(?s)if \(\$wamPrevious -ne \$disableWam\) \{.*?Write-PraGraphOptionMarker -Context \$Context -Previous \$wamPrevious; Microsoft\.Graph\.Authentication\\Set-MgGraphOption -DisableLoginByWAM \$disableWam'
         (Get-Command -Module PRA.Common -Name 'Test-PraTerminalHostedConsole' -ErrorAction SilentlyContinue) | Should -BeNullOrEmpty
     }
     It 'writes a notice to the console screen without failing when the process has no console to write to' {
@@ -23028,6 +23028,31 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
         }
         @($global:PraGate.G331Calls) | Should -BeExactly @('Set=False')
         Test-Path -LiteralPath $marker | Should -BeFalse
+    }
+    It 'Microsoft Graph interactive sign-in: a marker that is still there is never overwritten, the option is left as it is for this run, and the sign-in goes on' {
+        $global:PraGate.G331Context.Config.Exo.DisableWAM = $true
+        $folder = $global:PraGate.G331Context.GraphOptionFolder
+        $null = New-Item -ItemType Directory -Path $folder -Force
+        $marker = Join-Path $folder 'pra-graphoption-restore.json'
+        [IO.File]::WriteAllText($marker, '{"Previous":true}')
+        $global:PraGate.G331Wam = $false
+        InModuleScope PRA.Cloud {
+            Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
+            Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name); Version = '2.41.1'; MinimumVersion = '' } }
+            Mock Import-PraVerifiedModule { }
+            Mock Get-MgContext { if (@($global:PraGate.G331Calls | Where-Object { $_ -like 'Connect-MgGraph*' }).Count) { [pscustomobject]@{ TenantId = '20000000-0000-0000-0000-000000000002'; ContextScope = 'Process'; ClientId = 'client'; Account = 'admin@gate.invalid'; AuthType = 'Delegated'; Scopes = @('User.Read.All') } } }
+            Mock Get-MgGraphOption { [pscustomobject]@{ DisableLoginByWAM = [bool]$global:PraGate.G331Wam } }
+            Mock Set-MgGraphOption { $global:PraGate.G331Calls.Add('Set=' + $DisableLoginByWAM); throw 'SYNTHETIC: the option file is locked' }
+            Mock Connect-MgGraph { $global:PraGate.G331Calls.Add('Connect-MgGraph') }
+            Mock Write-PraConsoleNotice { $global:PraGate.G331Notices.Add($Text) }
+            $env:PRA_OWN_CONSOLE = '1'
+            try { Connect-PraCloudSession $global:PraGate.G331Context $true $false } finally { $env:PRA_OWN_CONSOLE = $global:PraGate.G331Own }
+        }
+        @($global:PraGate.G331Calls) | Should -BeExactly @('Set=True', 'Connect-MgGraph') -Because 'one attempt to restore, no change of the option for this run, then the sign-in'
+        [IO.File]::ReadAllText($marker) | Should -BeExactly '{"Previous":true}' -Because 'the original value is kept'
+        $log = [IO.File]::ReadAllText($global:PraGate.G331Context.LogFile)
+        $log | Should -Match 'The Microsoft Graph option DisableLoginByWAM is left as it is for this sign-in: the file .*pra-graphoption-restore\.json still keeps the value to put back'
+        $global:PraGate.G331Notices[0] | Should -BeLike '*a Microsoft sign-in window may open*' -Because 'the option was not changed, so the notice does not promise the browser'
     }
     It 'Microsoft Graph interactive sign-in: no marker when the option already has the wanted value, and none for a certificate sign-in' -ForEach @(
         @{ Case = 'already true, wanted true'; Previous = $true; Wanted = $true; AppId = '' }
@@ -23303,8 +23328,8 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
         @{ Case = 'a newer pinned version and an older unknown one: the newer'; Versions = @('2.42.0:pinned', '2.41.1:unknown'); Accept = ''; Ok = $true; Picked = '2.42.0'; Skipped = @(); Like = '' }
         @{ Case = 'a newer unknown version that the operator lists, written in lower case: the newer'; Versions = @('2.42.0:unknown', '2.41.1:pinned'); Accept = '2.42.0'; Ok = $true; Picked = '2.42.0'; Skipped = @(); Like = '' }
         @{ Case = 'a newer version without the Users module is not coherent: the older'; Versions = @('2.42.0:nousers', '2.41.1:pinned'); Accept = ''; Ok = $true; Picked = '2.41.1'; Skipped = @(); Like = '' }
-        @{ Case = 'the pinned version with another file: refused, reinstall, never the list'; Versions = @('2.41.1:tampered'); Accept = ''; Ok = $false; Picked = ''; Skipped = @('2.41.1'); Like = '*Microsoft.Graph.Authentication 2.41.1 differs from the one that Microsoft published for this version*Reinstall the module from the PowerShell Gallery*Install-Module Microsoft.Graph.Authentication -RequiredVersion 2.41.1 -Force -Scope CurrentUser; Install-Module Microsoft.Graph.Users -RequiredVersion 2.41.1 -Force -Scope CurrentUser*' }
-        @{ Case = 'only versions that the tool does not know: refused, a pinned version or the list'; Versions = @('2.43.0:unknown', '2.42.0:unknown'); Accept = ''; Ok = $false; Picked = ''; Skipped = @('2.43.0', '2.42.0'); Like = '*Microsoft.Graph.Authentication 2.43.0 is published unsigned and its SHA-256 is *, which this version of the tool does not know. Either install a version of the module that the tool pins (Microsoft.Graph.Authentication 2.41.1): Install-Module Microsoft.Graph.Authentication -RequiredVersion 2.41.1 -Force -Scope CurrentUser; Install-Module Microsoft.Graph.Users -RequiredVersion 2.41.1 -Force -Scope CurrentUser, or, after you have checked that this file is the one Microsoft published, add its SHA-256 to Security.AcceptedModuleFileHashes*(1 other installed version(s) have the same problem: 2.42.0.)' }) {
+        @{ Case = 'the pinned version with another file: refused, reinstall, never the list'; Versions = @('2.41.1:tampered'); Accept = ''; Ok = $false; Picked = ''; Skipped = @('2.41.1'); Like = '*of Microsoft.Graph.Authentication 2.41.1 in *differs from the one that Microsoft published for this version*delete the folder *installing the module again does not remove it*Reinstall the module from the PowerShell Gallery*Install-Module Microsoft.Graph.Authentication -RequiredVersion 2.41.1 -Force -Scope CurrentUser; Install-Module Microsoft.Graph.Users -RequiredVersion 2.41.1 -Force -Scope CurrentUser*' }
+        @{ Case = 'only versions that the tool does not know: refused, a pinned version or the list'; Versions = @('2.43.0:unknown', '2.42.0:unknown'); Accept = ''; Ok = $false; Picked = ''; Skipped = @('2.43.0', '2.42.0'); Like = '*of Microsoft.Graph.Authentication 2.43.0 in *is published unsigned and its SHA-256 is *, which this version of the tool does not know. Either install a version of the module that the tool pins (Microsoft.Graph.Authentication 2.41.1): Install-Module Microsoft.Graph.Authentication -RequiredVersion 2.41.1 -Force -Scope CurrentUser; Install-Module Microsoft.Graph.Users -RequiredVersion 2.41.1 -Force -Scope CurrentUser, or, after you have checked that this file is the one Microsoft published, add its SHA-256 to Security.AcceptedModuleFileHashes*(1 other installed version(s) have the same problem: 2.42.0.)' }) {
         $root = Join-Path $global:PraGate.G331bTree ('pick-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
         $available = New-Object 'Collections.Generic.List[object]'
         $hashes = @{}
@@ -23317,8 +23342,8 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
             [IO.File]::WriteAllText((Join-Path $base 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll'), $content)
             $hashes[$ver] = (Get-FileHash -LiteralPath (Join-Path $base 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll')).Hash
             if ($kind -in 'pinned', 'tampered') { $pinnedHash = (Get-FileHash -InputStream ([IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes('the loader that Microsoft published')))).Hash }
-            $available.Add([pscustomobject]@{ Name = 'Microsoft.Graph.Authentication'; Version = [version]$ver; ModuleBase = $base })
-            if ($kind -ne 'nousers') { $available.Add([pscustomobject]@{ Name = 'Microsoft.Graph.Users'; Version = [version]$ver; ModuleBase = $base }) }
+            $available.Add([pscustomobject]@{ Name = 'MICROSOFT.GRAPH.AUTHENTICATION'; Version = [version]$ver; ModuleBase = $base })
+            if ($kind -ne 'nousers') { $available.Add([pscustomobject]@{ Name = 'microsoft.graph.users'; Version = [version]$ver; ModuleBase = $base }) }
         }
         $pins = @{}
         foreach ($entry in $Versions) { $ver, $kind = $entry -split ':'; if ($kind -in 'pinned', 'tampered') { $pins[$ver] = $pinnedHash } }
@@ -23335,7 +23360,75 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
         $report.Graph.Version | Should -BeExactly $Picked
         @($report.Graph.Skipped | ForEach-Object { $_.Version }) | Should -BeExactly @($Skipped)
         if ($Like) { $report.Graph.Message | Should -BeLike $Like }
-        if ($Like -like '*differs*') { $report.Graph.Message | Should -Not -Match 'AcceptedModuleFileHashes|add its SHA-256' }
+        if ($Like -like '*differs*') {
+            $report.Graph.Message | Should -BeLike ('*in ' + (Join-Path $root '2.41.1') + ' differs*delete the folder ' + (Join-Path $root '2.41.1') + ':*') $report.Graph.Message | Should -Not -Match 'AcceptedModuleFileHashes|add its SHA-256' }
+    }
+    It 'says a skipped version whose loader differs from a pin for that very version is a Warning that names the folder, once, and an unknown or unreadable one a Detail line (<Case>)' -ForEach @(
+        @{ Case = 'pinned and different'; Pinned = 'EF' * 32; Sha = 'AB' * 32; Reason = ''; Level = 'Warning'; Like = 'Microsoft Graph 2.42.0 found in C:\Mods\GRAPH\2.42.0 is not used: its file Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll is not the one that Microsoft published for this version*delete the folder C:\Mods\GRAPH\2.42.0. Microsoft Graph 2.41.1 is used instead.' }
+        @{ Case = 'not pinned'; Pinned = ''; Sha = 'AB' * 32; Reason = ''; Level = 'Detail'; Like = 'Microsoft Graph 2.42.0 is installed but not used: the file Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll of Microsoft.Graph.Authentication 2.42.0 is not known to this version of the tool*' }
+        @{ Case = 'unreadable'; Pinned = 'EF' * 32; Sha = ''; Reason = 'its file x could not be read (SYNTHETIC), so the tool cannot check it'; Level = 'Detail'; Like = 'Microsoft Graph 2.42.0 found in C:\Mods\GRAPH\2.42.0 is not used: its file x could not be read (SYNTHETIC), so the tool cannot check it. Microsoft Graph 2.41.1 is used instead.' }) {
+        $context = @{ Config = @{}; LogFile = (Join-Path $global:PraGate.G331bTree ('notice-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.log')); Warnings = 0; Issues = (New-Object 'Collections.Generic.List[object]') }
+        $skipped = [pscustomobject]@{ Version = '2.42.0'; Relative = 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll'; Sha256 = $Sha; Pinned = $Pinned; ModuleBase = 'C:\Mods\GRAPH\2.42.0'; Reason = $Reason }
+        $again = [pscustomobject]@{ Version = '2.42.0'; Relative = $skipped.Relative; Sha256 = $Sha; Pinned = $Pinned; ModuleBase = 'c:\mods\graph\2.42.0'; Reason = $Reason }
+        $lower = [pscustomobject]@{ Version = '2.40.0'; Relative = $skipped.Relative; Sha256 = $Sha; Pinned = $Pinned; ModuleBase = 'C:\Mods\GRAPH\2.40.0'; Reason = $Reason }
+        Write-PraGraphSkippedNotice -Context $context -Skipped @($skipped, $lower) -UsedVersion '2.41.1' 6>$null
+        Write-PraGraphSkippedNotice -Context $context -Skipped @($again) -UsedVersion '2.41.1' 6>$null
+        $log = [IO.File]::ReadAllText($context.LogFile)
+        $line = @($log -split "`r?`n" | Where-Object { $_ -like ('*[' + $(if ($Level -eq 'Warning') { 'WARN' } else { 'DETAIL' }) + ']*Microsoft Graph 2.4*') })
+        $line.Count | Should -Be 1 -Because 'once per version and folder (the folder in another letter case is the same folder), and never for a version below the one that is used'
+        $line[0] | Should -BeLike ('*' + $Like)
+        $context.Warnings | Should -Be $(if ($Level -eq 'Warning') { 1 } else { 0 })
+        if ($Level -eq 'Warning') { @($context.WarningList | Where-Object { $_.Message -like '*delete the folder C:\Mods\GRAPH\2.42.0*' }).Count | Should -Be 1 -Because 'the report lists it' }
+    }
+    It 'treats a loader that cannot be read as not usable, so that an older usable version is chosen, and says why (the file is held open by another process)' {
+        $root = Join-Path $global:PraGate.G331bTree ('locked-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $available = New-Object 'Collections.Generic.List[object]'
+        foreach ($ver in '2.42.0', '2.41.1') {
+            $base = Join-Path $root $ver
+            $null = New-Item -ItemType Directory -Path (Join-Path $base 'Dependencies\Core') -Force
+            [IO.File]::WriteAllText((Join-Path $base 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll'), $(if ($ver -eq '2.41.1') { 'the loader that Microsoft published' } else { 'newer' }))
+            $available.Add([pscustomobject]@{ Name = 'Microsoft.Graph.Authentication'; Version = [version]$ver; ModuleBase = $base })
+            $available.Add([pscustomobject]@{ Name = 'Microsoft.Graph.Users'; Version = [version]$ver; ModuleBase = $base })
+        }
+        $pinned = (Get-FileHash -LiteralPath (Join-Path $root '2.41.1\Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll')).Hash
+        $held = [IO.File]::Open((Join-Path $root '2.42.0\Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll'), 'Open', 'Read', 'None')
+        try {
+            $finding = Get-PraGraphLoaderFinding -ModuleBase (Join-Path $root '2.42.0') -Version '2.42.0'
+            $report = InModuleScope PRA.Common -Parameters @{ Available = $available.ToArray(); Pinned = $pinned } {
+                param($Available, $Pinned)
+                $saved = $script:PraPinnedModuleFileHash
+                $script:PraPinnedModuleFileHash = $saved.Clone()
+                $script:PraPinnedModuleFileHash['microsoft.graph.authentication|2.41.1|dependencies\core\microsoft.graph.authentication.loader.dll'] = $Pinned
+                try { Get-PraCloudModuleReport -MinGraph '2.41.1' -MinExo '3.10.1' -Available $Available -Loaded @() } finally { $script:PraPinnedModuleFileHash = $saved }
+            }
+        } finally { $held.Dispose() }
+        $finding.Usable | Should -BeFalse
+        $finding.Reason | Should -BeLike 'its file Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll could not be read (*), so the tool cannot check it'
+        $report.Graph.Ok | Should -BeTrue
+        $report.Graph.Version | Should -BeExactly '2.41.1'
+        @($report.Graph.Skipped)[0].Version | Should -BeExactly '2.42.0'
+        @($report.Graph.Skipped)[0].Reason | Should -BeLike '*could not be read*'
+    }
+    It 'sorts the pinned versions as versions, and leaves out what it cannot say when nothing is pinned: no empty -RequiredVersion' {
+        $answer = InModuleScope PRA.Common {
+            $saved = $script:PraPinnedModuleFileHash
+            try {
+                $script:PraPinnedModuleFileHash = @{}
+                foreach ($version in '2.41.1', '2.9.0', '2.10.0') { $script:PraPinnedModuleFileHash['microsoft.graph.authentication|' + $version + '|dependencies\core\microsoft.graph.authentication.loader.dll'] = ('AB' * 32) }
+                $sorted = @(Get-PraPinnedModuleVersion -Module 'MICROSOFT.GRAPH.AUTHENTICATION')
+                $withPins = Get-PraUnsignedFileAdvice -Module 'Microsoft.Graph.Authentication' -Version '3.0.0' -Relative 'x.dll' -Sha256 ('CD' * 32)
+                $script:PraPinnedModuleFileHash = @{}
+                $none = @(Get-PraPinnedModuleVersion -Module 'Microsoft.Graph.Authentication')
+                $withoutPins = Get-PraUnsignedFileAdvice -Module 'Microsoft.Graph.Authentication' -Version '3.0.0' -Relative 'x.dll' -Sha256 ('CD' * 32)
+                [pscustomobject]@{ Sorted = $sorted; WithPins = $withPins; None = $none; WithoutPins = $withoutPins }
+            }
+            finally { $script:PraPinnedModuleFileHash = $saved }
+        }
+        $answer.Sorted | Should -BeExactly @('2.9.0', '2.10.0', '2.41.1')
+        $answer.WithPins | Should -BeLike '*(Microsoft.Graph.Authentication 2.9.0, 2.10.0, 2.41.1): Install-Module Microsoft.Graph.Authentication -RequiredVersion 2.41.1 -Force*'
+        $answer.None.Count | Should -Be 0
+        $answer.WithoutPins | Should -Not -Match 'RequiredVersion|Either install'
+        $answer.WithoutPins | Should -BeLike '*After you have checked that this file is the one Microsoft published, add its SHA-256 to Security.AcceptedModuleFileHashes*'
     }
     It 'says in the log which installed Graph version was skipped and why, once, and uses the version that is usable' {
         $global:PraGate.G331bContext.LogFile = Join-Path $global:PraGate.G331bTree ('skipped-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.log')
@@ -23373,7 +23466,7 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
         $global:PraGate.Remove('G331bBase')
         $outcome.Message | Should -BeLike '*Microsoft.Graph.Authentication 2.50.0*is not validly signed by Microsoft*Loader.dll: NotSigned*'
         @($outcome.Context.NextSteps).Count | Should -Be 3
-        $outcome.Context.NextSteps[2] | Should -BeLike ('The file Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll of Microsoft.Graph.Authentication 2.50.0 is published unsigned and its SHA-256 is ' + $hash + '*install a version of the module that the tool pins (Microsoft.Graph.Authentication 2.41.1)*Security.AcceptedModuleFileHashes*')
+        $outcome.Context.NextSteps[2] | Should -BeLike ('The file Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll of Microsoft.Graph.Authentication 2.50.0*is published unsigned and its SHA-256 is ' + $hash + '*install a version of the module that the tool pins (Microsoft.Graph.Authentication 2.41.1)*Security.AcceptedModuleFileHashes*')
         $outcome.Accepted.Version | Should -BeExactly '2.50.0'
     }
     It 'reads Security.AcceptedModuleFileHashes as SHA-256 values in any letter case, empty by default and in the shipped file, and refuses anything else' {

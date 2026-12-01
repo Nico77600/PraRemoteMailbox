@@ -1297,6 +1297,7 @@ function Test-PraCloudModuleAvailable {
     #>
     $context.CurrentOperation = 'Check-CloudModules'
     $report = Get-PraCloudModuleReport -MinExo ([string]$context.Config.Exo.MinModuleVersion) -AcceptedHash @(Get-PraList $context.Config.Security 'AcceptedModuleFileHashes')
+    if ($report.Graph.Ok) { Write-PraGraphSkippedNotice -Context $context -Skipped @(Get-PraList $report.Graph 'Skipped') -UsedVersion ([string]$report.Graph.Version) }
     if ($report.Ok) {
         Write-PraItem -Context $context -Status Ok -Icon Cloud -Text ('Cloud modules: Microsoft Graph {0} (Authentication and Users), ExchangeOnlineManagement {1}' -f $report.Graph.Version, $report.Exo.Version)
         return

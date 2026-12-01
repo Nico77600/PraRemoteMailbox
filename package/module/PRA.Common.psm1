@@ -397,7 +397,7 @@ function Get-PraPinnedModuleVersion {
     [CmdletBinding()]
     [OutputType([string[]])]
     param([Parameter(Mandatory)][string]$Module)
-    return [string[]]@($script:PraPinnedModuleFileHash.Keys | Where-Object { $_.StartsWith(($Module.ToLowerInvariant() + '|'), [StringComparison]::Ordinal) } | ForEach-Object { $_.Split('|')[1] } | Sort-Object -Unique)
+    return [string[]]@($script:PraPinnedModuleFileHash.Keys | Where-Object { $_.StartsWith(($Module.ToLowerInvariant() + '|'), [StringComparison]::Ordinal) } | ForEach-Object { $_.Split('|')[1] } | Sort-Object -Unique | Sort-Object { [version]$_ })
 }
 
 function Get-PraGraphLoaderFinding {
@@ -405,18 +405,20 @@ function Get-PraGraphLoaderFinding {
     .SYNOPSIS
         Whether the one file that Microsoft publishes unsigned in Microsoft.Graph.Authentication (the loader) is one the tool accepts for this version of the module.
     .DESCRIPTION
-        Read only. Usable: there is no such file, it carries a valid signature, its SHA-256 is the one pinned for the version, or it is listed in AcceptedHash. Pinned is the SHA-256 that
-        is pinned for the version ('' when none is). The full check of the module (Test-PraModuleSignature) still runs before anything is imported.
+        Read only. Usable: there is no such file, it carries a valid signature, its SHA-256 is the one pinned for the version, or it is listed in AcceptedHash. A file that cannot be read
+        is not usable (Reason says why), so that an older version can be chosen. Pinned is the SHA-256 that is pinned for the version ('' when none is). The full check of the module
+        (Test-PraModuleSignature) still runs before anything is imported.
     #>
     [CmdletBinding()]
     param([string]$ModuleBase = '', [string]$Module = 'Microsoft.Graph.Authentication', [Parameter(Mandatory)][string]$Version, [string[]]$AcceptedHash = @())
     $relative = 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll'
-    $answer = [pscustomobject]@{ Usable = $true; Pinned = ''; Relative = $relative; Sha256 = '' }
+    $answer = [pscustomobject]@{ Usable = $true; Pinned = ''; Relative = $relative; Sha256 = ''; ModuleBase = $ModuleBase; Reason = '' }
     if (-not $ModuleBase) { return $answer }
     $file = Join-Path $ModuleBase $relative
     if (-not [IO.File]::Exists($file)) { return $answer }
     try { if (Test-PraOrdinalIgnoreCaseEqual ([string](Get-AuthenticodeSignature -LiteralPath $file -ErrorAction Stop).Status) 'Valid') { return $answer } } catch { $null = $_ }
-    try { $answer.Sha256 = ([string](Get-FileHash -LiteralPath $file -Algorithm SHA256 -ErrorAction Stop).Hash).ToUpperInvariant() } catch { return $answer }
+    try { $answer.Sha256 = ([string](Get-FileHash -LiteralPath $file -Algorithm SHA256 -ErrorAction Stop).Hash).ToUpperInvariant() }
+    catch { $answer.Usable = $false; $answer.Reason = 'its file {0} could not be read ({1}), so the tool cannot check it' -f $relative, $_.Exception.Message; return $answer }
     $answer.Pinned = Get-PraPinnedModuleFileHash -Module $Module -Version $Version -Relative $relative
     $answer.Usable = [bool](($answer.Pinned -and (Test-PraOrdinalIgnoreCaseEqual $answer.Sha256 $answer.Pinned)) -or (Test-PraOrdinalIgnoreCaseIn $answer.Sha256 @($AcceptedHash)))
     return $answer
@@ -425,17 +427,52 @@ function Get-PraGraphLoaderFinding {
 function Get-PraUnsignedFileAdvice {
     <#
     .SYNOPSIS
-        What to tell the operator about the unsigned file of a module that the tool does not accept: a version that the tool pins whose file differs (reinstall it), or a version that it does not know (install a pinned version, or list the SHA-256 after checking the file).
+        What to tell the operator about the unsigned file of a module that the tool does not accept: a version that the tool pins whose file differs (delete a copy that was not installed, or reinstall), a file that cannot be read, or a version that it does not know (install a pinned version, or list the SHA-256 after checking the file).
     #>
     [CmdletBinding()]
     [OutputType([string])]
-    param([Parameter(Mandatory)][string]$Module, [Parameter(Mandatory)][string]$Version, [Parameter(Mandatory)][string]$Relative, [Parameter(Mandatory)][string]$Sha256, [string]$Pinned = '')
+    param([Parameter(Mandatory)][string]$Module, [Parameter(Mandatory)][string]$Version, [Parameter(Mandatory)][string]$Relative, [string]$Sha256 = '', [string]$Pinned = '', [string]$ModuleBase = '', [string]$Reason = '')
     $install = { param([string]$Wanted) (@(@($Module) + @(if (Test-PraOrdinalIgnoreCaseEqual $Module 'Microsoft.Graph.Authentication') { 'Microsoft.Graph.Users' }) | ForEach-Object { 'Install-Module {0} -RequiredVersion {1} -Force -Scope CurrentUser' -f $_, $Wanted }) -join '; ') }
+    $where = if ($ModuleBase) { ' in ' + $ModuleBase } else { '' }
+    if (-not $Sha256) {
+        return ('{0} {1}{2}: {3}. Check the rights on that folder, or reinstall the module from the PowerShell Gallery and run the same command again: {4}.' -f $Module, $Version, $where, $(if ($Reason) { $Reason } else { 'its file ' + $Relative + ' could not be read, so the tool cannot check it' }), (& $install $Version))
+    }
     if ($Pinned) {
-        return ('The file {0} of {1} {2} differs from the one that Microsoft published for this version (its SHA-256 is {3}, the published one is {4}). Reinstall the module from the PowerShell Gallery, in a window opened as administrator when it is installed for every user, then run the same command again: {5}.' -f $Relative, $Module, $Version, $Sha256, $Pinned, (& $install $Version))
+        $folder = if ($ModuleBase) { 'the folder ' + $ModuleBase } else { 'that copy' }
+        return ('The file {0} of {1} {2}{3} differs from the one that Microsoft published for this version (its SHA-256 is {4}, the published one is {5}). If you did not install this copy yourself, for example a copy placed earlier in $env:PSModulePath than the installed one, delete {6}: installing the module again does not remove it. Otherwise reinstall the module from the PowerShell Gallery, in a window opened as administrator when it is installed for every user, then run the same command again: {7}.' -f $Relative, $Module, $Version, $where, $Sha256, $Pinned, $folder, (& $install $Version))
     }
     $pinnedVersion = @(Get-PraPinnedModuleVersion -Module $Module)
-    return ('The file {0} of {1} {2} is published unsigned and its SHA-256 is {3}, which this version of the tool does not know. Either install a version of the module that the tool pins ({1} {4}): {5}, or, after you have checked that this file is the one Microsoft published, add its SHA-256 to Security.AcceptedModuleFileHashes in the configuration file.' -f $Relative, $Module, $Version, $Sha256, ($pinnedVersion -join ', '), (& $install ([string]$pinnedVersion[-1])))
+    if (-not $pinnedVersion.Count) {
+        return ('The file {0} of {1} {2}{3} is published unsigned and its SHA-256 is {4}, which this version of the tool does not know. After you have checked that this file is the one Microsoft published, add its SHA-256 to Security.AcceptedModuleFileHashes in the configuration file.' -f $Relative, $Module, $Version, $where, $Sha256)
+    }
+    return ('The file {0} of {1} {2}{3} is published unsigned and its SHA-256 is {4}, which this version of the tool does not know. Either install a version of the module that the tool pins ({1} {5}): {6}, or, after you have checked that this file is the one Microsoft published, add its SHA-256 to Security.AcceptedModuleFileHashes in the configuration file.' -f $Relative, $Module, $Version, $where, $Sha256, ($pinnedVersion -join ', '), (& $install ([string]$pinnedVersion[-1])))
+}
+
+function Write-PraGraphSkippedNotice {
+    <#
+    .SYNOPSIS
+        Says, once per version and folder, that an installed Microsoft Graph version above the one that is used was left out. A pinned version whose file differs from the one Microsoft published is a Warning (shown, counted, in the report) that names the folder and says to delete a copy that was not installed; an unknown version or a file that cannot be read is a Detail line.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context, [AllowEmptyCollection()][object[]]$Skipped = @(), [Parameter(Mandatory)][string]$UsedVersion)
+    if (-not $Context.ContainsKey('_PraGraphSkippedNoted')) { $Context['_PraGraphSkippedNoted'] = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase) }
+    foreach ($item in @($Skipped)) {
+        if ($null -eq $item -or [version][string]$item.Version -le [version]$UsedVersion) { continue }
+        $base = [string](Get-PraValue $item 'ModuleBase' '')
+        if (-not $Context['_PraGraphSkippedNoted'].Add(([string]$item.Version + '|' + $base))) { continue }
+        $sha = [string](Get-PraValue $item 'Sha256' ''); $pinned = [string](Get-PraValue $item 'Pinned' ''); $reason = [string](Get-PraValue $item 'Reason' '')
+        $where = if ($base) { ' found in ' + $base } else { '' }
+        if ($pinned -and $sha) {
+            $folder = if ($base) { 'the folder ' + $base } else { 'that copy' }
+            $null = Write-PraLog -Context $Context -Level Warning -Message ('Microsoft Graph {0}{1} is not used: its file {2} is not the one that Microsoft published for this version (its SHA-256 is {3}, the published one is {4}). If you did not install this copy yourself, for example a copy placed earlier in $env:PSModulePath than the installed one, delete {5}. Microsoft Graph {6} is used instead.' -f $item.Version, $where, $item.Relative, $sha, $pinned, $folder, $UsedVersion)
+        }
+        elseif ($reason) {
+            $null = Write-PraLog -Context $Context -Level Detail -Message ('Microsoft Graph {0}{1} is not used: {2}. Microsoft Graph {3} is used instead.' -f $item.Version, $where, $reason, $UsedVersion)
+        }
+        else {
+            $null = Write-PraLog -Context $Context -Level Detail -Message ('Microsoft Graph {0} is installed but not used: the file {1} of Microsoft.Graph.Authentication {0} is not known to this version of the tool (SHA-256 {2}); Microsoft Graph {3} is used instead.' -f $item.Version, $item.Relative, $sha, $UsedVersion)
+        }
+    }
 }
 
 function Get-PraCloudModuleReport {
@@ -506,13 +543,13 @@ function Get-PraCloudModuleReport {
             $authModule = @(@($Available) | Where-Object { $null -ne $_ -and (Test-PraOrdinalIgnoreCaseEqual ([string]$_.Name) 'Microsoft.Graph.Authentication') -and [version]$_.Version -eq $version }) | Select-Object -First 1
             $finding = Get-PraGraphLoaderFinding -ModuleBase ([string](Get-PraValue $authModule 'ModuleBase' '')) -Version $version.ToString() -AcceptedHash @($AcceptedHash)
             if ($finding.Usable) { $usable = $version; break }
-            $skipped.Add([pscustomobject]@{ Version = $version.ToString(); Relative = $finding.Relative; Sha256 = $finding.Sha256; Pinned = $finding.Pinned })
+            $skipped.Add([pscustomobject]@{ Version = $version.ToString(); Relative = $finding.Relative; Sha256 = $finding.Sha256; Pinned = $finding.Pinned; ModuleBase = $finding.ModuleBase; Reason = $finding.Reason })
         }
         $graph.Skipped = @($skipped.ToArray())
         if ($null -ne $usable) { $graph.Ok = $true; $graph.Version = $usable.ToString() }
         else {
             $first = $skipped[0]
-            $graph.Message = 'Microsoft Graph: ' + (Get-PraUnsignedFileAdvice -Module 'Microsoft.Graph.Authentication' -Version $first.Version -Relative $first.Relative -Sha256 $first.Sha256 -Pinned $first.Pinned) + $(if ($skipped.Count -gt 1) { ' ({0} other installed version(s) have the same problem: {1}.)' -f ($skipped.Count - 1), (($skipped | Select-Object -Skip 1 | ForEach-Object { $_.Version }) -join ', ') } else { '' })
+            $graph.Message = 'Microsoft Graph: ' + (Get-PraUnsignedFileAdvice -Module 'Microsoft.Graph.Authentication' -Version $first.Version -Relative $first.Relative -Sha256 $first.Sha256 -Pinned $first.Pinned -ModuleBase $first.ModuleBase -Reason $first.Reason) + $(if ($skipped.Count -gt 1) { ' ({0} other installed version(s) have the same problem: {1}.)' -f ($skipped.Count - 1), (($skipped | Select-Object -Skip 1 | ForEach-Object { $_.Version }) -join ', ') } else { '' })
         }
     }
     else {
@@ -7035,7 +7072,7 @@ function Write-PraCertificateWarning {
 #endregion
 #endregion
 
-Export-ModuleMember -Function Register-PraObjectName, Get-PraList, ConvertTo-PraImmutableId, Get-PraSourceAnchor, Register-PraObjectBackup, Save-PraPhaseData, Copy-PraPhaseData, Copy-PraPhaseFile, Read-PraPhaseData, New-PraPhaseRecord, Get-PraGlobalModel, Write-PraGlobalReport, Write-PraGlobalReportHtml, Write-PraGlobalReportCsv, Write-PraGlobalEventsCsv, Write-PraGlobalIssuesCsv, Get-PraGlobalJourney, Test-PraBatchSideFile, Write-PraRetentionProof, Get-PraRetentionProof, Test-PraRetentionCheckRecord, Test-PraCloudMailboxKept, Get-PraBatchApplyState, Get-PraConvertCloudDone, Test-PraGlobalReportWanted, Limit-PraText, Get-PraEventObjectName, Test-PraOrdinalEqual, Test-PraOrdinalIgnoreCaseEqual, Test-PraOrdinalIn, Test-PraOrdinalIgnoreCaseIn, Get-PraOrdinalSorted, Get-PraOrdinalUnique, New-PraRecordIndex, Get-PraRecordIndex, Find-PraRecord, Compare-PraX500Address, ConvertFrom-PraJson, Get-PraNativeProcessApi, Get-PraGraphLoaderFinding, Get-PraUnsignedFileAdvice, Get-PraPinnedModuleFileHash, Get-PraPinnedModuleVersion, Write-PraConsoleNotice, Read-PraCsvText, Get-PraToolVersion, Get-PraCloudModuleReport, New-PraPrivateDirectorySecurity, Initialize-PraPrivateFolder, ConvertTo-PraCsvCell, Get-PraValue, Format-PraDuration, Add-PraIssue, Write-PraLog, Write-PraItem, Write-PraBanner, Write-PraStep,
+Export-ModuleMember -Function Register-PraObjectName, Get-PraList, ConvertTo-PraImmutableId, Get-PraSourceAnchor, Register-PraObjectBackup, Save-PraPhaseData, Copy-PraPhaseData, Copy-PraPhaseFile, Read-PraPhaseData, New-PraPhaseRecord, Get-PraGlobalModel, Write-PraGlobalReport, Write-PraGlobalReportHtml, Write-PraGlobalReportCsv, Write-PraGlobalEventsCsv, Write-PraGlobalIssuesCsv, Get-PraGlobalJourney, Test-PraBatchSideFile, Write-PraRetentionProof, Get-PraRetentionProof, Test-PraRetentionCheckRecord, Test-PraCloudMailboxKept, Get-PraBatchApplyState, Get-PraConvertCloudDone, Test-PraGlobalReportWanted, Limit-PraText, Get-PraEventObjectName, Test-PraOrdinalEqual, Test-PraOrdinalIgnoreCaseEqual, Test-PraOrdinalIn, Test-PraOrdinalIgnoreCaseIn, Get-PraOrdinalSorted, Get-PraOrdinalUnique, New-PraRecordIndex, Get-PraRecordIndex, Find-PraRecord, Compare-PraX500Address, ConvertFrom-PraJson, Get-PraNativeProcessApi, Get-PraGraphLoaderFinding, Get-PraUnsignedFileAdvice, Write-PraGraphSkippedNotice, Get-PraPinnedModuleFileHash, Get-PraPinnedModuleVersion, Write-PraConsoleNotice, Read-PraCsvText, Get-PraToolVersion, Get-PraCloudModuleReport, New-PraPrivateDirectorySecurity, Initialize-PraPrivateFolder, ConvertTo-PraCsvCell, Get-PraValue, Format-PraDuration, Add-PraIssue, Write-PraLog, Write-PraItem, Write-PraBanner, Write-PraStep,
     Write-PraSummary, Write-PraHost, Resolve-PraPath, Import-PraConfiguration, Test-PraScopeConfiguration, Initialize-PraAudit, Get-PraOutcome, Complete-PraRun, Write-PraEvent, Get-PraWin32ErrorText, Test-PraOwnEntryProcess, Get-PraTargetOverride, Read-PraTargetCsv, Write-PraProgress, Get-PraTransferPackageName, Get-PraTransferPackage, Import-PraTransferPackage, New-PraTransferPackage, New-PraEffectiveConfiguration, Get-PraConfigurationDifference, Get-PraPhysicalPath, Write-PraRuntimeReport, Write-PraRunWarning, Add-PraOverride, Initialize-PraWindowsEvent, Write-PraApplyStarted, Get-PraFolderExposure, Write-PraFolderExposure, Format-PraExposureRefusal, Initialize-PraInboxFolder, Write-PraRunSetting, Write-PraCertificateWarning, Format-PraFingerprint, Test-PraFingerprintMatch, Test-PraPackageOrigin, Get-PraRunIdentity, Get-PraIdentityDifference, New-PraAuthKeyFile, Write-PraAuthSidecar, Test-PraAuthSidecar, Test-PraAuthPassphraseEqual, Get-PraAuthVerdict, Get-PraKeyFileExposure, Get-PraVerifiedMarkerPath, Write-PraVerifiedMarker, Test-PraVerifiedMarker, Get-PraFinalizeOriginalComparison, Get-PraOriginalFinding, ConvertTo-PraSafeText, New-PraProtection, Enable-PraProtection, Disable-PraProtection, Get-PraProtection, Test-PraProtectionOn, Get-PraProtectionLabel, Test-PraProtectionKey, Write-PraProtectedFile, Test-PraProtectedFile, Open-PraContentStream, Read-PraFileText, Read-PraFileHead, Get-PraCleanupCandidate, Invoke-PraCleanup, Format-PraCleanupSize, Get-PraImportSelection, Get-PraImportOwnFolder, Get-PraImportMarkerPath, New-PraImportUndo, Register-PraImportMarker, Undo-PraImport, Test-PraCertificateSignIn
 
 # SIG # Begin signature block
