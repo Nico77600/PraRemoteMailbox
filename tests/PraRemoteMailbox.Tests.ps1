@@ -646,6 +646,15 @@ Export-ModuleMember -Function Get-ADSyncScheduler,Start-ADSyncSyncCycle
         Copy-Item -Path (Join-Path $global:PraGate.Package '*') -Destination $package -Recurse -Force
         # -RealCloud keeps the production PRA.Cloud module of the package (its sign-in and its retention check run); otherwise the cloud barrier takes its place.
         if (-not $RealCloud) { [IO.File]::WriteAllText((Join-Path $package 'module\PRA.Cloud.psm1'),$global:PraGate.CloudSource,(New-Object Text.UTF8Encoding($true))) }
+        else {
+            # The modules of the fixture are synthetic manifests that Microsoft never signed, and the machine may have no real module at all: only the Authenticode check of their files is substituted, in the copy of the module that the run imports. The choice of the module, its version and its import stay the production ones.
+            $cloudCopy = Join-Path $package 'module\PRA.Cloud.psm1'
+            $cloudText = Read-PraFixtureText $cloudCopy
+            $substitute = "`r`n# TEST FIXTURE: the signature check of the Microsoft module files is substituted. Never a release artifact.`r`n" +
+                'function Test-PraModuleSignature { [CmdletBinding()] param([string]$ModuleBase = '''', [string]$Module = '''', [string]$Version = '''', [string[]]$AcceptedHash = @())' + "`r`n    " + '[pscustomobject]@{ Ok = $true; Checked = 1; Problems = @(); ProblemCount = 0; UnknownFiles = @() } }' + "`r`n"
+            $signatureBlock = $cloudText.Text.LastIndexOf("`n# SIG # Begin signature block", [StringComparison]::Ordinal)
+            Write-PraFixtureText $cloudCopy ($(if ($signatureBlock -ge 0) { $cloudText.Text.Substring(0, $signatureBlock + 1) + $substitute.TrimStart("`r`n") + $cloudText.Text.Substring($signatureBlock + 1) } else { $cloudText.Text + $substitute })) $cloudText.Bom
+        }
         Set-PraFixtureHash -Root $package -Relative 'module\PRA.Cloud.psm1'
         $users=@(1..$UserCount | ForEach-Object { New-GateUser $_ })
         if ($Shared13) {
@@ -7853,9 +7862,11 @@ Describe 'Release 3.1.2 - cloud module versions, hand-over exit code, refused wr
     }
     It 'imports every Graph module with the SAME required version, and refuses before importing when no complete set exists' {
         $text = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'module\PRA.Cloud.psm1'))
-        $text | Should -Match 'Import-Module Microsoft\.Graph\.Authentication -RequiredVersion \$graphVersion'
-        $text | Should -Match 'Import-Module Microsoft\.Graph\.Users -RequiredVersion \$graphVersion'
+        # Both Graph modules go through the same verified import, each with the one version that the report chose: nothing is imported by name.
+        $text | Should -Match '(?s)foreach \(\$graphModule in @\(''Microsoft\.Graph\.Authentication'', ''Microsoft\.Graph\.Users''\)\) \{ Import-PraVerifiedModule -Module \(Get-PraVerifiedModule -Context \$Context -Name \$graphModule -RequiredVersion \$graphVersion\) \}'
+        $text | Should -Not -Match 'Import-Module Microsoft\.Graph' -Because 'a module that is imported by its name could be another copy than the one that was checked'
         $text | Should -Match 'if \(-not \$modules\.Graph\.Ok\) \{ throw \$modules\.Graph\.Message \}'
+        $text.IndexOf('if (-not $modules.Graph.Ok) { throw $modules.Graph.Message }', [StringComparison]::Ordinal) | Should -BeLessThan $text.IndexOf('Import-PraVerifiedModule -Module (Get-PraVerifiedModule -Context $Context -Name $graphModule', [StringComparison]::Ordinal) -Because 'the refusal comes before any import'
         [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'config\PraRemoteMailbox.config.psd1')) | Should -Match "MinModuleVersion\s*=\s*'3\.10\.1'"
     }
     It 'the window shows ONE Cloud modules light, with the same answer as the engine' {
@@ -16720,7 +16731,7 @@ Describe 'Release 3.2.0 - a failed sign-in on the AD part that a proof stands in
     It 'the Apply goes on with the proof, ends 0 or 2 and not 1, has no "Failure reported by the run" issue, and warns with the reason of the failed sign-in' {
         $null = New-I320Proof $runtime $bundles
         $run = Invoke-GateProcess $runtime -Certificate -ExoSignInFails @{Action='Recover';Mode='Apply';Phase='AD';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=$bundles.Source}
-        $run.ExitCode | Should -BeIn @(0, 2)
+        $run.ExitCode | Should -BeIn @(0, 2) -Because ($run.Output + $run.Error)
         $run.Output | Should -Match 'Retention: accepted from the retention proof RetentionProof-'
         $run.Output | Should -Match 'Exchange Online could not be asked by this run: .*AADSTS50126'
         $run.Output | Should -Not -Match 'Failure reported by the run'
@@ -22900,7 +22911,7 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
         $common | Should -Not -Match 'Test-PraTerminalHostedConsole|Get-PraConsoleWindowClass|PseudoConsoleWindow'
         $cloud | Should -Not -Match 'Test-PraTerminalHostedConsole|BrowserOnly'
         ([regex]::Matches($cloud, 'Microsoft\.Graph\.Authentication\\Set-MgGraphOption -DisableLoginByWAM')).Count | Should -Be 3
-        $cloud | Should -Match '(?s)if \(\$wamPrevious -ne \$disableWam\) \{.*?Write-PraGraphOptionMarker -Context \$Context -Previous \$wamPrevious; Microsoft\.Graph\.Authentication\\Set-MgGraphOption -DisableLoginByWAM \$disableWam'
+        $cloud | Should -Match '(?s)if \(\[bool\]\$wamPrevious -ne \[bool\]\$disableWam\) \{.*?Write-PraGraphOptionMarker -Context \$Context -Previous \$wamPrevious; Microsoft\.Graph\.Authentication\\Set-MgGraphOption -DisableLoginByWAM \$disableWam'
         (Get-Command -Module PRA.Common -Name 'Test-PraTerminalHostedConsole' -ErrorAction SilentlyContinue) | Should -BeNullOrEmpty
     }
     It 'writes a notice to the console screen without failing when the process has no console to write to' {
@@ -23301,7 +23312,7 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
         Get-PraPinnedModuleFileHash -Module 'MICROSOFT.GRAPH.AUTHENTICATION' -Version '2.41.1' -Relative 'dependencies\core\microsoft.graph.authentication.loader.dll' | Should -BeExactly '0A76238CDB6A063C6005ED3E0C608031ADE9D609DC6527D056E5540C4057888E'
         Get-PraPinnedModuleFileHash -Module 'Microsoft.Graph.Authentication' -Version '2.99.0' -Relative 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll' | Should -BeExactly ''
         Get-PraPinnedModuleFileHash -Module 'Microsoft.Graph.Users' -Version '2.41.1' -Relative 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll' | Should -BeExactly ''
-        @(Get-PraPinnedModuleVersion -Module 'Microsoft.Graph.Authentication') | Should -BeExactly @('2.41.1')
+        @(InModuleScope PRA.Common { Get-PraPinnedModuleVersion -Module 'Microsoft.Graph.Authentication' }) | Should -BeExactly @('2.41.1')
     }
     It 'accepts the real unsigned loader of the pinned version, and refuses the same file under a version that has no pin, with its SHA-256 in the answer (real Microsoft.Graph.Authentication 2.41.1 when it is installed)' {
         $real = Get-Module -ListAvailable -Name 'Microsoft.Graph.Authentication' -SkipEditionCheck | Where-Object { [string]$_.Version -eq '2.41.1' } | Select-Object -First 1
@@ -23393,7 +23404,7 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
         $pinned = (Get-FileHash -LiteralPath (Join-Path $root '2.41.1\Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll')).Hash
         $held = [IO.File]::Open((Join-Path $root '2.42.0\Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll'), 'Open', 'Read', 'None')
         try {
-            $finding = Get-PraGraphLoaderFinding -ModuleBase (Join-Path $root '2.42.0') -Version '2.42.0'
+            $finding = InModuleScope PRA.Common -Parameters @{ Base = (Join-Path $root '2.42.0') } { param($Base) Get-PraGraphLoaderFinding -ModuleBase $Base -Version '2.42.0' }
             $report = InModuleScope PRA.Common -Parameters @{ Available = $available.ToArray(); Pinned = $pinned } {
                 param($Available, $Pinned)
                 $saved = $script:PraPinnedModuleFileHash
@@ -23851,14 +23862,14 @@ Describe 'Release 3.3.1 - the plan says how many SendAs holders come only from i
 
 Describe 'Release 3.3.1 - the CSV files show a control character as its placeholder, the per-run CSV and the global CSV alike, and keep the guard against a formula (production Common module)' -Tag 'Release331' {
     BeforeAll { Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global }
-    It 'replaces ESC, BEL, the other C0 controls, the C1 controls and the bidirectional overrides of a cell, keeps a tab and the text around them, and still guards a formula (<Text>)' -ForEach @(
-        @{ Text = "pralv$([char]27)]0;PWNED$([char]7)$([char]27)[31mRED$([char]27)[0m@gate.invalid"; Expected = 'pralv<0x1B>]0;PWNED<0x07><0x1B>[31mRED<0x1B>[0m@gate.invalid' }
-        @{ Text = "a$([char]0x85)b$([char]0x9B)c$([char]0x7F)d$([char]8)e"; Expected = 'a<0x85>b<0x9B>c<0x7F>d<0x08>e' }
-        @{ Text = "x$([char]0x202E)y$([char]0x2066)z"; Expected = 'x<0x202E>y<0x2066>z' }
-        @{ Text = "a`tb"; Expected = "a`tb" }
-        @{ Text = "=1+1$([char]27)@gate.invalid"; Expected = "'=1+1<0x1B>@gate.invalid" }
-        @{ Text = " $([char]27)=cmd"; Expected = ' <0x1B>=cmd' }
-        @{ Text = "line one`r`nline two"; Expected = 'line one<0x0D><0x0A>line two' }) {
+    It 'replaces ESC, BEL, the other C0 controls, the C1 controls and the bidirectional overrides of a cell, keeps a tab and the text around them, and still guards a formula (<Name>)' -ForEach @(
+        @{ Name = 'ESC sequences inside a name'; Text = "pralv$([char]27)]0;PWNED$([char]7)$([char]27)[31mRED$([char]27)[0m@gate.invalid"; Expected = 'pralv<0x1B>]0;PWNED<0x07><0x1B>[31mRED<0x1B>[0m@gate.invalid' }
+        @{ Name = 'C1 controls and DEL'; Text = "a$([char]0x85)b$([char]0x9B)c$([char]0x7F)d$([char]8)e"; Expected = 'a<0x85>b<0x9B>c<0x7F>d<0x08>e' }
+        @{ Name = 'bidirectional overrides'; Text = "x$([char]0x202E)y$([char]0x2066)z"; Expected = 'x<0x202E>y<0x2066>z' }
+        @{ Name = 'a tab is kept'; Text = "a`tb"; Expected = "a`tb" }
+        @{ Name = 'a formula that holds ESC'; Text = "=1+1$([char]27)@gate.invalid"; Expected = "'=1+1<0x1B>@gate.invalid" }
+        @{ Name = 'a space, ESC, then a formula'; Text = " $([char]27)=cmd"; Expected = ' <0x1B>=cmd' }
+        @{ Name = 'a line break'; Text = "line one`r`nline two"; Expected = 'line one<0x0D><0x0A>line two' }) {
         (ConvertTo-PraCsvCell $Text) | Should -BeExactly $Expected
     }
     It 'leaves a null and an empty cell as they are' {

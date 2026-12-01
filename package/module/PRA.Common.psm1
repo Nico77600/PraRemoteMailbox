@@ -397,7 +397,14 @@ function Get-PraPinnedModuleVersion {
     [CmdletBinding()]
     [OutputType([string[]])]
     param([Parameter(Mandatory)][string]$Module)
-    return [string[]]@($script:PraPinnedModuleFileHash.Keys | Where-Object { $_.StartsWith(($Module.ToLowerInvariant() + '|'), [StringComparison]::Ordinal) } | ForEach-Object { $_.Split('|')[1] } | Sort-Object -Unique | Sort-Object { [version]$_ })
+    $versions = New-Object 'Collections.Generic.List[version]'
+    foreach ($key in $script:PraPinnedModuleFileHash.Keys) {
+        if (-not ([string]$key).StartsWith(($Module.ToLowerInvariant() + '|'), [StringComparison]::Ordinal)) { continue }
+        $version = [version](([string]$key).Split('|')[1])
+        if (-not $versions.Contains($version)) { $versions.Add($version) }
+    }
+    $versions.Sort()
+    return [string[]]@(foreach ($version in $versions) { $version.ToString() })
 }
 
 function Get-PraGraphLoaderFinding {
@@ -416,7 +423,7 @@ function Get-PraGraphLoaderFinding {
     if (-not $ModuleBase) { return $answer }
     $file = Join-Path $ModuleBase $relative
     if (-not [IO.File]::Exists($file)) { return $answer }
-    try { if (Test-PraOrdinalIgnoreCaseEqual ([string](Get-AuthenticodeSignature -LiteralPath $file -ErrorAction Stop).Status) 'Valid') { return $answer } } catch { $null = $_ }
+    try { if (Test-PraOrdinalIgnoreCaseEqual ([string](Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $file -ErrorAction Stop).Status) 'Valid') { return $answer } } catch { $null = $_ }
     try { $answer.Sha256 = ([string](Get-FileHash -LiteralPath $file -Algorithm SHA256 -ErrorAction Stop).Hash).ToUpperInvariant() }
     catch { $answer.Usable = $false; $answer.Reason = 'its file {0} could not be read ({1}), so the tool cannot check it' -f $relative, $_.Exception.Message; return $answer }
     $answer.Pinned = Get-PraPinnedModuleFileHash -Module $Module -Version $Version -Relative $relative
@@ -7072,7 +7079,7 @@ function Write-PraCertificateWarning {
 #endregion
 #endregion
 
-Export-ModuleMember -Function Register-PraObjectName, Get-PraList, ConvertTo-PraImmutableId, Get-PraSourceAnchor, Register-PraObjectBackup, Save-PraPhaseData, Copy-PraPhaseData, Copy-PraPhaseFile, Read-PraPhaseData, New-PraPhaseRecord, Get-PraGlobalModel, Write-PraGlobalReport, Write-PraGlobalReportHtml, Write-PraGlobalReportCsv, Write-PraGlobalEventsCsv, Write-PraGlobalIssuesCsv, Get-PraGlobalJourney, Test-PraBatchSideFile, Write-PraRetentionProof, Get-PraRetentionProof, Test-PraRetentionCheckRecord, Test-PraCloudMailboxKept, Get-PraBatchApplyState, Get-PraConvertCloudDone, Test-PraGlobalReportWanted, Limit-PraText, Get-PraEventObjectName, Test-PraOrdinalEqual, Test-PraOrdinalIgnoreCaseEqual, Test-PraOrdinalIn, Test-PraOrdinalIgnoreCaseIn, Get-PraOrdinalSorted, Get-PraOrdinalUnique, New-PraRecordIndex, Get-PraRecordIndex, Find-PraRecord, Compare-PraX500Address, ConvertFrom-PraJson, Get-PraNativeProcessApi, Get-PraGraphLoaderFinding, Get-PraUnsignedFileAdvice, Write-PraGraphSkippedNotice, Get-PraPinnedModuleFileHash, Get-PraPinnedModuleVersion, Write-PraConsoleNotice, Read-PraCsvText, Get-PraToolVersion, Get-PraCloudModuleReport, New-PraPrivateDirectorySecurity, Initialize-PraPrivateFolder, ConvertTo-PraCsvCell, Get-PraValue, Format-PraDuration, Add-PraIssue, Write-PraLog, Write-PraItem, Write-PraBanner, Write-PraStep,
+Export-ModuleMember -Function Register-PraObjectName, Get-PraList, ConvertTo-PraImmutableId, Get-PraSourceAnchor, Register-PraObjectBackup, Save-PraPhaseData, Copy-PraPhaseData, Copy-PraPhaseFile, Read-PraPhaseData, New-PraPhaseRecord, Get-PraGlobalModel, Write-PraGlobalReport, Write-PraGlobalReportHtml, Write-PraGlobalReportCsv, Write-PraGlobalEventsCsv, Write-PraGlobalIssuesCsv, Get-PraGlobalJourney, Test-PraBatchSideFile, Write-PraRetentionProof, Get-PraRetentionProof, Test-PraRetentionCheckRecord, Test-PraCloudMailboxKept, Get-PraBatchApplyState, Get-PraConvertCloudDone, Test-PraGlobalReportWanted, Limit-PraText, Get-PraEventObjectName, Test-PraOrdinalEqual, Test-PraOrdinalIgnoreCaseEqual, Test-PraOrdinalIn, Test-PraOrdinalIgnoreCaseIn, Get-PraOrdinalSorted, Get-PraOrdinalUnique, New-PraRecordIndex, Get-PraRecordIndex, Find-PraRecord, Compare-PraX500Address, ConvertFrom-PraJson, Get-PraNativeProcessApi, Get-PraUnsignedFileAdvice, Write-PraGraphSkippedNotice, Get-PraPinnedModuleFileHash, Write-PraConsoleNotice, Read-PraCsvText, Get-PraToolVersion, Get-PraCloudModuleReport, New-PraPrivateDirectorySecurity, Initialize-PraPrivateFolder, ConvertTo-PraCsvCell, Get-PraValue, Format-PraDuration, Add-PraIssue, Write-PraLog, Write-PraItem, Write-PraBanner, Write-PraStep,
     Write-PraSummary, Write-PraHost, Resolve-PraPath, Import-PraConfiguration, Test-PraScopeConfiguration, Initialize-PraAudit, Get-PraOutcome, Complete-PraRun, Write-PraEvent, Get-PraWin32ErrorText, Test-PraOwnEntryProcess, Get-PraTargetOverride, Read-PraTargetCsv, Write-PraProgress, Get-PraTransferPackageName, Get-PraTransferPackage, Import-PraTransferPackage, New-PraTransferPackage, New-PraEffectiveConfiguration, Get-PraConfigurationDifference, Get-PraPhysicalPath, Write-PraRuntimeReport, Write-PraRunWarning, Add-PraOverride, Initialize-PraWindowsEvent, Write-PraApplyStarted, Get-PraFolderExposure, Write-PraFolderExposure, Format-PraExposureRefusal, Initialize-PraInboxFolder, Write-PraRunSetting, Write-PraCertificateWarning, Format-PraFingerprint, Test-PraFingerprintMatch, Test-PraPackageOrigin, Get-PraRunIdentity, Get-PraIdentityDifference, New-PraAuthKeyFile, Write-PraAuthSidecar, Test-PraAuthSidecar, Test-PraAuthPassphraseEqual, Get-PraAuthVerdict, Get-PraKeyFileExposure, Get-PraVerifiedMarkerPath, Write-PraVerifiedMarker, Test-PraVerifiedMarker, Get-PraFinalizeOriginalComparison, Get-PraOriginalFinding, ConvertTo-PraSafeText, New-PraProtection, Enable-PraProtection, Disable-PraProtection, Get-PraProtection, Test-PraProtectionOn, Get-PraProtectionLabel, Test-PraProtectionKey, Write-PraProtectedFile, Test-PraProtectedFile, Open-PraContentStream, Read-PraFileText, Read-PraFileHead, Get-PraCleanupCandidate, Invoke-PraCleanup, Format-PraCleanupSize, Get-PraImportSelection, Get-PraImportOwnFolder, Get-PraImportMarkerPath, New-PraImportUndo, Register-PraImportMarker, Undo-PraImport, Test-PraCertificateSignIn
 
 # SIG # Begin signature block

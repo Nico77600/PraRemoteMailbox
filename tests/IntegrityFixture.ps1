@@ -95,12 +95,12 @@ function global:New-PraIntegrityFixture {
     Copy-Item -LiteralPath $SourcePackage -Destination $Destination -Recurse
     foreach ($folder in $global:PraIntegrity.Generated) { Remove-Item -LiteralPath (Join-Path $Destination $folder) -Recurse -Force -ErrorAction SilentlyContinue }
     if (-not $KeepNativeSignatureCheck) {
-        # The module manifest is data (no signature call); every other signed file has exactly one (its bootstrap), and the Cloud module has a second one (the signature check of the ExchangeOnlineManagement files under AllSigned).
+        # The module manifest is data (no signature call); every other signed file has exactly one (its bootstrap), and the Cloud and Common modules have a second one each (the signature check of the module files that the tool imports, and the look at the loader of the installed Microsoft Graph versions): only the bootstrap, the first of the file, is substituted.
         foreach ($relative in Get-PraSignedPowerShellFiles | Where-Object { $_ -notmatch '\.psd1$' }) {
             $path = Join-Path $Destination $relative
             $file = Read-PraFixtureText $path
             $count = ([regex]::Matches($file.Text, [regex]::Escape($global:PraIntegrity.Token))).Count
-            $expected = if ($relative -ceq 'module\PRA.Cloud.psm1') { 2 } else { 1 }
+            $expected = if ($relative -ceq 'module\PRA.Cloud.psm1' -or $relative -ceq 'module\PRA.Common.psm1') { 2 } else { 1 }
             if ($count -ne $expected) { throw "Integrity fixture: expected exactly $expected signature call(s) in $relative, found $count." }
             $index = $file.Text.IndexOf($global:PraIntegrity.Token, [StringComparison]::Ordinal)
             $updated = $file.Text.Remove($index, $global:PraIntegrity.Token.Length).Insert($index, (Get-PraSignatureSubstitute))

@@ -446,10 +446,14 @@ $script:PraExoWorker = {
     function InactiveMailboxByUpn {
         param([string]$Upn,[string[]]$Properties)
         if ([string]::IsNullOrWhiteSpace($Upn) -or $Upn -match '[\r\n\x00]') { throw 'Empty or invalid UPN.' }
-        $listed = @(@($Properties) + @('UserPrincipalName') | Where-Object { $_ } | Select-Object -Unique)
+        $listedNames = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($name in (@($Properties) + @('UserPrincipalName'))) { if ($name -and -not $listedNames.Contains([string]$name)) { $listedNames.Add([string]$name) } }
+        $listed = @($listedNames)
         # The listing is read once per property set and the answer is kept by UPN, for the Exchange Online session of the run: an object that is read again (the retention check, then the hold) does not list every inactive mailbox of the tenant again.
         if ($null -eq (Get-Variable -Name PraInactiveCache -Scope Script -ErrorAction SilentlyContinue) -or $null -eq $script:PraInactiveCache) { $script:PraInactiveCache = @{ Listing = @{}; ByUpn = (New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)) } }
-        $signature = (@($listed | ForEach-Object { $_.ToLowerInvariant() } | Sort-Object) -join ',')
+        $signatureNames = [string[]]@(foreach ($name in $listed) { $name.ToLowerInvariant() })
+        [Array]::Sort($signatureNames, [StringComparer]::Ordinal)
+        $signature = ($signatureNames -join ',')
         $cacheKey = $signature + '|' + $Upn
         if ($script:PraInactiveCache.ByUpn.ContainsKey($cacheKey)) { return @($script:PraInactiveCache.ByUpn[$cacheKey]) }
         if (-not $script:PraInactiveCache.Listing.ContainsKey($signature)) { $script:PraInactiveCache.Listing[$signature] = @(Get-EXOMailbox -InactiveMailboxOnly -Properties $listed -ResultSize Unlimited -ErrorAction Stop) }
@@ -1426,7 +1430,7 @@ function Get-PraVerifiedModule {
     $pick = $null
     foreach ($candidate in @(Get-PraModuleCandidate -Name $Name)) {
         $version = [version]$candidate.Version
-        if ($null -ne $RequiredVersion) { if ($version -eq $RequiredVersion) { $pick = $candidate; break } }
+        if ($null -ne $RequiredVersion) { if ([version]$version -eq [version]$RequiredVersion) { $pick = $candidate; break } }
         elseif ($version -ge $MinimumVersion -and ($null -eq $pick -or $version -gt [version]$pick.Version)) { $pick = $candidate }
     }
     $install = if ($null -ne $RequiredVersion) { 'Install-Module {0} -RequiredVersion {1} -Force -Scope AllUsers' -f $Name, $RequiredVersion } else { 'Install-Module {0} -MinimumVersion {1} -Force -Scope AllUsers' -f $Name, $MinimumVersion }
@@ -1858,7 +1862,7 @@ function Connect-PraCloudSession {
             if ($disableWam -isnot [bool]) { throw 'Exo.DisableWAM must be $true or $false.' }
             $wamPrevious=[bool](Get-PraValue (Microsoft.Graph.Authentication\Get-MgGraphOption) 'DisableLoginByWAM' $false)
             $wamWanted = $disableWam
-            if ($wamPrevious -ne $disableWam) {
+            if ([bool]$wamPrevious -ne [bool]$disableWam) {
                 # A marker that is still there keeps the value of an earlier sign-in that could not be put back: it is never overwritten, and the option is left as it is for this run.
                 $markerPath = Get-PraGraphOptionMarkerPath -Context $Context
                 if ([IO.File]::Exists($markerPath)) {
