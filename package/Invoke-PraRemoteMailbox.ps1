@@ -1050,17 +1050,27 @@ function Write-PraBatchOrigin {
         Compares a batch with the configuration and the domain of this run, warns for each difference, and stops the run before any write when the operator turned Transfer.RequireConfigMatch or Transfer.RequireSameDomain on.
         A Preview that would stop says so and puts the stop among the blockers of the Apply.
     #>
-    param([Parameter(Mandatory)]$Source, [switch]$IdentityOnly)
+    param([Parameter(Mandatory)]$Source, [switch]$IdentityOnly, [switch]$DomainRead)
     $origin = Test-PraBatchOrigin -Context $context -Source $Source -IdentityOnly:$IdentityOnly -ResolveGroups:(-not $IdentityOnly)
     $context.BatchOrigin = $origin
     # The domain that the transfer package records, against the domain that this run has now read from its domain controller (a package without those keys is not compared).
     $packageDomain = @(if ($null -ne $script:PackageIdentity) { Get-PraIdentityDifference -Recorded $script:PackageIdentity -Current (Get-PraRunIdentity -Context $context) -What 'package' -Only @('DomainSid', 'DomainDnsRoot') })
-    foreach ($line in @($origin.ConfigMatch) + @($origin.Identity) + $packageDomain) { Write-PraItem -Context $context -Status Warn -Icon Config -Text $line }
+    # A run that connected to Active Directory and still has no domain to compare with cannot say whether the package comes from this domain.
+    $domainUnread = ''
+    if ($DomainRead -and $null -ne $script:PackageIdentity) {
+        $recordedDomain = @(@([string](Get-PraValue $script:PackageIdentity 'DomainDnsRoot' ''), [string](Get-PraValue $script:PackageIdentity 'DomainSid' '')) | Where-Object { $_ })
+        $runDomain = Get-PraRunIdentity -Context $context
+        if ($recordedDomain.Count -and -not $runDomain.Contains('DomainSid') -and -not $runDomain.Contains('DomainDnsRoot')) {
+            $domainUnread = 'This package records the domain {0}, but this run could not read the domain of its Active Directory server, so the two were not compared. Check that the server can be reached and that the account can read the domain (the Detail line of the log says why it could not be read), then run the same command again. Transfer.RequireSameDomain = $true makes this a refusal.' -f $recordedDomain[0]
+        }
+    }
+    foreach ($line in @($origin.ConfigMatch) + @($origin.Identity) + $packageDomain + @($domainUnread | Where-Object { $_ })) { Write-PraItem -Context $context -Status Warn -Icon Config -Text $line }
     $transfer = $context.Config.Transfer
     $stops = New-Object 'Collections.Generic.List[string]'
     if (@($origin.ConfigMatch).Count -and [bool]$transfer.RequireConfigMatch) { $stops.Add('Transfer.RequireConfigMatch is on and the batch does not match this configuration (' + $origin.ConfigMatch[0] + ')') }
     if (@($origin.Identity).Count -and [bool]$transfer.RequireSameDomain) { $stops.Add('Transfer.RequireSameDomain is on and the batch comes from another tenant or domain (' + $origin.Identity[0] + ')') }
     if ($packageDomain.Count -and [bool]$transfer.RequireSameDomain) { $stops.Add('Transfer.RequireSameDomain is on: ' + $packageDomain[0].TrimEnd('.')) }
+    if ($domainUnread -and [bool]$transfer.RequireSameDomain) { $stops.Add('Transfer.RequireSameDomain is on and this run could not read the domain of its Active Directory server, so it cannot check the domain that the package records') }
     Stop-PraBatchOrigin -Stop $stops.ToArray()
 }
 
@@ -2267,7 +2277,7 @@ try {
         if (-not $context.Server) { $context.Server = Resolve-PraBatchServer ([string]$context.Proof.Receipt.Data.Server) }
         Write-PraStep -Context $context -Title 'Active Directory connection' -Icon Directory
         Initialize-PraDirectory $context
-        Write-PraBatchOrigin -Source $context.Source
+        Write-PraBatchOrigin -Source $context.Source -DomainRead
         Write-PraStep -Context $context -Title 'Planned restore' -Icon Plan
         $plans = @(foreach ($entry in $finalizeEntries) {
                 if ($entry.Item.RestoreShared) {
@@ -2305,7 +2315,7 @@ try {
         if ($context.Source.Legacy) { throw 'This batch was written by an old version and has no AD proof (State file): it cannot be finished from here. Nothing was changed.' }
         $batchFolder = Split-Path $context.Source.Path -Parent
         if ($null -ne $script:PackageIdentity -and -not [string](Get-PraValue $context 'DomainSid' '')) { Read-PraDomainIdentity -Context $context -Server ([string]$context.Server) }
-        Write-PraBatchOrigin -Source $context.Source -IdentityOnly
+        Write-PraBatchOrigin -Source $context.Source -IdentityOnly -DomainRead
         $proofPath = Join-Path $batchFolder ('State-' + $context.Source.Data.BatchId + '.json')
         if (-not (Test-Path -LiteralPath $proofPath -PathType Leaf)) {
             if (Test-PraOrdinalEqual (Get-PraBatchApplyState -Folder $batchFolder -BatchId ([string]$context.Source.Data.BatchId) -SchemaVersion ([int](Get-PraValue $context.Source.Data 'SchemaVersion' 2))) 'NotApplied') {
@@ -2490,7 +2500,7 @@ try {
         $script:ImportUndo = $null
         Write-PraStep -Context $context -Title 'Active Directory connection' -Icon Directory
         Initialize-PraDirectory $context
-        Write-PraBatchOrigin -Source $context.Source
+        Write-PraBatchOrigin -Source $context.Source -DomainRead
         Write-PraStep -Context $context -Title 'Planned restore' -Icon Plan
         $plans = @(foreach ($record in $records) {
                 $operation = if ($record.IsShared -and -not $context.KeepCloudShared) { 'Deprovision' } else { 'Recover' }
@@ -2795,7 +2805,7 @@ try {
                 else {
                     if (-not $context.Server) { $context.Server = Resolve-PraBatchServer ([string]$context.Proof.Receipt.Data.Server) }
                     Initialize-PraDirectory $context
-                    Write-PraBatchOrigin -Source $context.Source
+                    Write-PraBatchOrigin -Source $context.Source -DomainRead
                     $plans = @(foreach ($row in $followup) {
                             $operation = if ($row.DeproPending) { 'Recover' } else { 'RestoreTag' }
                             $plan = New-PraPlan $context $row.ObjectGuid $operation $row.BackupRec -RestoreRetention

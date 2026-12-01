@@ -287,7 +287,8 @@
     #   RequireConfigMatch   = $true : a Recover or a Finalize stops before any write when the licence group, the retention tag or the domain controller
     #                  named by the batch is not the one of this configuration (a domain controller only when this run connects to the one the batch names).
     #   RequireSameDomain    = $true : a package, a backup or a retention proof that records another tenant (Cloud.TenantId) or another domain than this run knows
-    #                  is refused. Files of older versions record none and are accepted.
+    #                  is refused, and so is a package whose domain cannot be compared because this run could not read the domain of its AD server.
+    #                  Files of older versions record none and are accepted.
     #   Authenticate         = $true : a shared secret (a passphrase typed on each server, or a key file) protects the packages and the retention proofs: each one
     #                  is written with a .auth file (an HMAC-SHA-256 of what the file is) next to it, and each file read here is checked against it. A file
     #                  without a valid .auth file is a warning. BOTH servers hold the secret: the check proves that a holder of the secret made the file, not

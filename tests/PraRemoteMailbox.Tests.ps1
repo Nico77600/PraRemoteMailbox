@@ -23435,7 +23435,7 @@ Export-ModuleMember -Function Get-ADDomain
         @{ Case = 'another SID with Transfer.RequireSameDomain, a Preview: a warning and the Apply is said to stop'; Package = @{ DomainSid = 'S-1-5-21-1-2-3'; DomainDnsRoot = 'gate.invalid' }; Run = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }; Setting = $true; Apply = $false; Warnings = 1; Stops = $false }
         @{ Case = 'a package of an older version that records no domain'; Package = @{ DomainSid = ''; DomainDnsRoot = '' }; Run = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }; Setting = $true; Apply = $true; Warnings = 0; Stops = $false }
         @{ Case = 'no package in this run'; Package = $null; Run = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }; Setting = $true; Apply = $true; Warnings = 0; Stops = $false }
-        @{ Case = 'a run that has not read its domain'; Package = @{ DomainSid = 'S-1-5-21-1-2-3'; DomainDnsRoot = 'other.invalid' }; Run = @{ DomainSid = ''; DomainDnsRoot = '' }; Setting = $true; Apply = $true; Warnings = 0; Stops = $false }) {
+        @{ Case = 'a run that did not connect to Active Directory (a cloud phase): nothing to compare'; Package = @{ DomainSid = 'S-1-5-21-1-2-3'; DomainDnsRoot = 'other.invalid' }; Run = @{ DomainSid = ''; DomainDnsRoot = '' }; Setting = $true; Apply = $true; Warnings = 0; Stops = $false }) {
         . ([scriptblock]::Create($script:OriginFunctions))
         function Test-PraBatchOrigin { param($Context, $Source, [switch]$IdentityOnly, [switch]$ResolveGroups) [pscustomobject]@{ ConfigMatch = [string[]]@(); Identity = [string[]]@(); Groups = [string[]]@() } }
         function Write-PraItem { param($Context, $Status, $Icon, $Text) $global:PraGate.G331dItems.Add([string]$Status + '|' + $Text) }
@@ -23456,6 +23456,39 @@ Export-ModuleMember -Function Get-ADDomain
             @($global:PraGate.G331dItems | Where-Object { $_ -like 'Warn|An Apply of this run would stop here, before it writes anything: Transfer.RequireSameDomain is on: This package records another domain*' }).Count | Should -Be 1
             @($context.ApplyBlockers).Count | Should -Be 1
         }
+    }
+    It 'a run that connected to Active Directory and could not read its domain cannot check the domain of the package: <Case>' -ForEach @(
+        @{ Case = 'the setting on, an Apply: it stops before any write'; Package = @{ DomainSid = 'S-1-5-21-1-2-3'; DomainDnsRoot = 'other.invalid' }; Setting = $true; Apply = $true; Warns = 1; Stops = $true; Blockers = 0 }
+        @{ Case = 'the setting on, a Preview: a warning and the Apply is said to stop'; Package = @{ DomainSid = 'S-1-5-21-1-2-3'; DomainDnsRoot = 'other.invalid' }; Setting = $true; Apply = $false; Warns = 1; Stops = $false; Blockers = 1 }
+        @{ Case = 'the setting off, an Apply: a visible warning and the run goes on'; Package = @{ DomainSid = 'S-1-5-21-1-2-3'; DomainDnsRoot = 'other.invalid' }; Setting = $false; Apply = $true; Warns = 1; Stops = $false; Blockers = 0 }
+        @{ Case = 'the package records only the DNS name'; Package = @{ DomainSid = ''; DomainDnsRoot = 'other.invalid' }; Setting = $false; Apply = $true; Warns = 1; Stops = $false; Blockers = 0 }
+        @{ Case = 'a package of an older version that records no domain: nothing to say'; Package = @{ DomainSid = ''; DomainDnsRoot = '' }; Setting = $true; Apply = $true; Warns = 0; Stops = $false; Blockers = 0 }) {
+        . ([scriptblock]::Create($script:OriginFunctions))
+        function Test-PraBatchOrigin { param($Context, $Source, [switch]$IdentityOnly, [switch]$ResolveGroups) [pscustomobject]@{ ConfigMatch = [string[]]@(); Identity = [string[]]@(); Groups = [string[]]@() } }
+        function Write-PraItem { param($Context, $Status, $Icon, $Text) $global:PraGate.G331dItems.Add([string]$Status + '|' + $Text) }
+        function Get-PraCommandLine { param($ActionName, $PhaseName, $ModeName, $BatchId, [switch]$KeepFilters) 'the next command' }
+        $script:PackageIdentity = $Package
+        $script:PackageArgument = 'package.zip'
+        $Action = 'Finalize'; $Phase = ''; $Batch = ''
+        $context = @{ Config = @{ Transfer = @{ RequireConfigMatch = $false; RequireSameDomain = $Setting }; Cloud = @{ TenantId = '' } }; AllowMutation = $Apply; Source = [pscustomobject]@{ Data = [pscustomobject]@{} } }
+        $message = ''
+        try { Write-PraBatchOrigin -Source $context.Source -DomainRead } catch { $message = $_.Exception.Message }
+        @($global:PraGate.G331dItems | Where-Object { $_ -like 'Warn|This package records the domain *, but this run could not read the domain of its Active Directory server*' }).Count | Should -Be $Warns
+        if ($Stops) {
+            $message | Should -BeExactly 'Transfer.RequireSameDomain is on and this run could not read the domain of its Active Directory server, so it cannot check the domain that the package records. Nothing was changed.'
+            $context.NoChangeMade | Should -BeTrue
+            @($context.NextSteps).Count | Should -BeGreaterThan 0
+        }
+        else { $message | Should -BeExactly '' }
+        @($(if ($context.ContainsKey('ApplyBlockers')) { $context.ApplyBlockers })).Count | Should -Be $Blockers
+        if ($Blockers) { @($global:PraGate.G331dItems | Where-Object { $_ -like 'Warn|An Apply of this run would stop here, before it writes anything: Transfer.RequireSameDomain is on and this run could not read the domain*' }).Count | Should -Be 1 }
+        if ($Warns) { @($global:PraGate.G331dItems | Where-Object { $_ -like ('*the domain ' + $(if ($Package.DomainDnsRoot) { $Package.DomainDnsRoot } else { $Package.DomainSid }) + ', but*') }).Count | Should -Be 1 }
+    }
+    It 'every call of the entry script that follows the connection to Active Directory asks for the check of an unread domain, and the cloud phase does not (static check of the production code)' {
+        $text = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'Invoke-PraRemoteMailbox.ps1'))
+        ([regex]::Matches($text, 'Initialize-PraDirectory \$context\r?\n\s+Write-PraBatchOrigin -Source \$context\.Source -DomainRead')).Count | Should -Be 3
+        $text | Should -Match 'Read-PraDomainIdentity -Context \$context -Server \(\[string\]\$context\.Server\) \}\r?\n\s+Write-PraBatchOrigin -Source \$context\.Source -IdentityOnly -DomainRead'
+        ([regex]::Matches($text, 'Write-PraBatchOrigin -Source \$context\.Source -IdentityOnly\r?\n')).Count | Should -Be 1 -Because 'the cloud phase has no domain controller to ask'
     }
     It 'the entry script keeps what the package records of the domain when it checks the package, reads the domain of the AD server before the comparison, and compares in the places where the batch is compared (static check of the production code)' {
         $text = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'Invoke-PraRemoteMailbox.ps1'))
