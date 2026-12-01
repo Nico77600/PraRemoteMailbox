@@ -1711,8 +1711,10 @@ function Write-PraAdDelta {
                 $record.SamAccountName, $ignoredEntries.Count, $(if ($ignoredEntries.Count -gt 1) { 'ies' } else { 'y' }), ($ignoredEntries -join '; '))
         }
         $inheritedTable = Get-PraValue $Context '_PraInheritedSendAs' @{}
-        if ($inheritedTable.ContainsKey([string]$record.ObjectGuid) -and (Test-PraOrdinalIgnoreCaseEqual $Stage 'Planned')) {
-            Write-PraLog -Context $Context -Level Warning -Message (Get-PraInheritedSendAsWarning -Name ([string]$record.SamAccountName) -Count @($inheritedTable[[string]$record.ObjectGuid]).Count)
+        $inheritedFailed = Get-PraValue $Context '_PraInheritedSendAsUnresolved' @{}
+        $inheritedKey = [string]$record.ObjectGuid
+        if (($inheritedTable.ContainsKey($inheritedKey) -or $inheritedFailed.ContainsKey($inheritedKey)) -and (Test-PraOrdinalIgnoreCaseEqual $Stage 'Planned')) {
+            Write-PraLog -Context $Context -Level Warning -Message (Get-PraInheritedSendAsWarning -Name ([string]$record.SamAccountName) -Count $(if ($inheritedTable.ContainsKey($inheritedKey)) { @($inheritedTable[$inheritedKey]).Count } else { 0 }) -Unresolved $(if ($inheritedFailed.ContainsKey($inheritedKey)) { [int]$inheritedFailed[$inheritedKey] } else { 0 }))
         }
         $deniedTable = Get-PraValue $Context '_PraDeniedTrustees' @{}
         $denied = if ($deniedTable.ContainsKey([string]$record.ObjectGuid)) { $deniedTable[[string]$record.ObjectGuid] } else { $null }
@@ -1733,9 +1735,11 @@ function Get-PraInheritedSendAsWarning {
     <# The one warning about the SendAs holders of a shared mailbox that come only from an inherited entry of its security descriptor: how many they are, why they are not reproduced, and where the list is. #>
     [CmdletBinding()]
     [OutputType([string])]
-    param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][int]$Count)
-    return ('{0}: {1} SendAs holder{2} come{3} only from inheritance on premises and {4} not reproduced in Exchange Online (only the entries of the object itself are). The list is in the log, on the line PERMISSIONS INHERITED SENDAS of this object. Grant SendAs in Exchange Online after the conversion to the ones that must keep it.' -f
-        $Name, $Count, $(if ($Count -gt 1) { 's' } else { '' }), $(if ($Count -gt 1) { '' } else { 's' }), $(if ($Count -gt 1) { 'are' } else { 'is' }))
+    param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][int]$Count, [int]$Unresolved = 0)
+    $tail = if ($Unresolved -gt 0) { ' {0} inherited entr{1} could not be resolved: the holders behind {2} are not counted.' -f $Unresolved, $(if ($Unresolved -gt 1) { 'ies' } else { 'y' }), $(if ($Unresolved -gt 1) { 'them' } else { 'it' }) } else { '' }
+    if ($Count -eq 0) { return ('{0}: {1} inherited SendAs entr{2} could not be resolved, so the SendAs holders that come only from inheritance on premises are not known; they are not reproduced in Exchange Online (only the entries of the object itself are). Grant SendAs in Exchange Online after the conversion to the ones that must keep it.' -f $Name, $Unresolved, $(if ($Unresolved -gt 1) { 'ies' } else { 'y' })) }
+    return (('{0}: {1} SendAs holder{2} come{3} only from inheritance on premises and {4} not reproduced in Exchange Online (only the entries of the object itself are). The list is in the log, on the line PERMISSIONS INHERITED SENDAS of this object. Grant SendAs in Exchange Online after the conversion to the ones that must keep it.' -f
+        $Name, $Count, $(if ($Count -gt 1) { 's' } else { '' }), $(if ($Count -gt 1) { '' } else { 's' }), $(if ($Count -gt 1) { 'are' } else { 'is' })) + $tail)
 }
 
 function Get-PraRoutingAddress {
@@ -2098,8 +2102,11 @@ function Get-PraSharedPermission {
     # SendAs holders that the security descriptor grants only through an inherited entry: they are not reproduced (only explicit entries are), and the plan says how many they are.
     $inheritedSend = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $inheritedUnknown = New-Object 'Collections.Generic.List[string]'
+    $inheritedFailed = 0
     if (-not $Context.ContainsKey('_PraInheritedSendAs')) { $Context['_PraInheritedSendAs'] = @{} }
+    if (-not $Context.ContainsKey('_PraInheritedSendAsUnresolved')) { $Context['_PraInheritedSendAsUnresolved'] = @{} }
     [void]$Context['_PraInheritedSendAs'].Remove(([guid]$User.ObjectGUID).ToString())
+    [void]$Context['_PraInheritedSendAsUnresolved'].Remove(([guid]$User.ObjectGUID).ToString())
     $noteDenied = {
         param([string]$Right, $Ace, $Upns)
         $who = Get-PraDeniedTrustee -Context $Context -Reference $Ace.IdentityReference
@@ -2132,7 +2139,12 @@ function Get-PraSharedPermission {
                 }
                 elseif ((Test-PraOrdinalIgnoreCaseEqual $ace.AccessControlType 'Allow') -and $ace.IsInherited -and
                     (& $hasExtendedRight $ace.ActiveDirectoryRights) -and (Test-PraOrdinalIgnoreCaseEqual ([string]$ace.ObjectType) 'ab721a54-1e2f-11d0-9819-00aa0040529b')) {
-                    foreach ($upn in @(Resolve-PraAclTrustee -Context $Context -Reference $ace.IdentityReference -Unknown $inheritedUnknown)) { [void]$inheritedSend.Add($upn) }
+                    # The inherited entries only feed a warning: a failure here never stops the capture.
+                    try { foreach ($upn in @(Resolve-PraAclTrustee -Context $Context -Reference $ace.IdentityReference -Unknown $inheritedUnknown)) { [void]$inheritedSend.Add($upn) } }
+                    catch {
+                        $inheritedFailed++
+                        Write-PraLog -Context $Context -Message ('PERMISSIONS INHERITED SENDAS UNRESOLVED | {0} | {1} | {2}' -f $User.SamAccountName, [string]$ace.IdentityReference, $_.Exception.Message) -Level Detail
+                    }
                 }
             }
             if ($null -eq $User.PSObject.Properties['msExchMailboxSecurityDescriptor']) { throw 'msExchMailboxSecurityDescriptor not read.' }
@@ -2210,6 +2222,7 @@ function Get-PraSharedPermission {
     $ignored = @(@($unknownFullAccess | ForEach-Object { "FullAccess $_" }) + @($unknownSendAs | ForEach-Object { "SendAs $_" }) + @($unknownBehalf | ForEach-Object { "SendOnBehalf $_" }))
     if ($ignored.Count) { $Context['_PraIgnoredTrustees'][([guid]$User.ObjectGUID).ToString()] = [string[]]$ignored }
     $inheritedOnly = @($inheritedSend | Where-Object { -not $send.Contains($_) } | Get-PraOrdinalSorted -IgnoreCase)
+    if ($inheritedFailed) { $Context['_PraInheritedSendAsUnresolved'][([guid]$User.ObjectGUID).ToString()] = [int]$inheritedFailed }
     if ($inheritedOnly.Count) {
         $Context['_PraInheritedSendAs'][([guid]$User.ObjectGUID).ToString()] = [string[]]$inheritedOnly
         Write-PraLog -Context $Context -Message ('PERMISSIONS INHERITED SENDAS | {0} | ({1}) | {2}' -f $User.SamAccountName, $inheritedOnly.Count, ($inheritedOnly -join ', ')) -Level Detail
@@ -2586,8 +2599,11 @@ function New-PraPlan {
     $ignoredEntries = @($ignoredEntries | Where-Object { $_ })
     if ($shared -and (Test-PraOrdinalIgnoreCaseEqual $Operation 'Convert') -and $ignoredEntries.Count) { $row.Warnings = 'Permission entries ignored (account unknown in AD, or not a user or a group): ' + ($ignoredEntries -join '; ') }
     $inheritedTable = if ($Context.ContainsKey('_PraInheritedSendAs')) { $Context['_PraInheritedSendAs'] } else { @{} }
-    if ($shared -and (Test-PraOrdinalIgnoreCaseEqual $Operation 'Convert') -and $inheritedTable.ContainsKey($record.ObjectGuid)) {
-        $row.Warnings = (([string]$row.Warnings) + '; SendAs holders that come only from inheritance, not reproduced: ' + @($inheritedTable[$record.ObjectGuid]).Count + ' (the list is in the log)').Trim(' ', ';')
+    $inheritedFailedTable = if ($Context.ContainsKey('_PraInheritedSendAsUnresolved')) { $Context['_PraInheritedSendAsUnresolved'] } else { @{} }
+    if ($shared -and (Test-PraOrdinalIgnoreCaseEqual $Operation 'Convert') -and ($inheritedTable.ContainsKey($record.ObjectGuid) -or $inheritedFailedTable.ContainsKey($record.ObjectGuid))) {
+        $inheritedCount = if ($inheritedTable.ContainsKey($record.ObjectGuid)) { @($inheritedTable[$record.ObjectGuid]).Count } else { 0 }
+        $inheritedLost = if ($inheritedFailedTable.ContainsKey($record.ObjectGuid)) { [int]$inheritedFailedTable[$record.ObjectGuid] } else { 0 }
+        $row.Warnings = (([string]$row.Warnings) + '; SendAs holders that come only from inheritance, not reproduced: ' + $inheritedCount + $(if ($inheritedLost) { ', ' + $inheritedLost + ' inherited entr' + $(if ($inheritedLost -gt 1) { 'ies' } else { 'y' }) + ' not resolved' } else { '' }) + ' (the list is in the log)').Trim(' ', ';')
     }
     $deniedTable = if ($Context.ContainsKey('_PraDeniedTrustees')) { $Context['_PraDeniedTrustees'] } else { @{} }
     if ($shared -and (Test-PraOrdinalIgnoreCaseEqual $Operation 'Convert') -and $deniedTable.ContainsKey($record.ObjectGuid)) {

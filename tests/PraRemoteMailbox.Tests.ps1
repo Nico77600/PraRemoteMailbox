@@ -356,6 +356,7 @@ function Get-ADObject {
     param([object]$Identity,[string]$Filter,[string]$LDAPFilter,[string]$SearchBase,[string[]]$Properties,[string]$Server)
     Assert-GateServer $Server
     Write-GateEvent 'Get-ADObject' $Identity $Server @{Filter=$Filter;Properties=$Properties}
+    if ($Filter -and $global:PraGateAd.ContainsKey('ThrowSids') -and (@($global:PraGateAd.ThrowSids | Where-Object { $Filter -eq "objectSid -eq '$_'" }).Count -gt 0)) { throw 'SYNTHETIC: the directory cannot read this trustee.' }
     if ($global:PraGateAd.ContainsKey('PermissionGroups')) {
         $others=if ($global:PraGateAd.ContainsKey('OtherPrincipals')) { @($global:PraGateAd.OtherPrincipals) } else { @() }
         foreach ($object in @($global:PraGateAd.PermissionGroups)+@($global:PraGateAd.TrusteeUsers)+$others) {
@@ -23420,7 +23421,7 @@ Describe 'Release 3.3.1 - the plan says how many SendAs holders come only from i
         # Two accounts that the groups of the fixture do not hold: only an inherited entry can grant them SendAs.
         $global:PraGateAd.OtherPrincipals = @(1..2 | ForEach-Object { [pscustomobject]@{ DistinguishedName = ('CN=Inherited' + $_ + ',OU=Tests,DC=gate,DC=invalid'); SamAccountName = ('inherited' + $_); UserPrincipalName = ('inherited' + $_ + '@gate.invalid'); objectClass = 'user'; objectSid = ('S-1-5-21-100-200-300-360' + $_) } })
     }
-    AfterEach { $global:PraGateAd.Remove('InheritedSendAsSids'); $global:PraGateAd.Remove('OtherPrincipals') }
+    AfterEach { $global:PraGateAd.Remove('InheritedSendAsSids'); $global:PraGateAd.Remove('OtherPrincipals'); $global:PraGateAd.Remove('ThrowSids') }
     It 'counts the holders that only an inherited SendAs entry grants, names the count and the place of the list, and reproduces nothing of them' {
         $context = $global:PraGate.Context
         $base = New-PraPlan $context 'user1' 'Convert'
@@ -23448,6 +23449,25 @@ Describe 'Release 3.3.1 - the plan says how many SendAs holders come only from i
         & (Get-Module PRA.Directory) { param($c, $p) Write-PraAdDelta -Context $c -Plan $p } $context $plan
         @($context.WarningList | Where-Object { $_.Message -match '^user1: 2 SendAs holders come only from inheritance on premises and are not reproduced in Exchange Online' }).Count | Should -Be 1
         [IO.File]::ReadAllText($context.LogFile) | Should -Match 'PERMISSIONS INHERITED SENDAS \| user1 \| \(2\) \| inherited1@gate\.invalid, inherited2@gate\.invalid'
+    }
+    It 'never blocks when an inherited entry cannot be resolved: the capture goes on, the entry is counted as not resolved in the one warning and the row, and one Detail line says which (<Case>)' -ForEach @(
+        @{ Case = 'one of two entries fails'; Sids = @('S-1-5-21-100-200-300-3601', 'S-1-5-21-100-200-300-3602'); Fail = @('3601'); Warning = '^user1: 1 SendAs holder comes only from inheritance on premises and is not reproduced in Exchange Online .*1 inherited entry could not be resolved: the holders behind it are not counted\.$'; Row = 'not reproduced: 1, 1 inherited entry not resolved \(the list is in the log\)' }
+        @{ Case = 'every entry fails'; Sids = @('S-1-5-21-100-200-300-3601', 'S-1-5-21-100-200-300-3602'); Fail = @('3601', '3602'); Warning = '^user1: 2 inherited SendAs entries could not be resolved, so the SendAs holders that come only from inheritance on premises are not known'; Row = 'not reproduced: 0, 2 inherited entries not resolved \(the list is in the log\)' }) {
+        $context = $global:PraGate.Context
+        $base = New-PraPlan $context 'user1' 'Convert'
+        $baseSendAs = @($base.Record.SharedPermissions.SendAs)
+        $global:PraGateAd.InheritedSendAsSids = $Sids
+        $global:PraGateAd.ThrowSids = @($Fail | ForEach-Object { 'S-1-5-21-100-200-300-' + $_ })
+        $plan = New-PraPlan $context 'user1' 'Convert'
+        @($plan.Record.SharedPermissions.SendAs) | Should -BeExactly $baseSendAs
+        $plan.Row.Warnings | Should -Match $Row
+        & (Get-Module PRA.Directory) { param($c, $p) Write-PraAdDelta -Context $c -Plan $p } $context $plan
+        $warning = @($context.WarningList | Where-Object { $_.Message -match 'inherit' })
+        $warning.Count | Should -Be 1
+        $warning[0].Message | Should -Match $Warning
+        $context.Issues.Count | Should -Be 0
+        $log = [IO.File]::ReadAllText($context.LogFile)
+        ([regex]::Matches($log, '\[DETAIL\] PERMISSIONS INHERITED SENDAS UNRESOLVED \| user1 \| S-1-5-21-100-200-300-360\d \| SYNTHETIC: the directory cannot read this trustee\.')).Count | Should -Be $Fail.Count
     }
     It 'has no such warning for a mailbox without an inherited SendAs holder, and the wording is the same for any count' -ForEach @(@{ Count = 1; Expect = 'user1: 1 SendAs holder comes only from inheritance on premises and is not reproduced' }, @{ Count = 3; Expect = 'user1: 3 SendAs holders come only from inheritance on premises and are not reproduced' }) {
         $text = & (Get-Module PRA.Directory) { param($n, $c) Get-PraInheritedSendAsWarning -Name $n -Count $c } 'user1' $Count
