@@ -703,7 +703,7 @@ Export-ModuleMember -Function Get-ADSyncScheduler,Start-ADSyncSyncCycle
             Issues=(New-Object 'Collections.Generic.List[object]'); Rows=(New-Object 'Collections.Generic.List[object]')
             BackupFiles=(New-Object 'Collections.Generic.List[string]'); StateFiles=(New-Object 'Collections.Generic.List[string]')
             BackupFolder=$Runtime.State.BackupFolder; LogFolder=(Join-Path $Runtime.Root 'logs'); ReportFolder=(Join-Path $Runtime.Root 'reports')
-            LogFile=''; TranscriptPath=''; TranscriptStarted=$false; NoReport=$false; Server=$Runtime.State.Server; NamingContext='DC=gate,DC=invalid'
+            LogFile=''; TranscriptPath=''; TranscriptStarted=$false; NoReport=$false; Server=$Runtime.State.Server; NamingContext='DC=gate,DC=invalid'; GraphOptionFolder=(Join-Path $Runtime.Root 'mg')
             AllowMutation=($Mode -eq 'Apply' -and $Action -ne 'Check'); Approval={param($Target,$Operation) $true}
             SourceBackupHash=''; Source=$null; Proof=$null; JournalPath=''; ExitCode=0; ResultStatus=''; CloudConnectFailed=$false
         }
@@ -22899,8 +22899,8 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
         $common = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'module\PRA.Common.psm1'))
         $common | Should -Not -Match 'Test-PraTerminalHostedConsole|Get-PraConsoleWindowClass|PseudoConsoleWindow'
         $cloud | Should -Not -Match 'Test-PraTerminalHostedConsole|BrowserOnly'
-        ([regex]::Matches($cloud, 'Set-MgGraphOption -DisableLoginByWAM')).Count | Should -Be 2
-        $cloud | Should -Match 'if \(\$wamPrevious -ne \$disableWam\) \{ Microsoft\.Graph\.Authentication\\Set-MgGraphOption -DisableLoginByWAM \$disableWam'
+        ([regex]::Matches($cloud, 'Microsoft\.Graph\.Authentication\\Set-MgGraphOption -DisableLoginByWAM')).Count | Should -Be 3
+        $cloud | Should -Match 'if \(\$wamPrevious -ne \$disableWam\) \{ Write-PraGraphOptionMarker -Context \$Context -Previous \$wamPrevious; Microsoft\.Graph\.Authentication\\Set-MgGraphOption -DisableLoginByWAM \$disableWam'
         (Get-Command -Module PRA.Common -Name 'Test-PraTerminalHostedConsole' -ErrorAction SilentlyContinue) | Should -BeNullOrEmpty
     }
     It 'writes a notice to the console screen without failing when the process has no console to write to' {
@@ -22948,6 +22948,108 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
         $failure | Should -BeExactly 'SYNTHETIC: sign-in failed'
         @($global:PraGate.G331Calls) | Should -BeExactly @('Set-MgGraphOption DisableLoginByWAM=True', 'Set-MgGraphOption DisableLoginByWAM=False')
         [IO.File]::ReadAllText($global:PraGate.G331Context.LogFile) | Should -Match 'DisableLoginByWAM could not be put back to False.*SYNTHETIC: the option file is locked'
+    }
+    It 'Microsoft Graph interactive sign-in: the value to put back is kept in a marker file before the option is changed, and the marker is gone once the option is back' {
+        $global:PraGate.G331Context.Config.Exo.DisableWAM = $true
+        $marker = Join-Path $global:PraGate.G331Context.GraphOptionFolder 'pra-graphoption-restore.json'
+        $global:PraGate.G331Wam = $false
+        $seen = InModuleScope PRA.Cloud {
+            Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
+            Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name); Version = '2.41.1'; MinimumVersion = '' } }
+            Mock Import-PraVerifiedModule { }
+            Mock Get-MgContext { if (@($global:PraGate.G331Calls | Where-Object { $_ -like 'Connect-MgGraph*' }).Count) { [pscustomobject]@{ TenantId = '20000000-0000-0000-0000-000000000002'; ContextScope = 'Process'; ClientId = 'client'; Account = 'admin@gate.invalid'; AuthType = 'Delegated'; Scopes = @('User.Read.All') } } }
+            Mock Get-MgGraphOption { [pscustomobject]@{ DisableLoginByWAM = [bool]$global:PraGate.G331Wam } }
+            $marker = Join-Path $global:PraGate.G331Context.GraphOptionFolder 'pra-graphoption-restore.json'
+            Mock Set-MgGraphOption { $global:PraGate.G331Calls.Add('Set=' + $DisableLoginByWAM + ' marker=' + $(if ([IO.File]::Exists($marker)) { [IO.File]::ReadAllText($marker) } else { 'none' })); $global:PraGate.G331Wam = $DisableLoginByWAM }
+            Mock Connect-MgGraph { $global:PraGate.G331Calls.Add('Connect-MgGraph marker=' + $(if ([IO.File]::Exists($marker)) { 'kept' } else { 'none' })) }
+            Mock Write-PraConsoleNotice { }
+            Connect-PraCloudSession $global:PraGate.G331Context $true $false
+        }
+        @($global:PraGate.G331Calls) | Should -BeExactly @('Set=True marker={"Previous":false}', 'Connect-MgGraph marker=kept', 'Set=False marker={"Previous":false}')
+        Test-Path -LiteralPath $marker | Should -BeFalse -Because 'the option is back, so the marker has no use'
+    }
+    It 'Microsoft Graph interactive sign-in: a marker that a cut-short sign-in left puts the option back before anything else of the Graph block, once, with one Detail line (<Case>)' -ForEach @(
+        @{ Case = 'the previous value was false, left true by the cut-short sign-in'; Content = '{"Previous":false}'; Initial = $true; Wanted = $false; Expect = @('Set=False', 'Connect-MgGraph'); Detail = 'The Microsoft Graph option DisableLoginByWAM was put back to False: an earlier sign-in of this tool was cut short' }
+        @{ Case = 'the previous value was true'; Content = '{"Previous":true}'; Initial = $false; Wanted = $true; Expect = @('Set=True', 'Connect-MgGraph'); Detail = 'The Microsoft Graph option DisableLoginByWAM was put back to True' }
+        @{ Case = 'a marker that holds nothing usable is deleted and the option is left alone'; Content = 'not json'; Initial = $false; Wanted = $false; Expect = @('Connect-MgGraph'); Detail = 'did not hold the value of the Microsoft Graph option DisableLoginByWAM: it was deleted and the option was left as it is' }
+        @{ Case = 'a marker that holds a string instead of true or false'; Content = '{"Previous":"False"}'; Initial = $false; Wanted = $false; Expect = @('Connect-MgGraph'); Detail = 'did not hold the value of the Microsoft Graph option DisableLoginByWAM' }) {
+        $folder = $global:PraGate.G331Context.GraphOptionFolder
+        $null = New-Item -ItemType Directory -Path $folder -Force
+        $marker = Join-Path $folder 'pra-graphoption-restore.json'
+        [IO.File]::WriteAllText($marker, $Content)
+        $global:PraGate.G331Context.Config.Exo.DisableWAM = $Wanted
+        $global:PraGate.G331Wam = $Initial
+        InModuleScope PRA.Cloud {
+            Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
+            Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name); Version = '2.41.1'; MinimumVersion = '' } }
+            Mock Import-PraVerifiedModule { }
+            Mock Get-MgContext { if ($global:PraGate.G331Calls.Contains('Connect-MgGraph')) { [pscustomobject]@{ TenantId = '20000000-0000-0000-0000-000000000002'; ContextScope = 'Process'; ClientId = 'client'; Account = 'admin@gate.invalid'; AuthType = 'Delegated'; Scopes = @('User.Read.All') } } }
+            Mock Get-MgGraphOption { [pscustomobject]@{ DisableLoginByWAM = [bool]$global:PraGate.G331Wam } }
+            Mock Set-MgGraphOption { $global:PraGate.G331Calls.Add('Set=' + $DisableLoginByWAM); $global:PraGate.G331Wam = $DisableLoginByWAM }
+            Mock Connect-MgGraph { $global:PraGate.G331Calls.Add('Connect-MgGraph') }
+            Mock Write-PraConsoleNotice { }
+            Connect-PraCloudSession $global:PraGate.G331Context $true $false
+        }
+        @($global:PraGate.G331Calls) | Should -BeExactly @($Expect) -Because 'the restore comes first, then the sign-in'
+        Test-Path -LiteralPath $marker | Should -BeFalse
+        $log = [IO.File]::ReadAllText($global:PraGate.G331Context.LogFile)
+        ([regex]::Matches($log, [regex]::Escape($Detail))).Count | Should -Be 1
+        $log | Should -Match '\[DETAIL\]'
+    }
+    It 'Microsoft Graph interactive sign-in: a marker stays when the option cannot be put back, and the next sign-in tries again' {
+        $global:PraGate.G331Context.Config.Exo.DisableWAM = $true
+        $marker = Join-Path $global:PraGate.G331Context.GraphOptionFolder 'pra-graphoption-restore.json'
+        $global:PraGate.G331Wam = $false
+        InModuleScope PRA.Cloud {
+            Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
+            Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name); Version = '2.41.1'; MinimumVersion = '' } }
+            Mock Import-PraVerifiedModule { }
+            Mock Get-MgContext { $null }
+            Mock Get-MgGraphOption { [pscustomobject]@{ DisableLoginByWAM = $false } }
+            Mock Set-MgGraphOption { if (-not $DisableLoginByWAM) { throw 'SYNTHETIC: the option file is locked' } }
+            Mock Connect-MgGraph { throw 'SYNTHETIC: sign-in failed' }
+            Mock Write-PraConsoleNotice { }
+            try { Connect-PraCloudSession $global:PraGate.G331Context $true $false } catch { $null = $_ }
+        }
+        Test-Path -LiteralPath $marker | Should -BeTrue -Because 'the option could not be put back'
+        [IO.File]::ReadAllText($marker) | Should -BeExactly '{"Previous":false}'
+        $global:PraGate.G331Context.Config.Exo.DisableWAM = $false
+        $global:PraGate.G331Calls.Clear()
+        InModuleScope PRA.Cloud {
+            Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
+            Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name); Version = '2.41.1'; MinimumVersion = '' } }
+            Mock Import-PraVerifiedModule { }
+            Mock Get-MgContext { $null }
+            Mock Get-MgGraphOption { [pscustomobject]@{ DisableLoginByWAM = $false } }
+            Mock Set-MgGraphOption { $global:PraGate.G331Calls.Add('Set=' + $DisableLoginByWAM) }
+            Mock Connect-MgGraph { throw 'SYNTHETIC: stop here' }
+            Mock Write-PraConsoleNotice { }
+            try { Connect-PraCloudSession $global:PraGate.G331Context $true $false } catch { $null = $_ }
+        }
+        @($global:PraGate.G331Calls) | Should -BeExactly @('Set=False')
+        Test-Path -LiteralPath $marker | Should -BeFalse
+    }
+    It 'Microsoft Graph interactive sign-in: no marker when the option already has the wanted value, and none for a certificate sign-in' -ForEach @(
+        @{ Case = 'already true, wanted true'; Previous = $true; Wanted = $true; AppId = '' }
+        @{ Case = 'already false, wanted false'; Previous = $false; Wanted = $false; AppId = '' }
+        @{ Case = 'certificate'; Previous = $false; Wanted = $true; AppId = '30000000-0000-0000-0000-0000000000aa' }) {
+        $global:PraGate.G331Context.Config.Exo.DisableWAM = $Wanted
+        if ($AppId) { $global:PraGate.G331Context.Config.Cloud.AppId = $AppId; $global:PraGate.G331Context.Config.Cloud.CertificateThumbprint = 'ABCDEF0123456789ABCDEF0123456789ABCDEF01' }
+        $global:PraGate.G331Wam = $Previous
+        $global:PraGate.G331Case = @{ AppId = $AppId }
+        InModuleScope PRA.Cloud {
+            Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
+            Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name); Version = '2.41.1'; MinimumVersion = '' } }
+            Mock Import-PraVerifiedModule { }
+            Mock Get-MgContext { $null }
+            Mock Get-MgGraphOption { [pscustomobject]@{ DisableLoginByWAM = [bool]$global:PraGate.G331Wam } }
+            Mock Set-MgGraphOption { $global:PraGate.G331Calls.Add('Set=' + $DisableLoginByWAM) }
+            Mock Connect-MgGraph { throw 'SYNTHETIC: stop here' }
+            Mock Write-PraConsoleNotice { }
+            try { Connect-PraCloudSession $global:PraGate.G331Context $true $false } catch { $null = $_ }
+        }
+        @($global:PraGate.G331Calls).Count | Should -Be 0
+        Test-Path -LiteralPath (Join-Path $global:PraGate.G331Context.GraphOptionFolder 'pra-graphoption-restore.json') | Should -BeFalse
     }
     It 'Microsoft Graph interactive sign-in: no notice outside the window child, the option follows Exo.DisableWAM wherever the run is, and a certificate sign-in is never changed (<Case>)' -ForEach @(
         @{ Case = 'not the window child'; Own = $null; AppId = ''; Calls = @('Set-MgGraphOption', 'Connect-MgGraph', 'Set-MgGraphOption') }

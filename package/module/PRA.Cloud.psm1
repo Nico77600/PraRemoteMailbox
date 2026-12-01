@@ -1764,6 +1764,56 @@ function Invoke-PraExo {
     return $result
 }
 
+function Get-PraGraphOptionMarkerPath {
+    <# The file that keeps the value of the Microsoft Graph option DisableLoginByWAM from before a sign-in of this tool, next to the file of the option itself (the .mg folder of the profile of the user; GraphOptionFolder of the context puts it elsewhere). #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([hashtable]$Context = @{})
+    $folder = [string](Get-PraValue $Context 'GraphOptionFolder' '')
+    if (-not $folder) { $folder = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.mg' }
+    return (Join-Path $folder 'pra-graphoption-restore.json')
+}
+
+function Write-PraGraphOptionMarker {
+    <# Keeps the value to put back, before the option is changed: a console window that is closed during the sign-in never runs the code that puts it back. A failure is a Detail line, never a stop. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context, [Parameter(Mandatory)][bool]$Previous)
+    $path = Get-PraGraphOptionMarkerPath -Context $Context
+    try {
+        $null = New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force -ErrorAction Stop
+        [IO.File]::WriteAllText($path, ([ordered]@{ Previous = $Previous } | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false)))
+    }
+    catch { $null = Write-PraLog -Context $Context -Message ('The value of the Microsoft Graph option DisableLoginByWAM could not be kept before the sign-in ({0}): if this window is closed during the sign-in, put the option back with Set-MgGraphOption -DisableLoginByWAM ${1}.' -f $_.Exception.Message, $Previous) -Level Detail }
+}
+
+function Remove-PraGraphOptionMarker {
+    <# Deletes the marker once the option is back to its value. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context)
+    try { [IO.File]::Delete((Get-PraGraphOptionMarkerPath -Context $Context)) } catch { $null = $_ }
+}
+
+function Restore-PraGraphOption {
+    <# A marker is there only when a sign-in of this tool was cut short before it put the Microsoft Graph option DisableLoginByWAM back: the option is put back to the value that the marker keeps, then the marker is deleted. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context)
+    $path = Get-PraGraphOptionMarkerPath -Context $Context
+    if (-not [IO.File]::Exists($path)) { return }
+    $previous = $null
+    try { $previous = (Get-PraValue ([IO.File]::ReadAllText($path) | ConvertFrom-Json -DateKind String) 'Previous' $null) } catch { $previous = $null }
+    if ($previous -isnot [bool]) {
+        Remove-PraGraphOptionMarker -Context $Context
+        $null = Write-PraLog -Context $Context -Message ('The file {0} did not hold the value of the Microsoft Graph option DisableLoginByWAM: it was deleted and the option was left as it is.' -f $path) -Level Detail
+        return
+    }
+    try {
+        Microsoft.Graph.Authentication\Set-MgGraphOption -DisableLoginByWAM $previous
+        Remove-PraGraphOptionMarker -Context $Context
+        $null = Write-PraLog -Context $Context -Message ('The Microsoft Graph option DisableLoginByWAM was put back to {0}: an earlier sign-in of this tool was cut short before it could do it.' -f $previous) -Level Detail
+    }
+    catch { $null = Write-PraLog -Context $Context -Message ('The Microsoft Graph option DisableLoginByWAM could not be put back to {0} from {1}: {2}' -f $previous, $path, $_.Exception.Message) -Level Detail }
+}
+
 function Show-PraSignInNotice {
     <# Tells the person where an interactive sign-in is waiting: one line in the console window of the engine child that the window started in its own console (PRA_OWN_CONSOLE; its standard streams are redirected, so nothing else would show there). #>
     param([Parameter(Mandatory)][string]$Service, [Parameter(Mandatory)][bool]$Browser)
@@ -1798,6 +1848,7 @@ function Connect-PraCloudSession {
             if ([version]$skippedGraph.Version -gt $graphVersion) { $null = Write-PraLog -Context $Context -Message ('Microsoft Graph {0} is installed but not used: the file {1} of Microsoft.Graph.Authentication {0} is {2} (SHA-256 {3}); Microsoft Graph {4} is used instead.' -f $skippedGraph.Version, $skippedGraph.Relative, $(if ($skippedGraph.Pinned) { 'not the one that Microsoft published for this version' } else { 'not known to this version of the tool' }), $skippedGraph.Sha256, $graphVersion) -Level Detail }
         }
         foreach ($graphModule in @('Microsoft.Graph.Authentication', 'Microsoft.Graph.Users')) { Import-PraVerifiedModule -Module (Get-PraVerifiedModule -Context $Context -Name $graphModule -RequiredVersion $graphVersion) }
+        Restore-PraGraphOption -Context $Context
         if ($null -ne (Microsoft.Graph.Authentication\Get-MgContext -ErrorAction Stop)) { throw 'A Microsoft Graph session already exists in this console: run the tool in a new PowerShell 7 window.' }
         $connect=@{ TenantId=$tenant; ContextScope='Process'; NoWelcome=$true; ErrorAction='Stop' }
         if ($app) { $connect.ClientId=$app; $connect.CertificateThumbprint=$thumb } else { $connect.Scopes=@('User.Read.All') }
@@ -1808,7 +1859,7 @@ function Connect-PraCloudSession {
             $disableWam=Get-PraValue (Get-PraValue $Context.Config 'Exo' @{}) 'DisableWAM' $false
             if ($disableWam -isnot [bool]) { throw 'Exo.DisableWAM must be $true or $false.' }
             $wamPrevious=[bool](Get-PraValue (Microsoft.Graph.Authentication\Get-MgGraphOption) 'DisableLoginByWAM' $false)
-            if ($wamPrevious -ne $disableWam) { Microsoft.Graph.Authentication\Set-MgGraphOption -DisableLoginByWAM $disableWam; $wamChanged=$true }
+            if ($wamPrevious -ne $disableWam) { Write-PraGraphOptionMarker -Context $Context -Previous $wamPrevious; Microsoft.Graph.Authentication\Set-MgGraphOption -DisableLoginByWAM $disableWam; $wamChanged=$true }
             Show-PraSignInNotice -Service 'Microsoft Graph' -Browser $disableWam
         }
         $s.GraphAttempted=$true
@@ -1821,7 +1872,7 @@ function Connect-PraCloudSession {
         }
         finally {
             if ($wamChanged) {
-                try { Microsoft.Graph.Authentication\Set-MgGraphOption -DisableLoginByWAM $wamPrevious }
+                try { Microsoft.Graph.Authentication\Set-MgGraphOption -DisableLoginByWAM $wamPrevious; Remove-PraGraphOptionMarker -Context $Context }
                 catch { $null = Write-PraLog -Context $Context -Message ('The Microsoft Graph option DisableLoginByWAM could not be put back to {0} (it is kept in the .mg folder of your profile): {1}' -f $wamPrevious, $_.Exception.Message) -Level Warning }
             }
             $s.GraphContext=Microsoft.Graph.Authentication\Get-MgContext -ErrorAction Stop
