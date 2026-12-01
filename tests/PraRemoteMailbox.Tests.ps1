@@ -23196,6 +23196,62 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
         $answer.Other.Ok | Should -BeFalse
         @($answer.Other.UnknownFiles)[0].Sha256 | Should -BeExactly '0A76238CDB6A063C6005ED3E0C608031ADE9D609DC6527D056E5540C4057888E'
     }
+    It 'picks the highest Graph version whose unsigned loader the tool can use, says the versions it skipped, and refuses only when none is usable: <Case>' -ForEach @(
+        @{ Case = 'a newer unknown version and an older pinned one: the pinned one'; Versions = @('2.42.0:unknown', '2.41.1:pinned'); Accept = ''; Ok = $true; Picked = '2.41.1'; Skipped = @('2.42.0'); Like = '' }
+        @{ Case = 'a newer pinned version and an older unknown one: the newer'; Versions = @('2.42.0:pinned', '2.41.1:unknown'); Accept = ''; Ok = $true; Picked = '2.42.0'; Skipped = @(); Like = '' }
+        @{ Case = 'a newer unknown version that the operator lists, written in lower case: the newer'; Versions = @('2.42.0:unknown', '2.41.1:pinned'); Accept = '2.42.0'; Ok = $true; Picked = '2.42.0'; Skipped = @(); Like = '' }
+        @{ Case = 'a newer version without the Users module is not coherent: the older'; Versions = @('2.42.0:nousers', '2.41.1:pinned'); Accept = ''; Ok = $true; Picked = '2.41.1'; Skipped = @(); Like = '' }
+        @{ Case = 'the pinned version with another file: refused, reinstall, never the list'; Versions = @('2.41.1:tampered'); Accept = ''; Ok = $false; Picked = ''; Skipped = @('2.41.1'); Like = '*Microsoft.Graph.Authentication 2.41.1 differs from the one that Microsoft published for this version*Reinstall the module from the PowerShell Gallery*Install-Module Microsoft.Graph.Authentication -RequiredVersion 2.41.1 -Force -Scope CurrentUser; Install-Module Microsoft.Graph.Users -RequiredVersion 2.41.1 -Force -Scope CurrentUser*' }
+        @{ Case = 'only versions that the tool does not know: refused, a pinned version or the list'; Versions = @('2.43.0:unknown', '2.42.0:unknown'); Accept = ''; Ok = $false; Picked = ''; Skipped = @('2.43.0', '2.42.0'); Like = '*Microsoft.Graph.Authentication 2.43.0 is published unsigned and its SHA-256 is *, which this version of the tool does not know. Either install a version of the module that the tool pins (Microsoft.Graph.Authentication 2.41.1): Install-Module Microsoft.Graph.Authentication -RequiredVersion 2.41.1 -Force -Scope CurrentUser; Install-Module Microsoft.Graph.Users -RequiredVersion 2.41.1 -Force -Scope CurrentUser, or, after you have checked that this file is the one Microsoft published, add its SHA-256 to Security.AcceptedModuleFileHashes*(1 other installed version(s) have the same problem: 2.42.0.)' }) {
+        $root = Join-Path $global:PraGate.G331bTree ('pick-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $available = New-Object 'Collections.Generic.List[object]'
+        $hashes = @{}
+        $pinnedHash = ''
+        foreach ($entry in $Versions) {
+            $ver, $kind = $entry -split ':'
+            $base = Join-Path $root $ver
+            $null = New-Item -ItemType Directory -Path (Join-Path $base 'Dependencies\Core') -Force
+            $content = switch ($kind) { 'pinned' { 'the loader that Microsoft published' } 'tampered' { 'another file' } default { 'a loader of ' + $ver } }
+            [IO.File]::WriteAllText((Join-Path $base 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll'), $content)
+            $hashes[$ver] = (Get-FileHash -LiteralPath (Join-Path $base 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll')).Hash
+            if ($kind -in 'pinned', 'tampered') { $pinnedHash = (Get-FileHash -InputStream ([IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes('the loader that Microsoft published')))).Hash }
+            $available.Add([pscustomobject]@{ Name = 'Microsoft.Graph.Authentication'; Version = [version]$ver; ModuleBase = $base })
+            if ($kind -ne 'nousers') { $available.Add([pscustomobject]@{ Name = 'Microsoft.Graph.Users'; Version = [version]$ver; ModuleBase = $base }) }
+        }
+        $pins = @{}
+        foreach ($entry in $Versions) { $ver, $kind = $entry -split ':'; if ($kind -in 'pinned', 'tampered') { $pins[$ver] = $pinnedHash } }
+        $accepted = if ($Accept) { @($hashes[$Accept].ToLowerInvariant()) } else { @() }
+        $report = InModuleScope PRA.Common -Parameters @{ Available = $available.ToArray(); Pins = $pins; Accepted = $accepted } {
+            param($Available, $Pins, $Accepted)
+            $saved = $script:PraPinnedModuleFileHash
+            $script:PraPinnedModuleFileHash = $saved.Clone()
+            foreach ($version in $Pins.Keys) { $script:PraPinnedModuleFileHash['microsoft.graph.authentication|' + $version + '|dependencies\core\microsoft.graph.authentication.loader.dll'] = $Pins[$version] }
+            try { Get-PraCloudModuleReport -MinGraph '2.41.1' -MinExo '3.10.1' -Available $Available -Loaded @() -AcceptedHash $Accepted }
+            finally { $script:PraPinnedModuleFileHash = $saved }
+        }
+        $report.Graph.Ok | Should -Be $Ok
+        $report.Graph.Version | Should -BeExactly $Picked
+        @($report.Graph.Skipped | ForEach-Object { $_.Version }) | Should -BeExactly @($Skipped)
+        if ($Like) { $report.Graph.Message | Should -BeLike $Like }
+        if ($Like -like '*differs*') { $report.Graph.Message | Should -Not -Match 'AcceptedModuleFileHashes|add its SHA-256' }
+    }
+    It 'says in the log which installed Graph version was skipped and why, once, and uses the version that is usable' {
+        $global:PraGate.G331bContext.LogFile = Join-Path $global:PraGate.G331bTree ('skipped-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.log')
+        InModuleScope PRA.Cloud {
+            Mock Get-PraCloudModuleReport { [pscustomobject]@{ Ok = $true; Messages = @(); Exo = [pscustomobject]@{ Ok = $true; Version = '3.10.1'; Message = '' }; Graph = [pscustomobject]@{ Ok = $true; Version = '2.41.1'; Message = ''; Skipped = @([pscustomobject]@{ Version = '2.42.0'; Relative = 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll'; Sha256 = 'AB' * 32; Pinned = '' }, [pscustomobject]@{ Version = '2.40.0'; Relative = 'x'; Sha256 = 'CD' * 32; Pinned = 'EF' * 32 }) } } }
+            Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name); Version = '2.41.1'; MinimumVersion = '' } }
+            Mock Import-PraVerifiedModule { }
+            Mock Get-MgContext { $null }
+            Mock Get-MgGraphOption { [pscustomobject]@{ DisableLoginByWAM = $false } }
+            Mock Set-MgGraphOption { }
+            Mock Connect-MgGraph { throw 'SYNTHETIC: stop here' }
+            try { Connect-PraCloudSession $global:PraGate.G331bContext $true $false } catch { $null = $_ }
+        }
+        $log = [IO.File]::ReadAllText($global:PraGate.G331bContext.LogFile)
+        ([regex]::Matches($log, 'Microsoft Graph 2\.42\.0 is installed but not used: the file Dependencies\\Core\\Microsoft\.Graph\.Authentication\.Loader\.dll of Microsoft\.Graph\.Authentication 2\.42\.0 is not known to this version of the tool \(SHA-256 ' + ('AB' * 32) + '\); Microsoft Graph 2\.41\.1 is used instead\.')).Count | Should -Be 1
+        $log | Should -Not -Match 'Microsoft Graph 2\.40\.0 is installed but not used' -Because 'only a version above the one that is used would have been picked'
+    }
+
     It 'refuses an unknown unsigned file before any cloud call with the file, its SHA-256 and both ways out in the Next steps, and accepts it once the operator lists its SHA-256 in Security.AcceptedModuleFileHashes' {
         $base = Join-Path $global:PraGate.G331bTree ('graph-next-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
         $null = New-Item -ItemType Directory -Path (Join-Path $base 'Dependencies\Core') -Force
@@ -23219,7 +23275,12 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
         $outcome.Accepted.Version | Should -BeExactly '2.50.0'
     }
     It 'reads Security.AcceptedModuleFileHashes as SHA-256 values in any letter case, empty by default and in the shipped file, and refuses anything else' {
-        (Get-Content -LiteralPath (Join-Path $global:PraGate.Package 'config\PraRemoteMailbox.config.psd1') -Raw) | Should -Match 'AcceptedModuleFileHashes\s*=\s*@\(\)'
+        $shippedConfig = Get-Content -LiteralPath (Join-Path $global:PraGate.Package 'config\PraRemoteMailbox.config.psd1') -Raw
+        $shippedConfig | Should -Match 'AcceptedModuleFileHashes\s*=\s*@\(\)'
+        $comment = [regex]::Match($shippedConfig, '(?s)#\s+AcceptedModuleFileHashes :.*?Empty by default\.').Value
+        $comment | Should -Match 'Microsoft\.Graph\.Authentication\.Loader\.dll, the one file' -Because 'the comment says what the code checks'
+        $comment | Should -Match 'no file of Exchange Online is concerned'
+        $comment | Should -Not -Match 'Graph and Exchange Online modules'
         $write = { param($value) $path = Join-Path $global:PraGate.G331bTree ('hashes-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.psd1'); [IO.File]::WriteAllText($path, ('@{ Scope = @{ Mode = ''Auto'' }; Licensing = @{ Enabled = $false }; Security = @{ AcceptedModuleFileHashes = ' + $value + ' } }'), (New-Object Text.UTF8Encoding($true))); $path }
         $good = ('ab' * 32)
         $config = Import-PraConfiguration -Path (& $write "@('$($good.ToUpperInvariant())', '  $good  ')") -Root $global:PraGate.Package
@@ -23483,6 +23544,30 @@ Export-ModuleMember -Function Get-ADDomain
         @($(if ($context.ContainsKey('ApplyBlockers')) { $context.ApplyBlockers })).Count | Should -Be $Blockers
         if ($Blockers) { @($global:PraGate.G331dItems | Where-Object { $_ -like 'Warn|An Apply of this run would stop here, before it writes anything: Transfer.RequireSameDomain is on and this run could not read the domain*' }).Count | Should -Be 1 }
         if ($Warns) { @($global:PraGate.G331dItems | Where-Object { $_ -like ('*the domain ' + $(if ($Package.DomainDnsRoot) { $Package.DomainDnsRoot } else { $Package.DomainSid }) + ', but*') }).Count | Should -Be 1 }
+    }
+    It 'a package that records one half of the domain and a run that read the other half cannot compare them: <Case>' -ForEach @(
+        @{ Case = 'the package has the SID, the run the DNS name, the setting on, an Apply: it stops before any write'; Package = @{ DomainSid = 'S-1-5-21-1-2-3'; DomainDnsRoot = '' }; Run = @{ DomainSid = ''; DomainDnsRoot = 'gate.invalid' }; Setting = $true; Apply = $true; Warns = 1; Stops = $true; Blockers = 0; Said = 'only the SID of its domain \(S-1-5-21-1-2-3\), but this run could read only the DNS name of the domain of its Active Directory server \(gate\.invalid\)'; Stop = 'this run read only the DNS name of the domain of its Active Directory server while the package records only the SID' }
+        @{ Case = 'the package has the DNS name, the run the SID, the setting on, a Preview: the Apply is said to stop'; Package = @{ DomainSid = ''; DomainDnsRoot = 'other.invalid' }; Run = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = '' }; Setting = $true; Apply = $false; Warns = 1; Stops = $false; Blockers = 1; Said = 'only the DNS name of its domain \(other\.invalid\), but this run could read only the SID of the domain of its Active Directory server \(S-1-5-21-100-200-300\)'; Stop = 'this run read only the SID of the domain of its Active Directory server while the package records only the DNS name' }
+        @{ Case = 'the setting off: a warning, the run goes on'; Package = @{ DomainSid = 'S-1-5-21-1-2-3'; DomainDnsRoot = '' }; Run = @{ DomainSid = ''; DomainDnsRoot = 'gate.invalid' }; Setting = $false; Apply = $true; Warns = 1; Stops = $false; Blockers = 0; Said = 'only the SID of its domain'; Stop = '' }
+        @{ Case = 'the package has both, the run one of them: the one they share is compared, nothing more to say'; Package = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }; Run = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = '' }; Setting = $true; Apply = $true; Warns = 0; Stops = $false; Blockers = 0; Said = ''; Stop = '' }
+        @{ Case = 'the same domain on both sides: nothing to say'; Package = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }; Run = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }; Setting = $true; Apply = $true; Warns = 0; Stops = $false; Blockers = 0; Said = ''; Stop = '' }) {
+        . ([scriptblock]::Create($script:OriginFunctions))
+        function Test-PraBatchOrigin { param($Context, $Source, [switch]$IdentityOnly, [switch]$ResolveGroups) [pscustomobject]@{ ConfigMatch = [string[]]@(); Identity = [string[]]@(); Groups = [string[]]@() } }
+        function Write-PraItem { param($Context, $Status, $Icon, $Text) $global:PraGate.G331dItems.Add([string]$Status + '|' + $Text) }
+        function Get-PraCommandLine { param($ActionName, $PhaseName, $ModeName, $BatchId, [switch]$KeepFilters) 'the next command' }
+        $script:PackageIdentity = $Package
+        $script:PackageArgument = 'package.zip'
+        $Action = 'Finalize'; $Phase = ''; $Batch = ''
+        $context = @{ Config = @{ Transfer = @{ RequireConfigMatch = $false; RequireSameDomain = $Setting }; Cloud = @{ TenantId = '' } }; AllowMutation = $Apply; DomainSid = $Run.DomainSid; DomainDnsRoot = $Run.DomainDnsRoot; Source = [pscustomobject]@{ Data = [pscustomobject]@{} } }
+        $message = ''
+        try { Write-PraBatchOrigin -Source $context.Source -DomainRead } catch { $message = $_.Exception.Message }
+        @($global:PraGate.G331dItems | Where-Object { $_ -like 'Warn|This package records only the *of its domain*could not be compared*' }).Count | Should -Be $Warns
+        if ($Warns) { ($global:PraGate.G331dItems | Where-Object { $_ -like 'Warn|This package records only*' } | Select-Object -First 1) | Should -Match $Said }
+        if ($Stops) { $message | Should -BeLike ('Transfer.RequireSameDomain is on and ' + $Stop + ', so it cannot check the domain that the package records. Nothing was changed.'); $context.NoChangeMade | Should -BeTrue }
+        else { $message | Should -BeExactly '' }
+        @($(if ($context.ContainsKey('ApplyBlockers')) { $context.ApplyBlockers })).Count | Should -Be $Blockers
+        if ($Blockers) { @($global:PraGate.G331dItems | Where-Object { $_ -like ('Warn|An Apply of this run would stop here, before it writes anything: Transfer.RequireSameDomain is on and ' + $Stop + '*') }).Count | Should -Be 1 }
+        @($global:PraGate.G331dItems | Where-Object { $_ -like 'Warn|This package records another domain*' }).Count | Should -Be 0
     }
     It 'every call of the entry script that follows the connection to Active Directory asks for the check of an unread domain, and the cloud phase does not (static check of the production code)' {
         $text = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'Invoke-PraRemoteMailbox.ps1'))

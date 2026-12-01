@@ -1447,7 +1447,7 @@ function Get-PraVerifiedModule {
         $unknownFiles = @(Get-PraList $check 'UnknownFiles')
         if ($unknownFiles.Count) {
             $unknownFile = $unknownFiles[0]
-            $Context['NextSteps'] = @($Context['NextSteps']) + @(('The file {0} of {1} {2} is published unsigned and its SHA-256 is {3}, which this version of the tool does not know. Either install a version of the module that the tool pins ({4} {5}), or, after you have checked that this file is the one Microsoft published, add its SHA-256 to Security.AcceptedModuleFileHashes in the configuration file.' -f $unknownFile.Relative, $Name, $module.Version, $unknownFile.Sha256, $Name, (@(Get-PraPinnedModuleVersion -Module $Name) -join ', ')))
+            $Context['NextSteps'] = @($Context['NextSteps']) + @(Get-PraUnsignedFileAdvice -Module $Name -Version ([string]$module.Version) -Relative $unknownFile.Relative -Sha256 $unknownFile.Sha256 -Pinned (Get-PraPinnedModuleFileHash -Module $Name -Version ([string]$module.Version) -Relative $unknownFile.Relative))
         }
         $Context['NextOnFailure'] = $true
         throw ('{0} {1} ({2}) is not validly signed by Microsoft: {3} problem(s) in {4} file(s), first: {5}. The tool imports only a module whose files it has checked itself, so that a copy of the same name and version placed earlier in the module path cannot run in it. The module was not imported and no sign-in or call was made with it.' -f $Name, $module.Version, [string]$module.ModuleBase, $check.ProblemCount, $check.Checked, (@($check.Problems) -join '; '))
@@ -1791,9 +1791,12 @@ function Connect-PraCloudSession {
     if ($NeedGraph -and -not $s.Graph) {
         $Context.CurrentOperation='Connect-MgGraph'
         # ONE version of every Graph module: the highest that exists for all of them, at the minimum or later.
-        $modules = Get-PraCloudModuleReport -MinExo ([string](Get-PraValue (Get-PraValue $Context.Config 'Exo' @{}) 'MinModuleVersion' '3.10.1'))
+        $modules = Get-PraCloudModuleReport -MinExo ([string](Get-PraValue (Get-PraValue $Context.Config 'Exo' @{}) 'MinModuleVersion' '3.10.1')) -AcceptedHash @(Get-PraList (Get-PraValue $Context.Config 'Security' @{}) 'AcceptedModuleFileHashes')
         if (-not $modules.Graph.Ok) { throw $modules.Graph.Message }
         $graphVersion = [version]$modules.Graph.Version
+        foreach ($skippedGraph in @(Get-PraList $modules.Graph 'Skipped')) {
+            if ([version]$skippedGraph.Version -gt $graphVersion) { $null = Write-PraLog -Context $Context -Message ('Microsoft Graph {0} is installed but not used: the file {1} of Microsoft.Graph.Authentication {0} is {2} (SHA-256 {3}); Microsoft Graph {4} is used instead.' -f $skippedGraph.Version, $skippedGraph.Relative, $(if ($skippedGraph.Pinned) { 'not the one that Microsoft published for this version' } else { 'not known to this version of the tool' }), $skippedGraph.Sha256, $graphVersion) -Level Detail }
+        }
         foreach ($graphModule in @('Microsoft.Graph.Authentication', 'Microsoft.Graph.Users')) { Import-PraVerifiedModule -Module (Get-PraVerifiedModule -Context $Context -Name $graphModule -RequiredVersion $graphVersion) }
         if ($null -ne (Microsoft.Graph.Authentication\Get-MgContext -ErrorAction Stop)) { throw 'A Microsoft Graph session already exists in this console: run the tool in a new PowerShell 7 window.' }
         $connect=@{ TenantId=$tenant; ContextScope='Process'; NoWelcome=$true; ErrorAction='Stop' }

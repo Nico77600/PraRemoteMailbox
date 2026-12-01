@@ -988,11 +988,11 @@ function Get-PraGuiHighestModule {
 $script:GuiCloudModules = $null
 function Get-PraGuiCloudModuleReport {
     <# The report of the cloud modules (PRA.Common). The list of the installed modules is kept until -Refresh; nothing is loaded here. #>
-    param([string]$MinExo, [switch]$Refresh)
+    param([string]$MinExo, [string[]]$AcceptedHash = @(), [switch]$Refresh)
     if ($Refresh -or $null -eq $script:GuiCloudModules) {
         $script:GuiCloudModules=@(Get-Module -ListAvailable -Name 'Microsoft.Graph.Authentication','Microsoft.Graph.Users','ExchangeOnlineManagement' -SkipEditionCheck -ErrorAction SilentlyContinue)
     }
-    return (Get-PraCloudModuleReport -MinExo $MinExo -Available $script:GuiCloudModules -Loaded @())
+    return (Get-PraCloudModuleReport -MinExo $MinExo -Available $script:GuiCloudModules -Loaded @() -AcceptedHash @($AcceptedHash))
 }
 
 function Get-PraGuiPrerequisite {
@@ -1004,14 +1004,14 @@ function Get-PraGuiPrerequisite {
         Lights (Name, Status Ok/Warn/Fail, Detail), AD and Cloud capabilities and the Role (Both, AD, Cloud, None).
     #>
     [CmdletBinding()]
-    param([string]$MinExoVersion='3.10.1', [bool]$DisableWam=$false, [bool]$SyncEnabled=$true, [string]$SyncServer='', [ValidateSet('Cert','Wam')][string]$Signin='Wam', [string]$Thumbprint='', [switch]$Refresh)
+    param([string]$MinExoVersion='3.10.1', [bool]$DisableWam=$false, [bool]$SyncEnabled=$true, [string]$SyncServer='', [ValidateSet('Cert','Wam')][string]$Signin='Wam', [string]$Thumbprint='', [string[]]$AcceptedModuleHash=@(), [switch]$Refresh)
     $lights=New-Object 'Collections.Generic.List[object]'
     $light={ param($Name,$Status,$Detail) $lights.Add([ordered]@{ Name=$Name; Status=$Status; Detail=$Detail }) }
     $ad=Get-PraGuiHighestModule @('ActiveDirectory') -Refresh:$Refresh
     if ($ad) { & $light 'RSAT ActiveDirectory' 'Ok' ('Installed, version {0}.' -f $ad.Version) }
     else { & $light 'RSAT ActiveDirectory' 'Fail' 'Not installed: the Active Directory parts cannot run on this server (install the RSAT feature Active Directory module).' }
     # One light for the cloud modules, from the same report as the engine (Get-PraCloudModuleReport): the minimum versions, and ONE version of the Graph modules.
-    $report=Get-PraGuiCloudModuleReport -MinExo $MinExoVersion -Refresh:$Refresh
+    $report=Get-PraGuiCloudModuleReport -MinExo $MinExoVersion -AcceptedHash @($AcceptedModuleHash) -Refresh:$Refresh
     $exoOk=[bool]$report.Exo.Ok
     $graphOk=[bool]$report.Graph.Ok
     if ($exoOk -and $graphOk) { & $light 'Cloud modules' 'Ok' ('Exchange Online {0}, Microsoft Graph {1} (Authentication and Users).' -f $report.Exo.Version,$report.Graph.Version) }
@@ -1936,6 +1936,7 @@ function Invoke-PraGuiDetection {
     $request=@{ Signin=(Get-PraGuiField 'Signin'); Thumbprint=(Get-PraGuiField 'Thumb') }
     if ($cfg) {
         $request.MinExoVersion=[string]$cfg.Exo.MinModuleVersion; $request.DisableWam=[bool]$cfg.Exo.DisableWAM
+        $request.AcceptedModuleHash=[string[]]@(Get-PraList (Get-PraValue $cfg 'Security' @{}) 'AcceptedModuleFileHashes')
         $request.SyncEnabled=[bool]$cfg.EntraConnect.Sync; $request.SyncServer=[string]$cfg.EntraConnect.Server
     }
     if ($Refresh) { $request.Refresh=$true; Stop-PraGuiNetworkCheck; Stop-PraGuiSyncCheck }

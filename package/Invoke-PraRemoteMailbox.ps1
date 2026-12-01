@@ -1056,11 +1056,20 @@ function Write-PraBatchOrigin {
     # The domain that the transfer package records, against the domain that this run has now read from its domain controller (a package without those keys is not compared).
     $packageDomain = @(if ($null -ne $script:PackageIdentity) { Get-PraIdentityDifference -Recorded $script:PackageIdentity -Current (Get-PraRunIdentity -Context $context) -What 'package' -Only @('DomainSid', 'DomainDnsRoot') })
     # A run that connected to Active Directory and still has no domain to compare with cannot say whether the package comes from this domain.
-    $domainUnread = ''
+    $domainUnread = ''; $domainUnreadStop = ''
     if ($DomainRead -and $null -ne $script:PackageIdentity) {
         $recordedDomain = @(@([string](Get-PraValue $script:PackageIdentity 'DomainDnsRoot' ''), [string](Get-PraValue $script:PackageIdentity 'DomainSid' '')) | Where-Object { $_ })
         $runDomain = Get-PraRunIdentity -Context $context
-        if ($recordedDomain.Count -and -not $runDomain.Contains('DomainSid') -and -not $runDomain.Contains('DomainDnsRoot')) {
+        $kinds = @(@('DomainSid', 'SID'), @('DomainDnsRoot', 'DNS name'))
+        $recordedKinds = @($kinds | Where-Object { [string](Get-PraValue $script:PackageIdentity $_[0] '') } | ForEach-Object { $_[1] })
+        $runKinds = @($kinds | Where-Object { $runDomain.Contains($_[0]) } | ForEach-Object { $_[1] })
+        $comparable = @($kinds | Where-Object { [string](Get-PraValue $script:PackageIdentity $_[0] '') -and $runDomain.Contains($_[0]) }).Count
+        if ($recordedKinds.Count -and $runKinds.Count -and -not $comparable) {
+            $domainUnread = 'This package records only the {0} of its domain ({1}), but this run could read only the {2} of the domain of its Active Directory server ({3}), so the two could not be compared. Check that the account can read the whole domain (the Detail line of the log says what could not be read), or use a package written by this version, then run the same command again. Transfer.RequireSameDomain = $true makes this a refusal.' -f ($recordedKinds -join ' and '), $recordedDomain[0], ($runKinds -join ' and '), (@($kinds | Where-Object { $runDomain.Contains($_[0]) } | ForEach-Object { [string]$runDomain[$_[0]] })[0])
+            $domainUnreadStop = 'Transfer.RequireSameDomain is on and this run read only the {0} of the domain of its Active Directory server while the package records only the {1}, so it cannot check the domain that the package records' -f ($runKinds -join ' and '), ($recordedKinds -join ' and ')
+        }
+        elseif ($recordedDomain.Count -and -not $runKinds.Count) {
+            $domainUnreadStop = 'Transfer.RequireSameDomain is on and this run could not read the domain of its Active Directory server, so it cannot check the domain that the package records'
             $domainUnread = 'This package records the domain {0}, but this run could not read the domain of its Active Directory server, so the two were not compared. Check that the server can be reached and that the account can read the domain (the Detail line of the log says why it could not be read), then run the same command again. Transfer.RequireSameDomain = $true makes this a refusal.' -f $recordedDomain[0]
         }
     }
@@ -1070,7 +1079,7 @@ function Write-PraBatchOrigin {
     if (@($origin.ConfigMatch).Count -and [bool]$transfer.RequireConfigMatch) { $stops.Add('Transfer.RequireConfigMatch is on and the batch does not match this configuration (' + $origin.ConfigMatch[0] + ')') }
     if (@($origin.Identity).Count -and [bool]$transfer.RequireSameDomain) { $stops.Add('Transfer.RequireSameDomain is on and the batch comes from another tenant or domain (' + $origin.Identity[0] + ')') }
     if ($packageDomain.Count -and [bool]$transfer.RequireSameDomain) { $stops.Add('Transfer.RequireSameDomain is on: ' + $packageDomain[0].TrimEnd('.')) }
-    if ($domainUnread -and [bool]$transfer.RequireSameDomain) { $stops.Add('Transfer.RequireSameDomain is on and this run could not read the domain of its Active Directory server, so it cannot check the domain that the package records') }
+    if ($domainUnread -and [bool]$transfer.RequireSameDomain) { $stops.Add($domainUnreadStop) }
     Stop-PraBatchOrigin -Stop $stops.ToArray()
 }
 
@@ -1287,7 +1296,7 @@ function Test-PraCloudModuleAvailable {
         Apply, Check and phase Cloud (they sign in): the run STOPS here, with nothing changed. Preview of phase Both (it does not sign in): a warning.
     #>
     $context.CurrentOperation = 'Check-CloudModules'
-    $report = Get-PraCloudModuleReport -MinExo ([string]$context.Config.Exo.MinModuleVersion)
+    $report = Get-PraCloudModuleReport -MinExo ([string]$context.Config.Exo.MinModuleVersion) -AcceptedHash @(Get-PraList $context.Config.Security 'AcceptedModuleFileHashes')
     if ($report.Ok) {
         Write-PraItem -Context $context -Status Ok -Icon Cloud -Text ('Cloud modules: Microsoft Graph {0} (Authentication and Users), ExchangeOnlineManagement {1}' -f $report.Graph.Version, $report.Exo.Version)
         return
@@ -1424,7 +1433,7 @@ function Invoke-PraRetentionGate {
         Write-PraItem -Context $context -Status Info -Icon Cloud -Text ('Retention: the Exchange Online part of the Convert is not recorded as complete for {0} of the {1} object(s) that carry the retention tag. They are checked like the others, on purpose: the licence group that the Convert adds gives a mailbox as soon as Entra Connect has synchronised, with or without that part, and the Recover removes the licence again. When Exchange Online has no mailbox for an object, the check says so (no mailbox, nothing to retain) and the Recover goes on.' -f $cloudNotDone.Count, $rows.Count)
     }
     $needGraph = -not (Test-PraOrdinalIgnoreCaseEqual ([string]$context.Config.Cloud.IdentityCheck) 'Off')
-    $report = Get-PraCloudModuleReport -MinExo ([string]$context.Config.Exo.MinModuleVersion)
+    $report = Get-PraCloudModuleReport -MinExo ([string]$context.Config.Exo.MinModuleVersion) -AcceptedHash @(Get-PraList $context.Config.Security 'AcceptedModuleFileHashes')
     $modulesOk = $report.Exo.Ok -and ($report.Graph.Ok -or -not $needGraph)
     $isAd = (Test-PraOrdinalIgnoreCaseEqual $effectivePhase 'AD')
     $certificate = [bool][string]$context.Config.Cloud.AppId
