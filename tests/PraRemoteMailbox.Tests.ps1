@@ -23877,6 +23877,25 @@ Describe 'Release 3.3.1 - the domain that a transfer package records is compared
         else { $flat | Should -Not -Match 'records another domain|could not read the domain|RequireSameDomain is on' }
         @(Get-GateWrites $runtime).Count | Should -Be $global:PraGate.D331Writes -Because 'no write to Active Directory'
     }
+    It 'takes the extraction of a package back when its domain is refused, so that the right package of the same batch is accepted afterwards (Recover -Phase AD from a Convert package)' {
+        $other = New-GateRuntime -Name 'domain-331-retry'
+        $configText = [IO.File]::ReadAllText($other.ConfigPath).Replace("Execution=@{Phase='Both'}", "Execution=@{Phase='Both'}`r`n Transfer=@{RequireSameDomain=`$true}").Replace("DomainController=''", "DomainController='dc01.gate.invalid'")
+        [IO.File]::WriteAllText($other.ConfigPath, $configText, (New-Object Text.UTF8Encoding($true)))
+        $wrong = Join-Path $other.Root 'wrong.zip'
+        Set-D331Package -Path $global:PraGate.D331Zip -Destination $wrong -Set @{ DomainSid = 'S-1-5-21-1-2-3' }
+        $right = Join-Path $other.Root 'right.zip'
+        Copy-Item -LiteralPath $global:PraGate.D331Zip -Destination $right; Copy-Item -LiteralPath ($global:PraGate.D331Zip + '.sha256') -Destination ($right + '.sha256')
+        $refused = Invoke-GateProcess $other @{Action='Recover';Phase='AD';Mode='Apply';Force=$true;AcceptRetentionRisk=$true;ConfigPath=$other.ConfigPath;Batch=$wrong} -TimeoutSeconds 120
+        $refused.ExitCode | Should -Be 1 -Because ($refused.Output + $refused.Error)
+        ($refused.Output -replace '\s+', ' ') | Should -Match 'Transfer\.RequireSameDomain is on: This package records another domain than this run knows'
+        @(Get-ChildItem -LiteralPath $other.State.BackupFolder -Directory -Filter 'Batch-*' -ErrorAction SilentlyContinue).Count | Should -Be 0 -Because 'the extraction of the refused package is taken back'
+        @(Get-ChildItem -LiteralPath (Join-Path $other.State.BackupFolder 'Imported') -File -ErrorAction SilentlyContinue).Count | Should -Be 0 -Because 'and so are its import markers'
+        $accepted = Invoke-GateProcess $other @{Action='Recover';Phase='AD';Mode='Apply';Force=$true;AcceptRetentionRisk=$true;ConfigPath=$other.ConfigPath;Batch=$right} -TimeoutSeconds 120
+        $flat = ($accepted.Output + $accepted.Error) -replace '\s+', ' '
+        $flat | Should -Match 'Transfer package right\.zip verified'
+        $flat | Should -Not -Match 'already exists and is different'
+        $flat | Should -Not -Match 'records another domain'
+    }
     It 'hands the domain that a package records to the entry script through the result of the real import, with the tenant, and not through a variable of the check that runs inside it' {
         $work = Join-Path $global:PraGate.Root ('import-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
         $null = New-Item -ItemType Directory -Path $work -Force
@@ -23909,13 +23928,18 @@ Describe 'Release 3.3.1 - the domain that a transfer package records is compared
             $carried = Get-PraCarriedIdentity
             $context['DomainSid'] = 'S-1-5-21-7-8-9'; $context['DomainDnsRoot'] = 'read.invalid'
             $own = Get-PraCarriedIdentity
-            [pscustomobject]@{ None = $none; Carried = $carried; Own = $own }
+            $context['PackageIdentity'] = [ordered]@{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'package.invalid' }
+            $context.Remove('DomainDnsRoot')
+            $half = Get-PraCarriedIdentity
+            [pscustomobject]@{ None = $none; Carried = $carried; Own = $own; Half = $half }
         }
         @($answers.None.Keys) | Should -BeExactly @('TenantId')
         $answers.Carried['DomainSid'] | Should -BeExactly 'S-1-5-21-100-200-300'
         $answers.Carried.Contains('DomainDnsRoot') | Should -BeFalse -Because 'what the package does not record is not made up'
         $answers.Own['DomainSid'] | Should -BeExactly 'S-1-5-21-7-8-9'
         $answers.Own['DomainDnsRoot'] | Should -BeExactly 'read.invalid'
+        $answers.Half['DomainSid'] | Should -BeExactly 'S-1-5-21-7-8-9' -Because 'one record has one source: the half that this run read is not completed with the other half of the package'
+        $answers.Half.Contains('DomainDnsRoot') | Should -BeFalse
         $entry | Should -Match "-Identity \`$\(if \(Test-PraOrdinalEqual \`$Kind 'Finalize'\) \{ Get-PraCarriedIdentity \}" -Because 'only the Finalize package carries it'
     }
 }

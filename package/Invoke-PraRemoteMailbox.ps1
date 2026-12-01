@@ -818,17 +818,18 @@ function Copy-PraBackupBundle {
 }
 
 function Get-PraPackageIdentity {
-    <# What the package that this run imported records of its domain (DomainSid, DomainDnsRoot), or $null when this run imported no package. Kept in the context: the check that runs inside the import cannot write a variable of this script. #>
+    <# What the package that this run imported records of its domain (DomainSid, DomainDnsRoot), or $null when this run imported no package. It is kept in the context and comes from the result of the import. #>
     return (Get-PraValue $context 'PackageIdentity' $null)
 }
 
 function Get-PraCarriedIdentity {
-    <# The tenant and the domain that this run knows, and, for the domain that this server cannot read (the cloud server has no domain controller), the one that the package it imported records: what the AD server then compares. #>
+    <# The tenant and the domain that this run knows, and, when this server read no domain at all (the cloud server has no domain controller), the domain that the package it imported records: what the AD server then compares. #>
     $identity = Get-PraRunIdentity -Context $context
-    if ($null -ne (Get-PraPackageIdentity)) {
+    # One record has one source: the domain of the package is carried only when this run read neither key itself.
+    if ($null -ne (Get-PraPackageIdentity) -and -not $identity.Contains('DomainSid') -and -not $identity.Contains('DomainDnsRoot')) {
         foreach ($key in @('DomainSid', 'DomainDnsRoot')) {
             $carried = [string](Get-PraValue (Get-PraPackageIdentity) $key '')
-            if (-not $identity.Contains($key) -and $carried) { $identity[$key] = $carried }
+            if ($carried) { $identity[$key] = $carried }
         }
     }
     return $identity
@@ -2255,7 +2256,7 @@ try {
             if ($leftover.Success) { $context.NextSteps = @(Get-PraLeftoverFolderStep -Root $importRoot -Name $leftover.Groups['name'].Value -Mode $effectiveMode -Phase $Phase); $context.NextOnFailure = $true; $context.NoChangeMade = $true }
             throw
         }
-        # The domain of this run is read from the domain controller later: what the package records of it is kept to be compared then (Write-PraBatchOrigin). It is taken from the result of the import, never from the check that runs inside it (that check runs in the scope of the module).
+        # The domain of this run is read from the domain controller later: what the package records of it is kept to be compared then (Write-PraBatchOrigin). It is taken from the result of the import and kept in the context.
         $context.PackageIdentity = [ordered]@{ DomainSid = [string](Get-PraValue $imported 'DomainSid' ''); DomainDnsRoot = [string](Get-PraValue $imported 'DomainDnsRoot' '') }
         # What this import leaves behind is taken back when the run stops before it has loaded the package (see Undo-PraRunImport).
         if ((Test-PraOrdinalIgnoreCaseEqual $effectiveMode 'Apply')) { $script:ImportUndo = New-PraImportUndo -BackupFolder $importRoot -CreatedFolder @($imported.Created) -Entry @($imported.Entries) -MarkerPath @(Get-PraImportMarkerPath -BackupFolder $importRoot -BatchId ([string]$imported.BatchId) -FolderPath @($imported.Folders)) }
@@ -2299,11 +2300,11 @@ try {
         Send-PraPlanCount $finalizeEntries.Count
         $context.SourceBackupHash = $context.Source.Hash
         Write-PraItem -Context $context -Status Ok -Text ("Package {0}: {1} object(s) confirmed by Exchange Online, proofs verified" -f $context.BatchId, $finalizeEntries.Count)
-        $script:ImportUndo = $null
         if (-not $context.Server) { $context.Server = Resolve-PraBatchServer ([string]$context.Proof.Receipt.Data.Server) }
         Write-PraStep -Context $context -Title 'Active Directory connection' -Icon Directory
         Initialize-PraDirectory $context
         Write-PraBatchOrigin -Source $context.Source -DomainRead
+        $script:ImportUndo = $null
         Write-PraStep -Context $context -Title 'Planned restore' -Icon Plan
         $plans = @(foreach ($entry in $finalizeEntries) {
                 if ($entry.Item.RestoreShared) {
@@ -2523,10 +2524,10 @@ try {
         }
         Send-PraPlanCount $records.Count
         Write-PraItem -Context $context -Status Ok -Text ("Convert batch {0}: {1} object(s) selected, backup and SHA-256 verified" -f (Get-PraShortId ([string]$context.Source.Data.BatchId)), $records.Count)
-        $script:ImportUndo = $null
         Write-PraStep -Context $context -Title 'Active Directory connection' -Icon Directory
         Initialize-PraDirectory $context
         Write-PraBatchOrigin -Source $context.Source -DomainRead
+        $script:ImportUndo = $null
         Write-PraStep -Context $context -Title 'Planned restore' -Icon Plan
         $plans = @(foreach ($record in $records) {
                 $operation = if ($record.IsShared -and -not $context.KeepCloudShared) { 'Deprovision' } else { 'Recover' }
