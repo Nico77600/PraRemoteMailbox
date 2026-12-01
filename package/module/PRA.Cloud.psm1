@@ -446,8 +446,16 @@ $script:PraExoWorker = {
     function InactiveMailboxByUpn {
         param([string]$Upn,[string[]]$Properties)
         if ([string]::IsNullOrWhiteSpace($Upn) -or $Upn -match '[\r\n\x00]') { throw 'Empty or invalid UPN.' }
-        $listed = @($Properties) + @('UserPrincipalName') | Where-Object { $_ } | Select-Object -Unique
-        return @(Get-EXOMailbox -InactiveMailboxOnly -Properties $listed -ResultSize Unlimited -ErrorAction Stop | Where-Object { SameIgnoreCase ([string](V $_ 'UserPrincipalName' '')) $Upn })
+        $listed = @(@($Properties) + @('UserPrincipalName') | Where-Object { $_ } | Select-Object -Unique)
+        # The listing is read once per property set and the answer is kept by UPN, for the Exchange Online session of the run: an object that is read again (the retention check, then the hold) does not list every inactive mailbox of the tenant again.
+        if ($null -eq (Get-Variable -Name PraInactiveCache -Scope Script -ErrorAction SilentlyContinue) -or $null -eq $script:PraInactiveCache) { $script:PraInactiveCache = @{ Listing = @{}; ByUpn = (New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)) } }
+        $signature = (@($listed | ForEach-Object { $_.ToLowerInvariant() } | Sort-Object) -join ',')
+        $cacheKey = $signature + '|' + $Upn
+        if ($script:PraInactiveCache.ByUpn.ContainsKey($cacheKey)) { return @($script:PraInactiveCache.ByUpn[$cacheKey]) }
+        if (-not $script:PraInactiveCache.Listing.ContainsKey($signature)) { $script:PraInactiveCache.Listing[$signature] = @(Get-EXOMailbox -InactiveMailboxOnly -Properties $listed -ResultSize Unlimited -ErrorAction Stop) }
+        $found = @($script:PraInactiveCache.Listing[$signature] | Where-Object { SameIgnoreCase ([string](V $_ 'UserPrincipalName' '')) $Upn })
+        $script:PraInactiveCache.ByUpn[$cacheKey] = $found
+        return $found
     }
     function RecipientsByName {
         param([string]$Name)
@@ -685,7 +693,13 @@ $script:PraExoWorker = {
             }
             return (@($actualEntries | Where-Object { -not $_.Inherited -and (SameIgnoreCase $_.Control 'Allow') }).Count -gt 0)
         }
-        $mb = @(if (Confirmed $Upn) { Get-Mailbox -Identity (Confirmed $Upn) -ErrorAction Stop } else { Get-Mailbox -Filter (ExactFilter $Upn) -ResultSize Unlimited -ErrorAction Stop })
+        $mb = @(if (Confirmed $Upn) { Get-Mailbox -Identity (Confirmed $Upn) -ErrorAction Stop }
+            elseif (HasQuote $Upn) {
+                # The filter of the REST cmdlets refuses a quote: the mailbox is read by its identity, which is the UPN, and the UPN is compared whole.
+                try { @(Get-Mailbox -Identity $Upn -ErrorAction Stop | Where-Object { SameIgnoreCase ([string](V $_ 'UserPrincipalName' '')) $Upn }) }
+                catch { if (MissingRecipient $_ $Upn) { @() } else { throw } }
+            }
+            else { Get-Mailbox -Filter (ExactFilter $Upn) -ResultSize Unlimited -ErrorAction Stop })
         if ($mb.Count -ne 1) { throw "Mailbox not unique for the SendOnBehalf read: $Upn" }
         $behalfOid=[string](V $mb[0] 'ExternalDirectoryObjectId' '')
         if ($behalfOid -and -not (SameIgnoreCase $behalfOid $Target.ObjectId)) { throw "The mailbox of the SendOnBehalf read is not the confirmed Exchange Online recipient: $Upn" }
@@ -1771,6 +1785,7 @@ function Connect-PraCloudSession {
     if ($NeedExo -and -not $s.Exo) {
         $Context.CurrentOperation='Connect-ExchangeOnline'
         $exoModule = Get-PraExoVerifiedModule -Context $Context
+        $script:PraInactiveCache = $null
     }
     # Graph is connected before Exchange Online.
     if ($NeedGraph -and -not $s.Graph) {

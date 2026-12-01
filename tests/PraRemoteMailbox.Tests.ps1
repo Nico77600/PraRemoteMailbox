@@ -14973,8 +14973,12 @@ Export-ModuleMember -Function Get-EXOMailbox, Get-EXORecipient, Get-Mailbox, Get
             throw ('Error while querying REST service. HttpStatusCode=404 ErrorMessage=' + ($payload | ConvertTo-Json -Depth 6 -Compress))
         }
         function global:Invoke-G320GetMailbox {
-            param($Filter)
-            $global:PraGate.G320RecipientCalls.Add([pscustomobject]@{ Identity = ''; Upn = ''; Filter = [string]$Filter })
+            param($Filter, $Identity)
+            $global:PraGate.G320RecipientCalls.Add([pscustomobject]@{ Identity = [string]$Identity; Upn = ''; Filter = [string]$Filter; Mailbox = $true })
+            if ($Identity -and $null -ne $global:PraGate.G320SharedMailbox -and [string]$global:PraGate.G320SharedMailbox.PSObject.Properties['UserPrincipalName'].Value -and $global:PraGate.G320SharedMailbox.UserPrincipalName -ine [string]$Identity) {
+                $message = "Error executing request. The operation couldn't be performed because object '$Identity' couldn't be found on 'SYNTHETIC'."
+                throw ('Error while querying REST service. HttpStatusCode=404 ErrorMessage=' + (@{ error = @{ code = 'NotFound'; message = $message; details = @(@{ code = 'Context'; message = ('Ex6F9304|Microsoft.Exchange.Configuration.Tasks.ManagementObjectNotFoundException|' + $message); target = '' }) } } | ConvertTo-Json -Depth 6 -Compress))
+            }
             return $global:PraGate.G320SharedMailbox
         }
         function global:New-G320Recipient {
@@ -14996,7 +15000,7 @@ Export-ModuleMember -Function Get-EXOMailbox, Get-EXORecipient, Get-Mailbox, Get
                 param($Operation, $Params)
                 Mock Get-EXOMailbox { Invoke-G320Search -Identity $Identity -ExternalDirectoryObjectId $ExternalDirectoryObjectId -UserPrincipalName $UserPrincipalName -Filter $Filter -Properties $Properties -ResultSize $ResultSize -InactiveMailboxOnly $InactiveMailboxOnly }
                 Mock Get-EXORecipient { Invoke-G320Recipient -Identity $Identity -UserPrincipalName $UserPrincipalName -Filter $Filter }
-                Mock Get-Mailbox { Invoke-G320GetMailbox -Filter $Filter }
+                Mock Get-Mailbox { Invoke-G320GetMailbox -Filter $Filter -Identity $Identity }
                 & $script:PraExoWorker $Operation $Params $null $global:PraGate.G320Binding $null $null
             } -Parameters @{ Operation = $Operation; Params = $Params }
         }
@@ -15007,6 +15011,7 @@ Export-ModuleMember -Function Get-EXOMailbox, Get-EXORecipient, Get-Mailbox, Get
         $global:PraGate.G320RecipientCalls = New-Object 'Collections.Generic.List[object]'
         $global:PraGate.G320Recipients = @{}
         $global:PraGate.G320SharedMailbox = $null
+        InModuleScope PRA.Cloud { $script:PraInactiveCache = $null }
     }
     AfterAll {
         Remove-Item -LiteralPath 'Function:\New-G320Mailbox', 'Function:\Invoke-G320Search', 'Function:\Invoke-G320Recipient', 'Function:\Invoke-G320GetMailbox', 'Function:\New-G320Recipient', 'Function:\New-G320Request', 'Function:\New-G320Groups', 'Function:\Invoke-G320Worker' -ErrorAction SilentlyContinue
@@ -15169,6 +15174,32 @@ Export-ModuleMember -Function Get-EXOMailbox, Get-EXORecipient, Get-Mailbox, Get
         $byName.Count | Should -Be 1
         $byName[0].Filter | Should -BeExactly ''
         @($global:PraGate.G320RecipientCalls | Where-Object { $_.Filter -and $_.Filter -like 'Name -eq*' }).Count | Should -Be 0
+    }
+    It 'lists the inactive mailboxes once for the Exchange Online session of the run: an object read again, or another object, does not list them again, and the UPN is matched whatever its letter case' {
+        $global:PraGate.G320Store = @((New-G320Mailbox 1 -Upn "O'Brien@Gate.Invalid" -Inactive $true -Id ''), (New-G320Mailbox 3 -Upn "d'arcy@gate.invalid" -Inactive $true -Id ''))
+        $hold = { param($Upn) Invoke-G320Worker 'Hold' @{ Upn = $Upn; VerifiedObjectIds = @{}; MailboxGuids = [string[]]@(); GuidKept = $false; AbsenceConfirms = $true } }
+        (& $hold "o'brien@gate.invalid").Found | Should -BeTrue
+        (& $hold "O'BRIEN@GATE.INVALID").Found | Should -BeTrue
+        (& $hold "d'arcy@gate.invalid").Found | Should -BeTrue
+        @($global:PraGate.G320Calls | Where-Object { $_.Inactive }).Count | Should -Be 1 -Because 'one listing for three reads'
+        InModuleScope PRA.Cloud { $script:PraInactiveCache = $null }
+        (& $hold "o'brien@gate.invalid").Found | Should -BeTrue
+        @($global:PraGate.G320Calls | Where-Object { $_.Inactive }).Count | Should -Be 2 -Because 'a new session lists again'
+    }
+    It 'reads the SendOnBehalf mailbox of a UPN with an apostrophe by its identity, never a filter, and still requires the whole UPN' {
+        $global:PraGate.G320Recipients['trustee1@gate.invalid'] = New-G320Recipient 'trustee1@gate.invalid' 'trustee1' 'aaaaaaaa-0000-0000-0000-0000000000a2' '11111111-0000-0000-0000-0000000000a2'
+        $global:PraGate.G320Recipients["o'shared@gate.invalid"] = New-G320Recipient "o'shared@gate.invalid" "o'shared" 'aaaaaaaa-0000-0000-0000-0000000000a1' '11111111-0000-0000-0000-0000000000a1'
+        $global:PraGate.G320Recipients['Delegate'] = New-G320Recipient 'delegate@gate.invalid' 'Delegate' 'aaaaaaaa-0000-0000-0000-0000000000ee' '11111111-0000-0000-0000-0000000000a2'
+        $global:PraGate.G320SharedMailbox = [pscustomobject]@{ UserPrincipalName = "O'Shared@Gate.Invalid"; ExternalDirectoryObjectId = 'aaaaaaaa-0000-0000-0000-0000000000a1'; GrantSendOnBehalfTo = @('Delegate') }
+        $answer = Invoke-G320Worker 'Permission' @{ Upn = "o'shared@gate.invalid"; Trustee = 'trustee1@gate.invalid'; Right = 'SendOnBehalf'; VerifiedObjectIds = @{} }
+        $answer.TrusteeFound | Should -BeTrue
+        $answer.Verified | Should -BeTrue
+        $mailboxReads = @($global:PraGate.G320RecipientCalls | Where-Object { $_.PSObject.Properties['Mailbox'] })
+        $mailboxReads.Count | Should -Be 1
+        $mailboxReads[0].Identity | Should -BeExactly "o'shared@gate.invalid"
+        $mailboxReads[0].Filter | Should -BeExactly ''
+        $global:PraGate.G320SharedMailbox = [pscustomobject]@{ UserPrincipalName = 'another@gate.invalid'; ExternalDirectoryObjectId = 'aaaaaaaa-0000-0000-0000-0000000000a1'; GrantSendOnBehalfTo = @('Delegate') }
+        { Invoke-G320Worker 'Permission' @{ Upn = "o'shared@gate.invalid"; Trustee = 'trustee1@gate.invalid'; Right = 'SendOnBehalf'; VerifiedObjectIds = @{} } } | Should -Throw '*Mailbox not unique for the SendOnBehalf read*'
     }
     It 'resolves a SendOnBehalf delegate whose name holds no apostrophe with the filter on its name, as before' {
         $global:PraGate.G320Recipients['trustee1@gate.invalid'] = New-G320Recipient 'trustee1@gate.invalid' 'trustee1' 'aaaaaaaa-0000-0000-0000-0000000000a2' '11111111-0000-0000-0000-0000000000a2'
