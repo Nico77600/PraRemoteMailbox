@@ -5706,6 +5706,16 @@ function Add-PraPhaseEvent {
     return ''
 }
 
+function ConvertTo-PraBatchArgument {
+    <# A batch ID, or the path of a transfer package, as the value of -Batch in a command to copy. Bare only when PowerShell reads it back as the same text (a hexadecimal word that starts with a letter), otherwise a single-quoted literal. #>
+    [OutputType([string])]
+    param([AllowEmptyString()][string]$Value)
+    if ($Value -match '^[a-fA-F][0-9a-fA-F]*\z') { return $Value }
+    $escaped = $Value.Replace("'", "''")
+    foreach ($code in @(0x2018, 0x2019, 0x201A, 0x201B)) { $quote = [string][char]$code; $escaped = $escaped.Replace($quote, $quote + $quote) }
+    return "'" + $escaped + "'"
+}
+
 function Get-PraRerunCommand {
     <# The command that runs this run again: the command line of the entry script when it gave the context a way to write one, otherwise the action, phase and batch of the context. #>
     param([hashtable]$Context)
@@ -5717,7 +5727,7 @@ function Get-PraRerunCommand {
     $parts = @('.\Invoke-PraRemoteMailbox.ps1', "-Action $action")
     if ($phase) { $parts += "-Phase $phase" }
     $parts += '-Mode Apply'
-    if ($batch) { $parts += "-Batch $batch" }
+    if ($batch) { $parts += '-Batch ' + (ConvertTo-PraBatchArgument $batch) }
     return ($parts -join ' ')
 }
 
@@ -7081,7 +7091,7 @@ function Write-PraCertificateWarning {
 #endregion
 #endregion
 
-Export-ModuleMember -Function Register-PraObjectName, Get-PraList, ConvertTo-PraImmutableId, Get-PraSourceAnchor, Register-PraObjectBackup, Save-PraPhaseData, Copy-PraPhaseData, Copy-PraPhaseFile, Read-PraPhaseData, New-PraPhaseRecord, Get-PraGlobalModel, Write-PraGlobalReport, Write-PraGlobalReportHtml, Write-PraGlobalReportCsv, Write-PraGlobalEventsCsv, Write-PraGlobalIssuesCsv, Get-PraGlobalJourney, Test-PraBatchSideFile, Write-PraRetentionProof, Get-PraRetentionProof, Test-PraRetentionCheckRecord, Test-PraCloudMailboxKept, Get-PraBatchApplyState, Get-PraConvertCloudDone, Test-PraGlobalReportWanted, Limit-PraText, Get-PraEventObjectName, Test-PraOrdinalEqual, Test-PraOrdinalIgnoreCaseEqual, Test-PraOrdinalIn, Test-PraOrdinalIgnoreCaseIn, Get-PraOrdinalSorted, Get-PraOrdinalUnique, New-PraRecordIndex, Get-PraRecordIndex, Find-PraRecord, Compare-PraX500Address, ConvertFrom-PraJson, Get-PraNativeProcessApi, Get-PraUnsignedFileAdvice, Write-PraGraphSkippedNotice, Get-PraPinnedModuleFileHash, Write-PraConsoleNotice, Read-PraCsvText, Get-PraToolVersion, Get-PraCloudModuleReport, New-PraPrivateDirectorySecurity, Initialize-PraPrivateFolder, ConvertTo-PraCsvCell, Get-PraValue, Format-PraDuration, Add-PraIssue, Write-PraLog, Write-PraItem, Write-PraBanner, Write-PraStep,
+Export-ModuleMember -Function ConvertTo-PraBatchArgument, Register-PraObjectName, Get-PraList, ConvertTo-PraImmutableId, Get-PraSourceAnchor, Register-PraObjectBackup, Save-PraPhaseData, Copy-PraPhaseData, Copy-PraPhaseFile, Read-PraPhaseData, New-PraPhaseRecord, Get-PraGlobalModel, Write-PraGlobalReport, Write-PraGlobalReportHtml, Write-PraGlobalReportCsv, Write-PraGlobalEventsCsv, Write-PraGlobalIssuesCsv, Get-PraGlobalJourney, Test-PraBatchSideFile, Write-PraRetentionProof, Get-PraRetentionProof, Test-PraRetentionCheckRecord, Test-PraCloudMailboxKept, Get-PraBatchApplyState, Get-PraConvertCloudDone, Test-PraGlobalReportWanted, Limit-PraText, Get-PraEventObjectName, Test-PraOrdinalEqual, Test-PraOrdinalIgnoreCaseEqual, Test-PraOrdinalIn, Test-PraOrdinalIgnoreCaseIn, Get-PraOrdinalSorted, Get-PraOrdinalUnique, New-PraRecordIndex, Get-PraRecordIndex, Find-PraRecord, Compare-PraX500Address, ConvertFrom-PraJson, Get-PraNativeProcessApi, Get-PraUnsignedFileAdvice, Write-PraGraphSkippedNotice, Get-PraPinnedModuleFileHash, Write-PraConsoleNotice, Read-PraCsvText, Get-PraToolVersion, Get-PraCloudModuleReport, New-PraPrivateDirectorySecurity, Initialize-PraPrivateFolder, ConvertTo-PraCsvCell, Get-PraValue, Format-PraDuration, Add-PraIssue, Write-PraLog, Write-PraItem, Write-PraBanner, Write-PraStep,
     Write-PraSummary, Write-PraHost, Resolve-PraPath, Import-PraConfiguration, Test-PraScopeConfiguration, Initialize-PraAudit, Get-PraOutcome, Complete-PraRun, Write-PraEvent, Get-PraWin32ErrorText, Test-PraOwnEntryProcess, Get-PraTargetOverride, Read-PraTargetCsv, Write-PraProgress, Get-PraTransferPackageName, Get-PraTransferPackage, Import-PraTransferPackage, New-PraTransferPackage, New-PraEffectiveConfiguration, Get-PraConfigurationDifference, Get-PraPhysicalPath, Write-PraRuntimeReport, Write-PraRunWarning, Add-PraOverride, Initialize-PraWindowsEvent, Write-PraApplyStarted, Get-PraFolderExposure, Write-PraFolderExposure, Format-PraExposureRefusal, Initialize-PraInboxFolder, Write-PraRunSetting, Write-PraCertificateWarning, Format-PraFingerprint, Test-PraFingerprintMatch, Test-PraPackageOrigin, Get-PraRunIdentity, Get-PraIdentityDifference, New-PraAuthKeyFile, Write-PraAuthSidecar, Test-PraAuthSidecar, Test-PraAuthPassphraseEqual, Get-PraAuthVerdict, Get-PraKeyFileExposure, Get-PraVerifiedMarkerPath, Write-PraVerifiedMarker, Test-PraVerifiedMarker, Get-PraFinalizeOriginalComparison, Get-PraOriginalFinding, ConvertTo-PraSafeText, New-PraProtection, Enable-PraProtection, Disable-PraProtection, Get-PraProtection, Test-PraProtectionOn, Get-PraProtectionLabel, Test-PraProtectionKey, Write-PraProtectedFile, Test-PraProtectedFile, Open-PraContentStream, Read-PraFileText, Read-PraFileHead, Get-PraCleanupCandidate, Invoke-PraCleanup, Format-PraCleanupSize, Get-PraImportSelection, Get-PraImportOwnFolder, Get-PraImportMarkerPath, New-PraImportUndo, Register-PraImportMarker, Undo-PraImport, Test-PraCertificateSignIn
 
 # SIG # Begin signature block

@@ -532,7 +532,7 @@ function Get-PraCommandLine {
     $keepSelector = { param([string]$Name) (-not $Only) -or (Test-PraOrdinalIgnoreCaseEqual $Only $Name) }
     if ($PhaseName) { $parts += "-Phase $PhaseName" }
     if ((Test-PraOrdinalIgnoreCaseEqual $ModeName 'Apply')) { $parts += '-Mode Apply' }
-    if ($BatchId) { $parts += $(if ($BatchId -match '^[0-9a-fA-F]+\z') { "-Batch $BatchId" } else { '-Batch ' + (ConvertTo-PraLiteral $BatchId) }) }
+    if ($BatchId) { $parts += '-Batch ' + (ConvertTo-PraBatchArgument $BatchId) }
     # -KeepSelection: the objects of this run, for the next phase or the other server (the batch of a subset names all its objects): the account and the scope, as that phase reads them.
     if ($KeepSelection -and -not $KeepFilters) {
         $selected = Get-PraSelectionIdentity
@@ -1773,7 +1773,8 @@ function Assert-PraBatchNotRolledBack {
     $recover = Find-PraRecoverOfBatch -Context $context -SourceHash ([string]$context.Source.Hash) -ObjectGuid $ObjectGuid
     if ($null -eq $recover) { return }
     $short = Get-PraShortId ([string]$context.Source.Data.BatchId)
-    $check = (Get-PraCommandLine -ActionName 'Check' -ModeName 'Preview' -BatchId $recover.ShortId) -replace '^(\.\\Invoke-PraRemoteMailbox\.ps1 -Action Check -Batch [0-9a-fA-F]+)', '$1 -Expect Deprovisioned'
+    $recoverBatch = '-Batch ' + (ConvertTo-PraBatchArgument ([string]$recover.ShortId))
+    $check = (Get-PraCommandLine -ActionName 'Check' -ModeName 'Preview' -BatchId $recover.ShortId).Replace($recoverBatch, $recoverBatch + ' -Expect Deprovisioned')
     $what = if (Test-PraOrdinalEqual $recover.Basis 'State') { 'already rolled back objects of it' }
         elseif (Test-PraOrdinalEqual $recover.Basis 'Journal') { 'started to roll back objects of it (it stopped before its proof)' }
         elseif (Test-PraOrdinalEqual $recover.Basis 'Damaged') { 'was started on it and its journal has lines that cannot be read: every object counts as rolled back' }

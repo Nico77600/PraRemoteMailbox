@@ -440,7 +440,7 @@ function Get-PraGuiRetentionProofText {
         $proof=Get-PraRetentionProof -Folder $folders -BatchId ([string]$row.BatchId) -Environment ([string]$config.Environment) -MaxAgeHours ([int]$config.Retention.ProofMaxAgeHours) -Row $tagged -Cache $script:PraGuiProofCache -SourceBackupHash (Get-PraGuiStampedHash ([string]$row.Path)) -PolicyGuid ([string](Get-PraGuiValue (Get-PraGuiValue $config 'Retention' $null) 'PolicyGuid' ''))
     } catch { return ('The retention proof cannot be looked for: {0}. To see what these folders hold, run: Get-ChildItem -LiteralPath {1} -Filter ''RetentionProof-*''. Then choose Refresh in the window.' -f ($_.Exception.Message -replace '\s+',' '),(ConvertTo-PraGuiPowerShellLiteral $folders[0])) }
     $short=([string]$row.BatchId).Substring(0,[Math]::Min(8,([string]$row.BatchId).Length))
-    $check=('.\Invoke-PraRemoteMailbox.ps1 -Action Check -Batch {0} -Expect Retained' -f $short)
+    $check=('.\Invoke-PraRemoteMailbox.ps1 -Action Check -Batch {0} -Expect Retained' -f (ConvertTo-PraBatchArgument $short))
     $policyName=[string](Get-PraGuiValue (Get-PraGuiValue $config 'Retention' $null) 'PolicyName' '')
     $lookup=if ($policyName) { 'Connect-IPPSSession; (Get-RetentionCompliancePolicy -Identity {0}).Guid' -f (ConvertTo-PraGuiPowerShellLiteral $policyName) } else { 'Connect-IPPSSession; Get-RetentionCompliancePolicy | Format-Table Name,Guid' }
     $age=$proof.AgeHours.ToString('0.#',[Globalization.CultureInfo]::InvariantCulture)

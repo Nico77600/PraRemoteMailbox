@@ -1158,7 +1158,7 @@ function Get-PraJournalTouchedObject {
     if ($skipped -and $null -ne $Context) {
         $batchId = [regex]::Match((Split-Path $Path -Leaf), '^Journal-(?<id>[0-9a-fA-F]{8})[0-9a-fA-F]{24}\.jsonl\z').Groups['id'].Value
         $hook = Get-PraValue $Context 'CommandLineFor' $null
-        $command = if ($hook -is [scriptblock] -and $batchId) { ([string](& $hook 'Recover' '' $batchId)) -replace ' -Mode Apply', '' } else { '.\Invoke-PraRemoteMailbox.ps1 -Action Recover -Batch ' + $(if ($batchId) { $batchId } else { '<batch>' }) }
+        $command = if ($hook -is [scriptblock] -and $batchId) { ([string](& $hook 'Recover' '' $batchId)) -replace ' -Mode Apply', '' } else { '.\Invoke-PraRemoteMailbox.ps1 -Action Recover -Batch ' + $(if ($batchId) { ConvertTo-PraBatchArgument $batchId } else { '<batch>' }) }
         Write-PraItem -Context $Context -Status Warn -Text ('{0} line(s) of the journal {1} cannot be read and were skipped: an object that only they name is not listed as written. If an object may have been converted by this batch, roll it back on its own with its Preview first: {2} -Identity <sAMAccountName>, then the same command with -Mode Apply. Or restore it by hand from the backup file of the batch.' -f $skipped, (Split-Path $Path -Leaf), $command)
     }
     return , $set
@@ -1297,7 +1297,7 @@ function Get-PraContinueStep {
     }
     $lines = @($(if ($ids.Count -gt 1) { 'To continue these batches ({0}), run one command per batch:' -f $what } else { 'To continue that batch ({0}), run:' -f $what }))
     foreach ($id in $ids) {
-        $lines += $(if ($hook -is [scriptblock]) { [string](& $hook 'Convert' 'AD' $id) } else { '.\Invoke-PraRemoteMailbox.ps1 -Action Convert -Phase AD -Mode Apply -Batch ' + $id })
+        $lines += $(if ($hook -is [scriptblock]) { [string](& $hook 'Convert' 'AD' $id) } else { '.\Invoke-PraRemoteMailbox.ps1 -Action Convert -Phase AD -Mode Apply -Batch ' + (ConvertTo-PraBatchArgument $id) })
     }
     return $lines
 }

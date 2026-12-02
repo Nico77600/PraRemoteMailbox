@@ -4828,6 +4828,7 @@ Describe 'Release 2.3.0 - Confirm-PraApply, command line quoting and the single 
     }
     It 'quotes apostrophes, typographic quotes and spaces in every free-text option of the suggested command line' {
         $quotes=-join (@(0x2018,0x2019,0x201A,0x201B) | ForEach-Object { [char]$_ })
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
         . ([scriptblock]::Create((Get-EntryFunctionText 'ConvertTo-PraLiteral')))
         . ([scriptblock]::Create((Get-EntryFunctionText 'Get-PraCommandLine')))
         $Identity="o'brien@gate.invalid"; $Scope='SharedOnly'; $MaxObjects=5; $BaseConfigPath=''; $Group="PRA O'Brien $($quotes.Substring(0,1))team$($quotes.Substring(1,1))"; $Expect='Provisioned'; $Once=$false; $IgnoreProof=''; $ExpectedFingerprint=''
@@ -4840,9 +4841,11 @@ Describe 'Release 2.3.0 - Confirm-PraApply, command line quoting and the single 
         $line | Should -Match ([regex]::Escape("o''x "+$quotes.Substring(0,1)+$quotes.Substring(0,1)))
         $batch=Get-PraCommandLine -ActionName Recover -PhaseName Cloud -BatchId "C:\x y\it's\batch.json"
         $batch | Should -BeLike "*-Batch 'C:\x y\it''s\batch.json'*"
-        $plain=Get-PraCommandLine -ActionName Recover -BatchId '0a1b2c3d' -OtherServer
-        $plain | Should -BeLike '*-Batch 0a1b2c3d'
+        $plain=Get-PraCommandLine -ActionName Recover -BatchId 'a1b2c3d4' -OtherServer
+        $plain | Should -BeLike '*-Batch a1b2c3d4'
         $plain | Should -Not -Match "-Batch '"
+        $numeric=Get-PraCommandLine -ActionName Recover -BatchId '0a1b2c3d' -OtherServer
+        $numeric | Should -BeLike "*-Batch '0a1b2c3d'"
         # Every suggested line is a valid PowerShell statement.
         $errors=$null
         [void][Management.Automation.Language.Parser]::ParseInput($line,[ref]$null,[ref]$errors)
@@ -7462,7 +7465,7 @@ Describe 'Release 3.1.0 - X500 control through the real main (Check of one ident
         $run.MainResult.ErrorCount | Should -Be 0
         $run.MainResult.WarningCount | Should -BeGreaterThan 0
         $next=($run.MainResult.NextSteps -join "`n")
-        $next | Should -Match 'X500 missing in Exchange Online for 1 object\(s\) \(replies to old messages can bounce\): run an Entra Connect synchronisation, then check again: \.\\Invoke-PraRemoteMailbox\.ps1 -Action Check -Batch [0-9a-f]{8} '
+        $next | Should -Match 'X500 missing in Exchange Online for 1 object\(s\) \(replies to old messages can bounce\): run an Entra Connect synchronisation, then check again: \.\\Invoke-PraRemoteMailbox\.ps1 -Action Check -Batch ''?[0-9a-f]{8}''? '
         $next | Should -Match 'To roll back this batch later'
         $run.Output | Should -Match 'X500 missing in Exchange Online'
     }
@@ -7651,7 +7654,7 @@ Describe 'Release 3.1.2 - Entra Connect sync through the real main: stop before 
         $preview.ExitCode | Should -Be 0 -Because ($preview.Output + $preview.Error)
         $preview.Output | Should -Match 'AD changes already made and verified \(they are not changed again\)'
         [string]$preview.MainResult.TransferPackage | Should -BeExactly ''
-        ($preview.MainResult.NextSteps -join ' ') | Should -Match "-Action Convert -Phase AD -Mode Apply -Batch $short"
+        ($preview.MainResult.NextSteps -join ' ') | Should -Match "-Action Convert -Phase AD -Mode Apply -Batch '?$short'?"
         Use-RemoteSync $runtime 'Denied'
         $denied = Invoke-GateProcess $runtime (@{Mode='Apply'} + $arguments) -TimeoutSeconds 120
         $denied.ExitCode | Should -Be 1
@@ -7730,7 +7733,7 @@ Describe 'Release 3.1.2 - Entra Connect sync through the real main: stop before 
         $steps = @($run.MainResult.NextSteps | Where-Object { $_ -notmatch '^Global report' })
         $steps[0] | Should -Match '^AD is changed and verified\. The Entra Connect sync did not run'
         $steps[1] | Should -Match 'Run a delta sync on SRV-SYNC01'
-        $steps[2] | Should -Match '^Then continue this batch from here .*-Action Convert -Phase Cloud -Mode Apply -Batch [0-9a-f]{8}'
+        $steps[2] | Should -Match '^Then continue this batch from here .*-Action Convert -Phase Cloud -Mode Apply -Batch ''?[0-9a-f]{8}''?'
         ($steps -join "`n") | Should -Not -Match 'To roll back this batch later'
         $run.Output | Should -Match 'Not run: the Entra Connect sync cycle could not run'
         @(Get-GateWrites $runtime).Count | Should -BeGreaterThan 0
@@ -7754,10 +7757,10 @@ Describe 'Release 3.1.2 - Entra Connect sync through the real main: stop before 
         $run = Invoke-GateProcess $later @{Action='Convert';Phase='AD';Mode='Preview';CsvPath=$csv;ConfigPath=$later.ConfigPath} -TimeoutSeconds 120
         $run.ExitCode | Should -Be 1
         $run.Output | Should -Match "user1 is already converted by batch $short \(it is a remote mailbox now\): nothing was changed\. That batch can be continued: see the next steps\."
-        $run.Output | Should -Match "run:\s+\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase AD -Mode Apply -Batch $short"
+        $run.Output | Should -Match "run:\s+\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase AD -Mode Apply -Batch '?$short'?"
         $steps = @($run.MainResult.NextSteps)
         $steps[0] | Should -BeExactly 'To continue that batch (Entra Connect sync and transfer package; AD is not changed again), run:'
-        $steps[1] | Should -Match "^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase AD -Mode Apply -Batch $short -ConfigPath '.+'$" -Because 'the command is in the next steps in full, not cut'
+        $steps[1] | Should -Match "^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase AD -Mode Apply -Batch '?$short'? -ConfigPath '.+'$" -Because 'the command is in the next steps in full, not cut'
         $run.Output | Should -Match 'object user1\)' -Because 'the stop message names the object of the text, not the last object read'
         $run.Output | Should -Not -Match 'object user2\)'
         @(Get-GateWrites $later).Count | Should -Be 0
@@ -8019,7 +8022,7 @@ Describe 'Release 3.1.2 - the Next steps of a package Preview, and the scope tha
         $preview.ExitCode | Should -BeIn @(0, 2) -Because ($preview.Output + $preview.Error)
         $next = @($preview.MainResult.NextSteps) -join "`n"
         $next | Should -Match ([regex]::Escape("-Action Convert -Phase Cloud -Mode Apply -Batch '" + $target + "'")) -Because 'the exact Apply command, with the package'
-        $next | Should -Not -Match '-Batch [0-9a-f]{8,32}\b' -Because 'a batch ID would not be found: the Preview extracted nothing into the backup folder'
+        $next | Should -Not -Match '-Batch ''?[0-9a-f]{8,32}\b' -Because 'a batch ID would not be found: the Preview extracted nothing into the backup folder'
         @(Get-ChildItem -LiteralPath $cloud.State.BackupFolder -Directory -ErrorAction SilentlyContinue | Where-Object Name -Like 'Batch-*').Count | Should -Be 0
         # The same Preview from a bare file name (the package is in the Inbox of the cloud server): the command repeats what was typed.
         $inbox = Join-Path $cloud.State.BackupFolder 'Inbox'; $null = New-Item -ItemType Directory -Path $inbox -Force
@@ -8460,11 +8463,11 @@ Describe 'Release 3.1.3 - package files, sync wording, rollback command, Preview
         Copy-Item -LiteralPath $zip, ($zip + '.sha256') -Destination $drop
         $second = Invoke-GateProcess $cloud @{Action='Convert';Phase='Cloud';Mode='Apply';Force=$true;ConfigPath=$cloud.ConfigPath;Batch=(Join-Path $drop ([IO.Path]::GetFileName($zip)))} -TimeoutSeconds 120
         $second.ExitCode | Should -BeIn @(0, 2) -Because ($second.Output + $second.Error)
-        (@($second.MainResult.NextSteps) -join "`n") | Should -Match 'To roll back this batch later, on the AD server \(Preview first, then the same command with -Mode Apply\): \.\\Invoke-PraRemoteMailbox\.ps1 -Action Recover -Phase AD -Batch [0-9a-f]{8}$'
+        (@($second.MainResult.NextSteps) -join "`n") | Should -Match 'To roll back this batch later, on the AD server \(Preview first, then the same command with -Mode Apply\): \.\\Invoke-PraRemoteMailbox\.ps1 -Action Recover -Phase AD -Batch ''?[0-9a-f]{8}''?$'
         # A single-server batch keeps the plain rollback command (the one server does both parts).
         $both = New-GateRuntime -Name 'rollback-313b-both'
         $done = Invoke-GateProcess $both @{Action='Convert';Phase='Both';Mode='Apply';Force=$true;ConfigPath=$both.ConfigPath} -TimeoutSeconds 120
-        (@($done.MainResult.NextSteps) -join "`n") | Should -Match 'To roll back this batch later: \.\\Invoke-PraRemoteMailbox\.ps1 -Action Recover -Batch [0-9a-f]{8}'
+        (@($done.MainResult.NextSteps) -join "`n") | Should -Match 'To roll back this batch later: \.\\Invoke-PraRemoteMailbox\.ps1 -Action Recover -Batch ''?[0-9a-f]{8}''?'
     }
     It 'a Preview that knows that the Apply will be refused says what to fix before it proposes the Apply (<Mode>)' -ForEach @(
         @{ Mode = 'Denied';      Fix = 'give this account the rights named in the warning above' }
@@ -8655,7 +8658,7 @@ Describe 'Release 3.1.3 - failures told in words, a Check that ran to the end, t
         $run.Output | Should -Match 'Convert stopped - see the errors below'
         $steps = @($run.MainResult.NextSteps)
         $steps[0] | Should -BeExactly 'Microsoft 365 did not answer from this machine. Nothing was changed: run the Preview again when the connection works:'
-        $steps[1] | Should -Match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase Cloud -Batch [0-9a-f]{8}'
+        $steps[1] | Should -Match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase Cloud -Batch ''?[0-9a-f]{8}''?'
         $steps[1] | Should -Not -Match '-Mode Apply'
     }
     It 'an Apply of the cloud phase that cannot reach Microsoft 365 keeps an accurate message and proposes the same command again' {
@@ -8673,7 +8676,7 @@ Describe 'Release 3.1.3 - failures told in words, a Check that ran to the end, t
         $at = [array]::IndexOf($steps, 'Microsoft 365 did not answer from this machine. What this run already did is kept: run the same command again when the connection works:')
         $at | Should -BeGreaterOrEqual 0 -Because ($steps -join "`n")
         $steps[$at + 1] | Should -Match ('^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase Cloud -Mode Apply -Batch ' + [regex]::Escape("'" + (Join-Path $drop ([IO.Path]::GetFileName($zip))) + "'")) -Because 'the command is the one that was typed: the package path, not the batch ID'
-        $steps[$at + 1] | Should -Not -Match '-Batch [0-9a-f]{32}'
+        $steps[$at + 1] | Should -Not -Match '-Batch ''?[0-9a-f]{32}'
     }
     It 'a Check given an account name whose domain controller does not answer: plain message, an error and not "not as expected", the raw text in the log only, the Next steps' {
         $runtime = New-GateRuntime -Name 'check-dc-down-313c' -Case 'AdServerDown'
@@ -8794,7 +8797,7 @@ Describe 'Release 3.1.3 - rerun commands and error counts after a failure (real 
         $steps = @($run.MainResult.NextSteps)
         $at = [array]::IndexOf($steps, 'Microsoft 365 did not answer from this machine. What this run already did is kept: run the same command again when the connection works:')
         $at | Should -BeGreaterOrEqual 0 -Because ($steps -join "`n")
-        $steps[$at + 1] | Should -Match ('^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase Cloud -Mode Apply -Batch ' + $short + ' -ConfigPath ')
+        $steps[$at + 1] | Should -Match ('^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase Cloud -Mode Apply -Batch ''?' + $short + '''? -ConfigPath ')
     }
     It 'the Error block and the Result line count the same errors, and the stop line of a sign-in failure names the service, not the last object' {
         $runtime = New-GateRuntime -Name 'count-313d' -Case 'CloudConnectFailure'
@@ -8844,7 +8847,7 @@ Describe 'Release 3.1.3 - rerun commands and error counts after a failure (real 
         $run.Output | Should -Match ([regex]::Escape('Microsoft 365 did not answer: the cloud part of this batch is not complete; Active Directory is done, see the next steps.'))
         $steps = @($run.MainResult.NextSteps | Where-Object { $_ -notmatch '^Global report' })
         $steps[0] | Should -BeExactly 'Microsoft 365 did not answer from this machine. What this run already did is kept (Active Directory is changed and verified): run the Exchange Online part when the connection works:'
-        $steps[1] | Should -Match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase Cloud -Mode Apply -Batch [0-9a-f]{8} -ConfigPath '
+        $steps[1] | Should -Match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase Cloud -Mode Apply -Batch ''?[0-9a-f]{8}''? -ConfigPath '
         $steps[1] | Should -Not -Match '-Phase Both'
         $run.Output | Should -Match 'run the Exchange Online part when the connection works'
     }
@@ -8857,7 +8860,7 @@ Describe 'Release 3.1.3 - rerun commands and error counts after a failure (real 
         $run.Output | Should -Not -Match 'run it again with the same command'
         $steps = @($run.MainResult.NextSteps | Where-Object { $_ -notmatch '^Global report' })
         $steps[0] | Should -BeExactly 'What this run already did is kept (Active Directory is changed and verified). Fix the problem named above, then run the Exchange Online part:'
-        $steps[1] | Should -Match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase Cloud -Mode Apply -Batch [0-9a-f]{8} -ConfigPath '
+        $steps[1] | Should -Match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase Cloud -Mode Apply -Batch ''?[0-9a-f]{8}''? -ConfigPath '
         # The cloud pre-check that refuses before any AD write is another case: nothing was written and the existing text stays.
         $before = New-GateRuntime -Name 'both-before-313d' -Case 'CloudPreflightFailure'
         $refused = Invoke-GateProcess $before @{Action='Convert';Phase='Both';Mode='Apply';Force=$true;ConfigPath=$before.ConfigPath} -TimeoutSeconds 120
@@ -8874,8 +8877,8 @@ Describe 'Release 3.1.3 - rerun commands and error counts after a failure (real 
         $run.Output | Should -Match ([regex]::Escape('the cloud part of this batch is not complete; Active Directory is done, see the next steps.'))
         $steps = @($run.MainResult.NextSteps | Where-Object { $_ -notmatch '^Global report' })
         $steps[0] | Should -BeExactly 'What this run already did is kept (Active Directory is changed and verified). Fix the problem named above, then run the Exchange Online part:'
-        $steps[1] | Should -Match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Recover -Phase Cloud -Mode Apply -Batch [0-9a-f]{8} -ConfigPath '
-        $steps[1] | Should -Not -Match ('-Batch ' + [string]$ad.MainResult.BatchId) -Because 'the Recover batch is continued, not the Convert batch'
+        $steps[1] | Should -Match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Recover -Phase Cloud -Mode Apply -Batch ''?[0-9a-f]{8}''? -ConfigPath '
+        $steps[1] | Should -Not -Match ('-Batch ''?' + [string]$ad.MainResult.BatchId) -Because 'the Recover batch is continued, not the Convert batch'
     }
 }
 Describe 'Release 3.1.3 - every stop ends with a next step, and the Error block shows the errors (real main, synthetic)' -Tag 'Release313e' {
@@ -8907,7 +8910,7 @@ Describe 'Release 3.1.3 - every stop ends with a next step, and the Error block 
         $steps.Count | Should -Be 3 -Because ($steps -join "`n")
         $steps[0] | Should -BeExactly $global:PraGate.Sync313e
         $steps[1] | Should -BeExactly 'What this run already did is kept: run the same command again:'
-        $steps[2] | Should -Match ('^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase Cloud -Mode Apply -Batch ' + $short + ' -ConfigPath ')
+        $steps[2] | Should -Match ('^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase Cloud -Mode Apply -Batch ''?' + $short + '''? -ConfigPath ')
         $run.Output | Should -Match ([regex]::Escape('What this run already did is kept: run the same command again:')) -Because 'the Next block is printed'
         # The Error block lists the errors of the objects first, the stop of the run last.
         $first = $run.Output.LastIndexOf('user1@gate.invalid: still not in the expected state'); $second = $run.Output.LastIndexOf('user2@gate.invalid: still not in the expected state'); $stop = $run.Output.LastIndexOf("Stopped at step 'Cloud'")
@@ -8927,7 +8930,7 @@ Describe 'Release 3.1.3 - every stop ends with a next step, and the Error block 
         $steps = @($run.MainResult.NextSteps | Where-Object { $_ -notmatch '^Global report' })
         $steps[0] | Should -BeExactly $global:PraGate.Sync313e
         $steps[1] | Should -BeExactly 'What this run already did is kept: run the same command again:'
-        $steps[2] | Should -Match ('^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Recover -Phase Cloud -Mode Apply -Batch ' + $short + ' -ConfigPath ')
+        $steps[2] | Should -Match ('^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Recover -Phase Cloud -Mode Apply -Batch ''?' + $short + '''? -ConfigPath ')
     }
     It 'the Error block shows the object errors first (five, then how many more) and the stop of the run last' {
         $runtime = New-GateRuntime -Name 'many-errors-313e' -Shared13 -TrusteeCount 3 -Case 'CloudWaitTimeout'
@@ -8950,7 +8953,7 @@ Describe 'Release 3.1.3 - every stop ends with a next step, and the Error block 
         $short = [string]$ad.MainResult.BatchId
         $run = Invoke-GateProcess $runtime @{Action='Convert';Phase='Cloud';Mode='Preview';ConfigPath=$runtime.ConfigPath;Batch=$short} -TimeoutSeconds 120
         $run.ExitCode | Should -Be 1 -Because ($run.Output + $run.Error)
-        Assert-Next313e $run 'Nothing was changed. Fix the problem named above, then run the Preview again:' ('^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase Cloud -Batch ' + $short + ' -ConfigPath ')
+        Assert-Next313e $run 'Nothing was changed. Fix the problem named above, then run the Preview again:' ('^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase Cloud -Batch ''?' + $short + '''? -ConfigPath ')
     }
     It 'a Check that finds objects not in the expected state proposes the sync, then the Check again' {
         $runtime = New-GateRuntime -Name 'check-not-expected-313e' -Case 'CheckNotExpected'
@@ -8968,9 +8971,9 @@ Describe 'Release 3.1.3 - every stop ends with a next step, and the Error block 
         @(Get-GateWrites $runtime).Count | Should -BeGreaterThan 0
         $steps = @($run.MainResult.NextSteps)
         $steps[0] | Should -Match '^Active Directory was changed for [0-9]+ object\(s\) before the stop \(see the journal and the backup named above\) and none of them is verified\. Do not run the Apply again before reading what is left\. To put them back as they were, roll the batch back \(run the Preview first, then the same command with -Mode Apply\):$'
-        $steps[1] | Should -Match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Recover -Batch [0-9a-f]{8} -ConfigPath '
+        $steps[1] | Should -Match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Recover -Batch ''?[0-9a-f]{8}''? -ConfigPath '
         $steps[1] | Should -Not -Match '-Mode Apply'
-        $steps[3] | Should -Match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Check -Batch [0-9a-f]{8} -ConfigPath '
+        $steps[3] | Should -Match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Check -Batch ''?[0-9a-f]{8}''? -ConfigPath '
         $run.Output | Should -Match 'roll the batch back'
     }
     It 'a stop before anything was written ends with the same command, as typed (usage, batch not found, cloud pre-check)' {
@@ -9824,7 +9827,7 @@ Describe 'Release 3.2.0 - a run stopped from outside ends FAIL with exit code 1 
         $run.Output | Should -Match '1 done . 1 pending . 1 error\(s\) . 0 skipped'
         $batch = [regex]::Match($run.Output, '(?m)^\s*\S+\s+Batch\s+(?<id>[0-9a-f]{8})\s*$').Groups['id'].Value
         $batch | Should -Match '^[0-9a-f]{8}$' -Because $run.Output
-        $run.Output | Should -Match ('-Action Convert -Phase AD -Mode Apply -Batch ' + $batch + ' -ConfigPath')
+        $run.Output | Should -Match ('-Action Convert -Phase AD -Mode Apply -Batch ''?' + $batch + '''? -ConfigPath')
         $state = @(Get-ChildItem -LiteralPath $runtime.State.BackupFolder -Recurse -File -Filter 'State-*.json')
         $state.Count | Should -Be 1
         $proof = [IO.File]::ReadAllText($state[0].FullName) | ConvertFrom-Json -DateKind String
@@ -9842,10 +9845,10 @@ Describe 'Release 3.2.0 - a run stopped from outside ends FAIL with exit code 1 
         $batch = [regex]::Match($run.Output, '(?m)^\s*\S+\s+Batch\s+(?<id>[0-9a-f]{8})\s*$').Groups['id'].Value
         $batch | Should -Match '^[0-9a-f]{8}$' -Because $run.Output
         $run.Output | Should -Match 'Active Directory was changed for 2 object\(s\) before the stop \(see the journal and the backup named above\) and all 2 were verified: the stop came after the verification\. To go on with this batch \(the verified objects are not changed again: it runs the Entra Connect synchronisation and writes the transfer package\), run:'
-        $run.Output | Should -Match ('-Action Convert -Phase AD -Mode Apply -Batch ' + $batch + ' -ConfigPath ')
+        $run.Output | Should -Match ('-Action Convert -Phase AD -Mode Apply -Batch ''?' + $batch + '''? -ConfigPath ')
         $run.Output | Should -Match 'To put them back as they were, roll the batch back \(run the Preview first, then the same command with -Mode Apply\):'
-        $run.Output | Should -Match ('-Action Recover -Batch ' + $batch + ' -ConfigPath ')
-        $run.Output | Should -Match ('-Action Check -Batch ' + $batch + ' -ConfigPath ')
+        $run.Output | Should -Match ('-Action Recover -Batch ''?' + $batch + '''? -ConfigPath ')
+        $run.Output | Should -Match ('-Action Check -Batch ''?' + $batch + '''? -ConfigPath ')
         $run.Output | Should -Not -Match 'none of them is verified'
     }
     It 'a Phase Both Apply stopped in the cloud wait: no object is a success, the phase data says Failed, the Exchange Online part is the next step' {
@@ -9856,7 +9859,7 @@ Describe 'Release 3.2.0 - a run stopped from outside ends FAIL with exit code 1 
         $run.Output | Should -Not -Match '(?m)^\s*RESULT: PASS\s*$'
         $run.Output | Should -Match '0 done . 2 pending . 1 error\(s\) . 0 skipped'
         $run.Output | Should -Match 'the run was interrupted before it finished'
-        $run.Output | Should -Match '-Action Convert -Phase Cloud -Mode Apply -Batch [0-9a-f]{8} -ConfigPath'
+        $run.Output | Should -Match '-Action Convert -Phase Cloud -Mode Apply -Batch ''?[0-9a-f]{8}''? -ConfigPath'
         $data = @(Get-ChildItem -LiteralPath $runtime.State.BackupFolder -Recurse -File -Filter 'PhaseData-*.json')
         $data.Count | Should -Be 1
         $phase = [IO.File]::ReadAllText($data[0].FullName) | ConvertFrom-Json -DateKind String
@@ -10014,7 +10017,7 @@ Describe 'Release 3.2.0 - a Convert batch stopped at its first error is continue
         $refused = Invoke-GateProcess $global:PraGate.R2 @{Action='Convert';Phase='AD';Mode='Preview';CsvPath=$global:PraGate.R2Csv;ConfigPath=$global:PraGate.R2.ConfigPath} -TimeoutSeconds 120
         $refused.ExitCode | Should -Be 1 -Because ($refused.Output + $refused.Error)
         $refused.Output | Should -Match ('is already converted by batch ' + $global:PraGate.R2Id.Substring(0, 8))
-        $refused.Output | Should -Match ('-Action Convert -Phase AD -Mode Apply -Batch ' + $global:PraGate.R2Id.Substring(0, 8))
+        $refused.Output | Should -Match ('-Action Convert -Phase AD -Mode Apply -Batch ''?' + $global:PraGate.R2Id.Substring(0, 8))
         $rest = Invoke-GateProcess $global:PraGate.R2 @{Action='Convert';Phase='AD';Mode='Preview';CsvPath=$global:PraGate.R2Rest;ConfigPath=$global:PraGate.R2.ConfigPath} -TimeoutSeconds 120
         $rest.ExitCode | Should -Be 0 -Because ($rest.Output + $rest.Error)
         $rest.MainResult.PlannedCount | Should -Be 7
@@ -10036,7 +10039,7 @@ Describe 'Release 3.2.0 - a Convert batch stopped at its first error is continue
         $at.Count | Should -Be 1 -Because ($steps -join "`n")
         ($steps -join "`n") | Should -Match '-Action Convert -Phase AD -CsvPath ''[^'']*ToConvert-'
         ($steps -join "`n") | Should -Match '1 object\(s\) may be partly changed: user3\.'
-        ($steps -join "`n") | Should -Match ('-Action Recover -Batch ' + $short + ' -ConfigPath')
+        ($steps -join "`n") | Should -Match ('-Action Recover -Batch ''?' + $short + '''? -ConfigPath')
         $csv = [regex]::Match(($steps -join "`n"), 'with the file (?<p>[^ ]+\.csv), which lists only them').Groups['p'].Value
         Test-Path -LiteralPath $csv | Should -BeTrue -Because ($steps -join "`n")
         @(Import-Csv -LiteralPath $csv).Identity -join ',' | Should -BeExactly 'user4,user5,user6,user7,user8,user9'
@@ -10090,7 +10093,7 @@ Describe 'Release 3.2.0 - a Convert batch stopped at its first error is continue
             $run = Invoke-GateProcess $global:PraGate.R2 @{Action='Convert';Phase=$phase;Mode='Apply';Force=$true;ConfigPath=$global:PraGate.R2.ConfigPath;Batch=$short} -TimeoutSeconds 120
             $run.ExitCode | Should -Be 1 -Because ($run.Output + $run.Error)
             $run.Output | Should -Match ('Convert batch ' + $short + ' cannot be resumed: Recover batch [0-9a-f]{8} already rolled back objects of it') -Because $phase
-            ($run.MainResult.NextSteps -join "`n") | Should -Match '-Action Check -Batch [0-9a-f]{8} -Expect Deprovisioned' -Because $phase
+            ($run.MainResult.NextSteps -join "`n") | Should -Match '-Action Check -Batch ''?[0-9a-f]{8}''? -Expect Deprovisioned' -Because $phase
             ($run.MainResult.NextSteps -join "`n") | Should -Match '-Action Convert -Phase AD -ConfigPath' -Because $phase
             $run.Output | Should -Not -Match 'Copy these two files'
         }
@@ -12135,7 +12138,7 @@ Describe 'Release 3.2.0 - Recover from the journal when the State file is unread
             $run.Output | Should -Match 'Recover of batch [0-9a-f]{8} cannot go on: its AD proof is partial but unusable .* line\(s\) of its journal cannot be read, so the objects that the batch wrote cannot be told for certain\. Nothing was changed\.'
             $steps = @($run.MainResult.NextSteps)
             $steps[0] | Should -Match 'has [0-9]+ line\(s\) that cannot be read'
-            @($steps | Where-Object { $_ -match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Recover .*-Batch [0-9a-f]{8} .*-Identity ''' }).Count | Should -Be 1
+            @($steps | Where-Object { $_ -match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Recover .*-Batch ''?[0-9a-f]{8}''? .*-Identity ''' }).Count | Should -Be 1
             @($steps | Where-Object { $_ -match 'restore the attributes of the objects from that backup file by hand' }).Count | Should -Be 1
             $named = Invoke-GateProcess $global:PraGate.R4 -Certificate @{Action='Recover';Phase='AD';Mode='Preview';ConfigPath=$global:PraGate.R4.ConfigPath;Batch=$short;Identity='user5'} -TimeoutSeconds 120
             $named.ExitCode | Should -Be 0 -Because ($named.Output + $named.Error)
@@ -12244,7 +12247,7 @@ Describe 'Release 3.2.0 - a partial batch whose proof cannot be used is rolled b
             @(Get-GateWrites $global:PraGate.R3).Count | Should -Be $before
             $steps = @($run.MainResult.NextSteps); $joined = $steps -join "`n"
             $joined | Should -Match ([regex]::Escape($global:PraGate.R3Json))
-            $joined | Should -Match ('-Action Recover .*-Batch ' + $short + '.*-Identity ''user1''')
+            $joined | Should -Match ('-Action Recover .*-Batch ''?' + $short + '''?.*-Identity ''user1''')
             $joined | Should -Match 'restore the attributes of the objects from that backup file by hand'
             $one = Invoke-GateProcess $global:PraGate.R3 -Certificate @{Action='Recover';Phase='AD';Mode='Preview';ConfigPath=$global:PraGate.R3.ConfigPath;Batch=$short;Identity='USER1'} -TimeoutSeconds 120
             $one.ExitCode | Should -Be 0 -Because ($one.Output + $one.Error)
@@ -12821,6 +12824,42 @@ Describe 'Release 3.2.0 - the journal fallback and the phase data limits (produc
         $global:PraGate.R10Warning | Should -Match ([regex]::Escape('with its Preview first: .\Invoke-PraRemoteMailbox.ps1 -Action Recover -Batch a1b2c3d4 -ConfigPath ''C:\x.psd1'' -Identity <sAMAccountName>, then the same command with -Mode Apply.'))
         $global:PraGate.R10Warning | Should -Match 'Or restore it by hand from the backup file of the batch\.$'
         foreach ($key in 'R10Path2', 'R10Context', 'R10Warning') { $global:PraGate.Remove($key) }
+    }
+    It 'the commands that the Directory module writes without the command line of the entry script give back the exact batch ID as a string (<Id>)' -ForEach @(
+        @{ Id = '96829e48' }, @{ Id = '00123456' }, @{ Id = '1234567d' }, @{ Id = '0b101101' }, @{ Id = '12e4abcd' }, @{ Id = 'abcd1234' }, @{ Id = 'ABCD1234' }
+    ) {
+        $path = Join-Path $global:PraGate.Root ('Journal-' + $Id + 'a1b2c3d4e5f6a7b8c9d0e1f2.jsonl')
+        [IO.File]::WriteAllText($path, "garbage`r`n", (New-Object Text.UTF8Encoding($false)))
+        $global:PraGate.R10Path2 = $path
+        $global:PraGate.R10Context = @{ Warnings = 0; WarningList = (New-Object 'Collections.Generic.List[object]'); CurrentIdentity = ''; LogFile = '' }
+        $global:PraGate.R10Id = $Id
+        $savedEventFile = $env:PRA_EVENT_FILE; $env:PRA_EVENT_FILE = ''
+        try {
+            $global:PraGate.R10Steps = @(InModuleScope PRA.Directory {
+                Mock Write-PraItem { $global:PraGate.R10Warning = $Text }
+                $null = Get-PraJournalTouchedObject -Path $global:PraGate.R10Path2 -Context $global:PraGate.R10Context
+                $global:PraGate.R10Warning
+                Get-PraContinueStep -Context @{} -BatchId $global:PraGate.R10Id
+            })
+        }
+        finally { $env:PRA_EVENT_FILE = $savedEventFile }
+        $read = {
+            param([string]$Command)
+            $elements = [Management.Automation.Language.Parser]::ParseInput($Command, [ref]$null, [ref]$null).Find({ param($n) $n -is [Management.Automation.Language.CommandAst] }, $true).CommandElements
+            for ($index = 1; $index -lt ($elements.Count - 1); $index++) {
+                if ($elements[$index] -is [Management.Automation.Language.CommandParameterAst] -and $elements[$index].ParameterName -ceq 'Batch') { return $elements[$index + 1] }
+            }
+        }
+        $steps = @($global:PraGate.R10Steps)
+        foreach ($key in 'R10Path2', 'R10Context', 'R10Warning', 'R10Id', 'R10Steps') { $global:PraGate.Remove($key) }
+        $commands = @([regex]::Match([string]$steps[0], '\.\\Invoke-PraRemoteMailbox\.ps1 -Action Recover -Batch \S+').Value) + @($steps | Where-Object { $_ -match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase AD ' })
+        $commands.Count | Should -Be 2 -Because ($steps -join ' | ')
+        foreach ($command in $commands) {
+            $element = & $read $command
+            $element | Should -BeOfType ([Management.Automation.Language.StringConstantExpressionAst]) -Because $command
+            $element.Value | Should -BeOfType ([string]) -Because $command
+            $element.Value | Should -BeExactly $Id -Because $command
+        }
     }
     It 'a Recover batch whose journal has a line that cannot be read counts as having rolled back every object, so a Convert is refused rather than guessed' {
         $root = Join-Path $global:PraGate.Root ('recover-damaged-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
@@ -13964,7 +14003,7 @@ Describe 'Release 3.2.0 - the retention check before a Recover in the entry scri
         $run.Output | Should -Match '1 mailbox\(es\) held, 1 not held by the retention policy, 0 not checked\. The Apply will be refused as things stand'
         $next = @($run.MainResult.NextSteps) -join "`n"
         $next | Should -Match 'The Apply would be refused as things stand\. First make the retention policy hold the mailboxes named above'
-        $next | Should -Match '-Action Check -Batch [0-9a-f]{8}.* -Expect Retained'
+        $next | Should -Match '-Action Check -Batch ''?[0-9a-f]{8}.* -Expect Retained'
         $next | Should -Match 'add -AcceptRetentionRisk to the Apply command'
         @($run.MainResult.Warnings).Count | Should -BeGreaterThan 1
         @(Get-GateWrites $runtime).Count | Should -Be 0
@@ -13981,7 +14020,7 @@ Describe 'Release 3.2.0 - the retention check before a Recover in the entry scri
         @(Get-ChildItem -LiteralPath $runtime.State.BackupFolder -Recurse -File).Count | Should -Be $before
         $next = @($run.MainResult.NextSteps)
         ($next -join "`n") | Should -Match 'Connect-IPPSSession; \(Get-RetentionCompliancePolicy -Identity ''PRA-Converted-Retention''\)\.Guid'
-        @($next | Where-Object { $_ -match '-Action Check -Batch [0-9a-f]{8}.* -Expect Retained$' }).Count | Should -Be 1
+        @($next | Where-Object { $_ -match '-Action Check -Batch ''?[0-9a-f]{8}.* -Expect Retained$' }).Count | Should -Be 1
         @($next | Where-Object { $_ -match '-Action Recover -Phase AD -Batch ' -and $_ -notmatch '-Mode Apply' }).Count | Should -Be 1
         @($next | Where-Object { $_ -match '-Action Recover -Phase AD -Mode Apply -Batch .* -AcceptRetentionRisk$' }).Count | Should -Be 1
         ($next -join "`n") | Should -Match 'Retention\.CheckBeforeRecover = \$false'
@@ -14552,7 +14591,7 @@ Describe 'Release 3.2.0 - the retention proof in the entry script: the Check on 
         $run.Output | Should -Match ('No retention proof stands in for the check: .*' + $Reason)
         @(Get-GateWrites $runtime).Count | Should -Be 0
         $next = @($run.MainResult.NextSteps)
-        @($next | Where-Object { $_ -match '-Action Check -Batch [0-9a-f]{8}.* -Expect Retained$' }).Count | Should -Be 1
+        @($next | Where-Object { $_ -match '-Action Check -Batch ''?[0-9a-f]{8}.* -Expect Retained$' }).Count | Should -Be 1
         if ($Why -ceq 'tampered') {
             ($next -join "`n") | Should -Match ('Copy both files again, RetentionProof-\.\.\.json and its \.sha256 file, from the Backups\\Outbox folder of the cloud server to the folder ' + [regex]::Escape((Join-Path $runtime.State.BackupFolder 'Inbox')) + ' of this server')
             ($next -join "`n") | Should -Match 'An older proof never stands in for it'
@@ -14562,7 +14601,7 @@ Describe 'Release 3.2.0 - the retention proof in the entry script: the Check on 
             ($next -join "`n") | Should -Match ('Copy those two files to the folder ' + [regex]::Escape((Join-Path $runtime.State.BackupFolder 'Inbox')) + ' of this server')
             ($next -join "`n") | Should -Match 'as many hours as its own Retention\.ProofMaxAgeHours says \(24\)'
         }
-        @($next | Where-Object { $_ -match '-Action Check -Batch [0-9a-f]{8}.* -Expect Retained$' })[0] | Should -Not -Match '-ConfigPath' -Because 'the command is for the cloud server, which has its own configuration file'
+        @($next | Where-Object { $_ -match '-Action Check -Batch ''?[0-9a-f]{8}.* -Expect Retained$' })[0] | Should -Not -Match '-ConfigPath' -Because 'the command is for the cloud server, which has its own configuration file'
         $next[-1] | Should -Match '-Action Recover -Phase AD -Mode Apply -Batch .* -AcceptRetentionRisk$' -Because 'the override is the last line'
     }
     It 'is blocked by a proof of another batch, and by no proof at all, with the same way out' {
@@ -14609,7 +14648,7 @@ Describe 'Release 3.2.0 - the retention proof in the entry script: the Check on 
         $found.Missing.Count | Should -Be 1
         $nextText = @($check.MainResult.NextSteps) -join "`n"
         $nextText | Should -Match 'copy these two files to its Backups\\Inbox folder: .* The AD server accepts a proof for as many hours as its own Retention\.ProofMaxAgeHours says'
-        $nextText | Should -Match '-Action Recover -Phase AD -Batch [0-9a-f]{8}'
+        $nextText | Should -Match '-Action Recover -Phase AD -Batch ''?[0-9a-f]{8}''?'
         $runtime.State.Case = 'RetentionVerdictsAll'; Save-E320State2 $runtime
         $again = Invoke-GateProcess $runtime @{Action='Check';Mode='Preview';Expect='Retained';Once=$true;ConfigPath=$runtime.ConfigPath;Batch=$bundles.Source}
         $again.Output | Should -Match 'Retention proof written: 2 of 2 object\(s\) covered'
@@ -15566,7 +15605,7 @@ Describe 'Release 3.2.0 - the retention gate asks Exchange Online first and read
         $run.Output | Should -Not -Match 'No retention proof stands in'
         $next = @($run.MainResult.NextSteps) -join "`n"
         $next | Should -Not -Match 'RetentionProof|Backups\\Inbox|On the cloud server|clocks'
-        @($run.MainResult.NextSteps | Where-Object { $_ -match '-Action Check -Batch [0-9a-f]{8}.* -ConfigPath .* -Expect Retained$' }).Count | Should -Be 1 -Because 'the Check runs on this server, with its configuration file'
+        @($run.MainResult.NextSteps | Where-Object { $_ -match '-Action Check -Batch ''?[0-9a-f]{8}.* -ConfigPath .* -Expect Retained$' }).Count | Should -Be 1 -Because 'the Check runs on this server, with its configuration file'
         @(Get-GateWrites $runtime).Count | Should -Be 0
     }
     It 'a failure of one mailbox is an answer of Exchange Online, not a reason to read the proof' {
@@ -15590,7 +15629,7 @@ Describe 'Release 3.2.0 - the retention gate asks Exchange Online first and read
         $apply.Output | Should -Match 'This run cannot sign in to Exchange Online by itself'
         $next = @($apply.MainResult.NextSteps)
         ($next -join "`n") | Should -Match 'On the cloud server, with the batch folder there, make the retention policy hold the mailboxes named above'
-        $check = @($next | Where-Object { $_ -match '-Action Check -Batch [0-9a-f]{8} -Expect Retained$' })
+        $check = @($next | Where-Object { $_ -match '-Action Check -Batch ''?[0-9a-f]{8}''? -Expect Retained$' })
         $check.Count | Should -Be 1 -Because 'the Check is for the cloud server: its own configuration file, no -ConfigPath'
         $check[0] | Should -Not -Match 'ConfigPath'
         (@($preview.MainResult.NextSteps) -join "`n") | Should -Match 'on the cloud server'
@@ -16535,7 +16574,7 @@ Describe 'Release 3.2.0 - the gate end to end: a failed sign-in of a person fall
         $withoutProof.Output | Should -Match 'No retention proof stands in for the check: no retention proof of this batch was found'
         $next = @($withoutProof.MainResult.NextSteps)
         ($next -join "`n") | Should -Match 'On the cloud server, with the batch folder there, make the retention policy hold the mailboxes named above'
-        @($next | Where-Object { $_ -match '-Action Check -Batch [0-9a-f]{8} -Expect Retained$' }).Count | Should -Be 1
+        @($next | Where-Object { $_ -match '-Action Check -Batch ''?[0-9a-f]{8}''? -Expect Retained$' }).Count | Should -Be 1
         @(Get-GateWrites $runtime).Count | Should -Be 0
         Remove-Item -LiteralPath $runtime.EventPath -Force -ErrorAction SilentlyContinue
         $null = New-H320MainProof $runtime $bundles
@@ -16599,7 +16638,7 @@ Describe 'Release 3.2.0 - the gate end to end: a failed sign-in of a person fall
         $rename.ExitCode | Should -Be 1
         $rename.Output | Should -Match 'the file was renamed'
         $rename.Output | Should -Not -Match 'Retention: accepted from'
-        (@($rename.MainResult.NextSteps) -join "`n") | Should -Match '-Action Check -Batch [0-9a-f]{8} -Expect Retained'
+        (@($rename.MainResult.NextSteps) -join "`n") | Should -Match '-Action Check -Batch ''?[0-9a-f]{8}''? -Expect Retained'
     }
     It 'copies of one proof in the Inbox and in the Outbox count once and the accepted proof is recorded once; without Retention.PolicyGuid the OK line prints the policy the proof names' {
         $apply = @{Action='Recover';Mode='Apply';Phase='AD';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=$bundles.Source}
@@ -16661,7 +16700,7 @@ Describe 'Release 3.2.0 - the gate end to end: a failed sign-in of a person fall
         $steps | Should -Match 'is of another retention policy: it names 40000000000000000000000000000004, and Retention\.PolicyGuid in the configuration file of this server is 50000000-0000-0000-0000-000000000005'
         $steps | Should -Match 'on the cloud server and on this server'
         $steps | Should -Match ([regex]::Escape('Connect-IPPSSession; Get-RetentionCompliancePolicy | Format-Table Name,Guid'))
-        $steps | Should -Match '-Action Check -Batch [0-9a-f]{8} -Expect Retained'
+        $steps | Should -Match '-Action Check -Batch ''?[0-9a-f]{8}''? -Expect Retained'
         @(Get-GateWrites $runtime).Count | Should -Be 0
     }
     It 'a Retention.PolicyGuid that is not a GUID refuses the proof, and the Next steps say to correct the setting, with the command that reads the GUID' {
@@ -16778,7 +16817,7 @@ Describe 'Release 3.2.0 - a failed sign-in on the AD part that a proof stands in
         $blocked = Invoke-GateProcess $runtime -Certificate -ExoSignInFails @{Action='Recover';Mode='Apply';Phase='AD';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=$bundles.Source}
         $blocked.ExitCode | Should -Be 1
         $blocked.Output | Should -Match 'AADSTS50126'
-        (@($blocked.MainResult.NextSteps) -join "`n") | Should -Match '-Action Check -Batch [0-9a-f]{8} -Expect Retained'
+        (@($blocked.MainResult.NextSteps) -join "`n") | Should -Match '-Action Check -Batch ''?[0-9a-f]{8}''? -Expect Retained'
         @(Get-GateWrites $runtime).Count | Should -Be 0
     }
     It 'the harness refuses a -Certificate that it cannot apply, instead of leaving the run without a sign-in' {
@@ -21512,6 +21551,7 @@ Describe 'Release 3.3.0 - the command printed for the next phase or the other se
             $parsed = @{}
             for ($position = 1; $position -lt $tokens.Count; $position++) {
                 if ($tokens[$position] -isnot [Management.Automation.Language.CommandParameterAst]) { continue }
+                if ($tokens[$position].ParameterName -ceq 'Batch' -and $tokens[$position + 1] -isnot [Management.Automation.Language.StringConstantExpressionAst]) { throw ('The value of -{0} is not read as a string by PowerShell: {1}' -f $tokens[$position].ParameterName, $Text) }
                 $parsed[$tokens[$position].ParameterName] = [string]$tokens[$position + 1].Value
             }
             $parsed
@@ -24095,5 +24135,67 @@ Describe 'Release 3.3.1 - the CSV files show a control character as its placehol
         $bytes = [IO.File]::ReadAllBytes($path)
         @($bytes | Where-Object { $_ -eq 27 -or $_ -eq 7 }).Count | Should -Be 0
         @([IO.File]::ReadAllLines($path))[1] | Should -BeExactly "`"a<0x1B>[31mRED`";`"'=cmd`";`"tab`there`";`"`""
+    }
+}
+
+Describe 'Release 3.3.1 - a batch ID that PowerShell would read as a number is quoted in the printed commands, and every printed command gives back the exact ID (entry function, production Common module)' -Tag 'Release331' {
+    BeforeAll {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        function global:Get-G331EntryFunctionText([string]$Name) {
+            $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $global:PraGate.Source 'Invoke-PraRemoteMailbox.ps1'), [ref]$null, [ref]$null)
+            $node = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $Name }, $true)
+            if (-not $node) { throw "Entry function not found: $Name" }
+            $node.Extent.Text
+        }
+        function global:Get-G331BatchElement([string]$Command) {
+            $elements = [Management.Automation.Language.Parser]::ParseInput($Command, [ref]$null, [ref]$null).Find({ param($n) $n -is [Management.Automation.Language.CommandAst] }, $true).CommandElements
+            for ($index = 1; $index -lt ($elements.Count - 1); $index++) {
+                if ($elements[$index] -is [Management.Automation.Language.CommandParameterAst] -and $elements[$index].ParameterName -ceq 'Batch') { return $elements[$index + 1] }
+            }
+        }
+    }
+    AfterAll { Remove-Item -LiteralPath 'Function:\Get-G331EntryFunctionText', 'Function:\Get-G331BatchElement' -ErrorAction SilentlyContinue }
+    It 'ConvertTo-PraBatchArgument leaves bare only an ID that starts with a letter, and quotes every other value (<Id>)' -ForEach @(
+        @{ Id = '96829e48'; Expected = "'96829e48'" }
+        @{ Id = '00123456'; Expected = "'00123456'" }
+        @{ Id = '1234567d'; Expected = "'1234567d'" }
+        @{ Id = '0b101101'; Expected = "'0b101101'" }
+        @{ Id = '12e4abcd'; Expected = "'12e4abcd'" }
+        @{ Id = 'abcd1234'; Expected = 'abcd1234' }
+        @{ Id = 'ABCD1234'; Expected = 'ABCD1234' }
+        @{ Id = "C:\x y\it's\package.zip"; Expected = "'C:\x y\it''s\package.zip'" }
+        @{ Id = "a$([char]0x2019)b"; Expected = "'a$([char]0x2019)$([char]0x2019)b'" }
+    ) {
+        ConvertTo-PraBatchArgument $Id | Should -BeExactly $Expected
+    }
+    It 'the command line of the entry script gives back the exact batch ID as a string, for every action and form (<Id>)' -ForEach @(
+        @{ Id = '96829e48' }, @{ Id = '00123456' }, @{ Id = '1234567d' }, @{ Id = '0b101101' }, @{ Id = '12e4abcd' }, @{ Id = 'abcd1234' }, @{ Id = 'ABCD1234' }
+    ) {
+        . ([scriptblock]::Create((Get-G331EntryFunctionText 'ConvertTo-PraLiteral')))
+        . ([scriptblock]::Create((Get-G331EntryFunctionText 'Get-PraCommandLine')))
+        $script:ConfigPathBound = $false
+        $commands = @(
+            (Get-PraCommandLine -ActionName 'Convert' -PhaseName 'Cloud' -BatchId $Id)
+            (Get-PraCommandLine -ActionName 'Convert' -PhaseName 'AD' -ModeName 'Preview' -BatchId $Id)
+            (Get-PraCommandLine -ActionName 'Recover' -BatchId $Id -OtherServer)
+            (Get-PraCommandLine -ActionName 'Check' -ModeName 'Preview' -BatchId $Id)
+            (Get-PraCommandLine -ActionName 'Finalize' -BatchId $Id -OtherServer)
+        )
+        foreach ($command in $commands) {
+            $element = Get-G331BatchElement $command
+            $element | Should -BeOfType ([Management.Automation.Language.StringConstantExpressionAst]) -Because $command
+            $element.Value | Should -BeOfType ([string]) -Because $command
+            $element.Value | Should -BeExactly $Id -Because $command
+        }
+    }
+    It 'the command that PRA.Common writes without the command line of the entry script gives back the exact batch ID as a string (<Id>)' -ForEach @(
+        @{ Id = '96829e48' }, @{ Id = '00123456' }, @{ Id = '1234567d' }, @{ Id = '0b101101' }, @{ Id = '12e4abcd' }, @{ Id = 'abcd1234' }, @{ Id = 'ABCD1234' }
+    ) {
+        $global:PraGate.G331Context = @{ Action = 'Recover'; Phase = 'Cloud'; BatchId = $Id }
+        try { $command = & (Get-Module PRA.Common) { Get-PraRerunCommand $global:PraGate.G331Context } } finally { $global:PraGate.Remove('G331Context') }
+        $element = Get-G331BatchElement $command
+        $element | Should -BeOfType ([Management.Automation.Language.StringConstantExpressionAst]) -Because $command
+        $element.Value | Should -BeOfType ([string]) -Because $command
+        $element.Value | Should -BeExactly $Id -Because $command
     }
 }
