@@ -231,11 +231,16 @@ foreach ($pin in @($pins.powerShell | Where-Object { $_.role -eq 'primary' })) {
         -Purl ('pkg:github/PowerShell/PowerShell@v{0}' -f $pin.version) -Comment 'Runs the tests and builds the package. Not shipped. The checksum is the archive.'))
     $relationships.Add([ordered]@{ spdxElementId = $id; relationshipType = 'BUILD_DEPENDENCY_OF'; relatedSpdxElement = $rootId })
 }
-foreach ($pin in @($pins.modules)) {
+$buildModules = @(@($pins.modules | ForEach-Object { [pscustomobject]@{ Pin = $_; Comment = 'Analysis and test module of the continuous integration. Not shipped. The checksum is the package.' } }))
+if ($pins.PSObject.Properties['testModules']) {
+    $buildModules += @($pins.testModules | ForEach-Object { [pscustomobject]@{ Pin = $_; Comment = 'Module that a test of the continuous integration reads, pinned to one version on purpose. Not shipped. The checksum is the package.' } })
+}
+foreach ($buildModule in $buildModules) {
+    $pin = $buildModule.Pin
     $id = ConvertTo-SpdxId ('Build-' + $pin.name + '-' + $pin.version)
     $packages.Add((New-SpdxPackage -Id $id -Name ([string]$pin.name) -Version ([string]$pin.version) -Supplier 'NOASSERTION' `
         -DownloadLocation ('https://www.powershellgallery.com/api/v2/package/{0}/{1}' -f $pin.name, $pin.version) -Sha256 ([string]$pin.sha256) -Purpose 'LIBRARY' `
-        -Purl ('pkg:nuget/{0}@{1}?repository_url=https://www.powershellgallery.com/api/v2' -f $pin.name, $pin.version) -Comment 'Analysis and test module of the continuous integration. Not shipped. The checksum is the package.'))
+        -Purl ('pkg:nuget/{0}@{1}?repository_url=https://www.powershellgallery.com/api/v2' -f $pin.name, $pin.version) -Comment $buildModule.Comment))
     $relationships.Add([ordered]@{ spdxElementId = $id; relationshipType = 'BUILD_DEPENDENCY_OF'; relatedSpdxElement = $rootId })
 }
 foreach ($pin in $actionPins.Values) {
@@ -276,7 +281,7 @@ if ($signer) { [void]$declaration.AppendLine("Publisher certificate thumbprint: 
 foreach ($item in $required) { [void]$declaration.AppendLine(('| {0} | {1} | {2} |' -f $item.Name, $(if ($item.Version) { $item.Version } else { '-' }), $item.Note)) }
 [void]$declaration.AppendLine().AppendLine('## Used to build and test (not shipped)').AppendLine().AppendLine('| Component | Version | SHA-256 or commit |').AppendLine('| --- | --- | --- |')
 foreach ($pin in @($pins.powerShell | Where-Object { $_.role -eq 'primary' })) { [void]$declaration.AppendLine(('| PowerShell (CI) | {0} | {1} |' -f $pin.version, $pin.sha256.ToLowerInvariant())) }
-foreach ($pin in @($pins.modules)) { [void]$declaration.AppendLine(('| {0} | {1} | {2} |' -f $pin.name, $pin.version, $pin.sha256.ToLowerInvariant())) }
+foreach ($pin in $buildModules.Pin) { [void]$declaration.AppendLine(('| {0} | {1} | {2} |' -f $pin.name, $pin.version, $pin.sha256.ToLowerInvariant())) }
 foreach ($pin in $actionPins.Values) { [void]$declaration.AppendLine(('| {0} (GitHub Actions) | {1} | {2} |' -f $pin.Repository, $pin.Tag, $pin.Sha)) }
 [IO.File]::WriteAllText($declarationPath, ($declaration.ToString() -replace "`r?`n", "`n"), $utf8)
 $sbomPath

@@ -1,9 +1,11 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    CI only. Installs the pinned analysis and test modules from the PowerShell Gallery packages, after checking their hashes.
+    CI only. Installs the pinned analysis and test modules and the pinned modules that the tests read from the PowerShell Gallery packages, after checking their hashes.
 .DESCRIPTION
-    .github\ci-pins.json holds, for each module, the version and the hash of its .nupkg together. The package of that exact version is downloaded,
+    .github\ci-pins.json holds, for each module of its "modules" list (the analysis and test tools) and of its "testModules" list (modules that a test reads
+    and that are pinned to one deliberate version), the version and the hash of its .nupkg together. Both lists are installed the same way.
+    The package of that exact version is downloaded,
     its SHA-256 (and its SHA-512 as published by the Gallery) must equal the pins, and only then is it extracted under <Destination>\<Name>\<Version>.
     A package that does not match is deleted and stops the step. The folder is put on PSModulePath of the next steps through GITHUB_ENV.
 .PARAMETER Destination
@@ -43,7 +45,9 @@ $destinationFull = [IO.Path]::GetFullPath($Destination)
 $download = Join-Path ([IO.Path]::GetTempPath()) ('ci-modules-' + [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($download)
 try {
-    foreach ($pin in @($pins.modules)) {
+    $wanted = @($pins.modules)
+    if ($pins.PSObject.Properties['testModules']) { $wanted += @($pins.testModules) }
+    foreach ($pin in $wanted) {
         if ([string]$pin.name -notmatch '\A[A-Za-z][A-Za-z0-9.]*\z' -or [string]$pin.version -notmatch '\A\d+\.\d+\.\d+\z') { throw 'A module pin has an invalid name or version.' }
         if ([string]$pin.sha256 -notmatch '\A[0-9A-Fa-f]{64}\z' -or [string]$pin.sha512Base64 -notmatch '\A[A-Za-z0-9+/]{86}==\z') { throw "The hash pins of $($pin.name) are not valid." }
         $file = ('{0}.{1}.nupkg' -f $pin.name, $pin.version)

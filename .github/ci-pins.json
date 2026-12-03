@@ -38,5 +38,17 @@
       "source": "https://www.powershellgallery.com/packages/PSScriptAnalyzer/1.25.0",
       "hashSource": "https://www.powershellgallery.com/api/v2/Packages(Id='PSScriptAnalyzer',Version='1.25.0')"
     }
+  ],
+  "testModules": [
+    {
+      "name": "Microsoft.Graph.Authentication",
+      "version": "2.41.1",
+      "purpose": "The unsigned loader of this exact version is the file that a test checks against its pinned SHA-256. The pin does not follow the latest release.",
+      "sha256": "B6FCB400D5F204F06301F8809C2DCD364E184D7A335673BF1272B1A793CFB8C7",
+      "sha512Base64": "PRqfFJFYmOiOPc5nEsveiq2HjOkN1D7EsV3dCgHETOCXJv0ElDRattK+9k33CLPDYCE2zEcKCocA354dvxypCA==",
+      "size": 7668372,
+      "source": "https://www.powershellgallery.com/packages/Microsoft.Graph.Authentication/2.41.1",
+      "hashSource": "https://www.powershellgallery.com/api/v2/Packages(Id='Microsoft.Graph.Authentication',Version='2.41.1')"
+    }
   ]
 }

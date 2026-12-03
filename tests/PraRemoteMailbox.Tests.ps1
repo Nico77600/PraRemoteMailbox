@@ -23386,7 +23386,10 @@ Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption,
     It 'accepts the real unsigned loader of the pinned version, and refuses the same file under a version that has no pin, with its SHA-256 in the answer (real Microsoft.Graph.Authentication 2.41.1 when it is installed)' {
         $real = Get-Module -ListAvailable -Name 'Microsoft.Graph.Authentication' -SkipEditionCheck | Where-Object { [string]$_.Version -eq '2.41.1' } | Select-Object -First 1
         $source = if ($real) { Join-Path $real.ModuleBase 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll' } else { '' }
-        if (-not $source -or -not (Test-Path -LiteralPath $source) -or (Get-FileHash -LiteralPath $source).Hash -cne '0A76238CDB6A063C6005ED3E0C608031ADE9D609DC6527D056E5540C4057888E') { Set-ItResult -Skipped -Because 'the pinned Microsoft.Graph.Authentication 2.41.1 is not installed on this computer'; return }
+        if (-not $source -or -not (Test-Path -LiteralPath $source) -or (Get-FileHash -LiteralPath $source).Hash -cne '0A76238CDB6A063C6005ED3E0C608031ADE9D609DC6527D056E5540C4057888E') {
+            if ($env:GITHUB_ACTIONS -eq 'true') { throw 'The pinned Microsoft.Graph.Authentication 2.41.1 is not installed, or its loader is not the pinned file. The CI installs it from the testModules list of .github\ci-pins.json; a gate test is never skipped.' }
+            Set-ItResult -Skipped -Because 'the pinned Microsoft.Graph.Authentication 2.41.1 is not installed on this computer'; return
+        }
         $base = Join-Path $global:PraGate.G331bTree ('real-loader-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
         $null = New-Item -ItemType Directory -Path (Join-Path $base 'Dependencies\Core') -Force
         Copy-Item -LiteralPath $source -Destination (Join-Path $base 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll')

@@ -212,8 +212,9 @@ Describe 'Release 3.3.0 - Pester and PSScriptAnalyzer are pinned with the hashes
             [IO.Compression.ZipFile]::CreateFromDirectory($stage, $nupkg)
             $nupkg
         }
-        function script:Write-ModulePin([string]$Folder, [string]$Name, [string]$Version, [string]$Sha256, [string]$Sha512) {
-            $pins = [ordered]@{ schema = 1; powerShell = @(); modules = @([ordered]@{ name = $Name; version = $Version; sha256 = $Sha256; sha512Base64 = $Sha512; size = 1; source = 'x'; hashSource = 'x' }) }
+        function script:Write-ModulePin([string]$Folder, [string]$Name, [string]$Version, [string]$Sha256, [string]$Sha512, [string]$List = 'modules') {
+            $pins = [ordered]@{ schema = 1; powerShell = @(); modules = @() }
+            $pins[$List] = @([ordered]@{ name = $Name; version = $Version; sha256 = $Sha256; sha512Base64 = $Sha512; size = 1; source = 'x'; hashSource = 'x' })
             $path = Join-Path $Folder 'pins.json'
             [IO.File]::WriteAllText($path, ($pins | ConvertTo-Json -Depth 5), $script:Utf8)
             $path
@@ -231,6 +232,78 @@ Describe 'Release 3.3.0 - Pester and PSScriptAnalyzer are pinned with the hashes
             $module.source | Should -BeExactly ('https://www.powershellgallery.com/packages/{0}/{1}' -f $module.name, $module.version)
             ([int64]$module.size) | Should -BeGreaterThan 100000
         }
+    }
+    It 'pins the module that a test reads in its own list, with the same fields and hashes, at the one version whose loader the test checks, and not among the analysis and test tools' {
+        $pins = Get-PinData
+        $testModules = @($pins.testModules)
+        $testModules.Count | Should -Be 1
+        $testModules[0].name | Should -BeExactly 'Microsoft.Graph.Authentication'
+        $testModules[0].version | Should -BeExactly '2.41.1'
+        foreach ($module in $testModules) {
+            $module.version | Should -Match '\A\d+\.\d+\.\d+\z'
+            $module.sha256 | Should -Match '\A[0-9A-F]{64}\z'
+            $module.sha512Base64 | Should -Match '\A[A-Za-z0-9+/]{86}==\z'
+            $module.source | Should -BeExactly ('https://www.powershellgallery.com/packages/{0}/{1}' -f $module.name, $module.version)
+            $module.hashSource | Should -BeExactly ("https://www.powershellgallery.com/api/v2/Packages(Id='{0}',Version='{1}')" -f $module.name, $module.version)
+            ([int64]$module.size) | Should -BeGreaterThan 100000
+            [string]$module.purpose | Should -Not -BeNullOrEmpty
+        }
+        foreach ($module in @($pins.modules)) { @($testModules.name) | Should -Not -Contain $module.name }
+        $test = Read-RepoText 'tests\PraRemoteMailbox.Tests.ps1'
+        $test | Should -Match ([regex]::Escape("[string]`$_.Version -eq '" + $testModules[0].version + "'"))
+    }
+    It 'makes the test of the real unsigned loader fail, not skip, when the pinned module is missing on GitHub Actions, and skip elsewhere' {
+        $text = Read-RepoText 'tests\PraRemoteMailbox.Tests.ps1'
+        $start = $text.IndexOf("It 'accepts the real unsigned loader of the pinned version")
+        $start | Should -BeGreaterThan 0
+        $block = $text.Substring($start, $text.IndexOf("It 'picks the highest Graph version", $start) - $start)
+        $block | Should -Match "(?s)if \(\`$env:GITHUB_ACTIONS -eq 'true'\) \{ throw .*?\}\s*Set-ItResult -Skipped"
+        $block | Should -Not -Match '[\x00-\x08\x0B\x0C\x0E-\x1F]'
+        $block.Substring(0, $block.IndexOf("`n")) | Should -Not -Match '[\x00-\x1F]'
+    }
+    It 'installs a test module the same way as an analysis module, from its own list, with the same hash checks and nothing extracted for a package that differs' -ForEach @(
+        @{ Case = 'matching'; Exit = 0 }
+        @{ Case = 'SHA-256'; Exit = 1 }
+        @{ Case = 'SHA-512'; Exit = 1 }
+    ) {
+        $folder = New-Folder 'testmod'
+        $nupkg = New-ModulePackage $folder 'Microsoft.Graph.Authentication' '2.41.1' '2.41.1'
+        $sha256 = (Get-Sha256Hex $nupkg).ToLowerInvariant(); $sha512 = Get-Sha512Base64 $nupkg
+        if ($Case -eq 'SHA-256') { $sha256 = '0' * 64 }
+        if ($Case -eq 'SHA-512') { $sha512 = ('A' * 86) + '==' }
+        $pins = Write-ModulePin $folder 'Microsoft.Graph.Authentication' '2.41.1' $sha256 $sha512 'testModules'
+        $destination = Join-Path $folder 'modules'
+        $run = Invoke-ChildScript -Script (Join-Path $script:Scripts 'Initialize-CIModules.ps1') -Argument @('-Destination', $destination, '-PinsPath', $pins, '-PackageDirectory', (Join-Path $folder 'packages')) -Environment @{ GITHUB_ENV = (Join-Path $folder 'env.txt') }
+        $target = Join-Path $destination 'Microsoft.Graph.Authentication\2.41.1'
+        if ($Exit -eq 0) {
+            $run.ExitCode | Should -Be 0 -Because $run.Output
+            Test-Path -LiteralPath (Join-Path $target 'Microsoft.Graph.Authentication.psd1') | Should -BeTrue
+            foreach ($left in '_rels', 'package', '[Content_Types].xml', 'Microsoft.Graph.Authentication.nuspec') { Test-Path -LiteralPath (Join-Path $target $left) | Should -BeFalse -Because $left }
+            [IO.File]::ReadAllText((Join-Path $folder 'env.txt')) | Should -Match ('CI_MODULE_PATH=' + [regex]::Escape($destination))
+        }
+        else {
+            $run.ExitCode | Should -Not -Be 0
+            $run.Output | Should -Match ('does not match its pinned ' + $Case)
+            Test-Path -LiteralPath (Join-Path $destination 'Microsoft.Graph.Authentication') | Should -BeFalse
+            Test-Path -LiteralPath (Join-Path $folder 'env.txt') | Should -BeFalse
+        }
+    }
+    It 'installs the analysis modules and the test modules in one run, and a pin file without a test list still installs the analysis modules' {
+        $folder = New-Folder 'both'
+        $first = New-ModulePackage $folder 'Pester' '6.1.0' '6.1.0'
+        $second = New-ModulePackage $folder 'Microsoft.Graph.Authentication' '2.41.1' '2.41.1'
+        $entry = { param($Name, $Version, $Nupkg) [ordered]@{ name = $Name; version = $Version; sha256 = (Get-Sha256Hex $Nupkg).ToLowerInvariant(); sha512Base64 = (Get-Sha512Base64 $Nupkg); size = 1; source = 'x'; hashSource = 'x' } }
+        $pinFile = Join-Path $folder 'both.json'
+        [IO.File]::WriteAllText($pinFile, ([ordered]@{ schema = 1; powerShell = @(); modules = @(& $entry 'Pester' '6.1.0' $first); testModules = @(& $entry 'Microsoft.Graph.Authentication' '2.41.1' $second) } | ConvertTo-Json -Depth 5), $script:Utf8)
+        $destination = Join-Path $folder 'modules'
+        $run = Invoke-ChildScript -Script (Join-Path $script:Scripts 'Initialize-CIModules.ps1') -Argument @('-Destination', $destination, '-PinsPath', $pinFile, '-PackageDirectory', (Join-Path $folder 'packages')) -Environment @{ GITHUB_ENV = (Join-Path $folder 'env.txt') }
+        $run.ExitCode | Should -Be 0 -Because $run.Output
+        Test-Path -LiteralPath (Join-Path $destination 'Pester\6.1.0\Pester.psd1') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $destination 'Microsoft.Graph.Authentication\2.41.1\Microsoft.Graph.Authentication.psd1') | Should -BeTrue
+        $withoutList = Write-ModulePin $folder 'Pester' '6.1.0' (Get-Sha256Hex $first) (Get-Sha512Base64 $first)
+        $alone = Invoke-ChildScript -Script (Join-Path $script:Scripts 'Initialize-CIModules.ps1') -Argument @('-Destination', (Join-Path $folder 'modules2'), '-PinsPath', $withoutList, '-PackageDirectory', (Join-Path $folder 'packages')) -Environment @{ GITHUB_ENV = (Join-Path $folder 'env2.txt') }
+        $alone.ExitCode | Should -Be 0 -Because $alone.Output
+        Test-Path -LiteralPath (Join-Path $folder 'modules2\Microsoft.Graph.Authentication') | Should -BeFalse
     }
     It 'installs a package that matches both hashes, with the version of its manifest, without the packaging files' {
         $folder = New-Folder 'mod'
@@ -573,10 +646,17 @@ Describe 'Release 3.3.0 - the bill of materials and the dependency declaration o
         (@($document.packages | Where-Object name -eq 'PowerShell')[0].comment) | Should -Match ('at least version ' + [regex]::Escape($declared.PowerShell))
         $build = @($document.relationships | Where-Object relationshipType -eq 'BUILD_DEPENDENCY_OF')
         $pins = Get-PinData
-        $build.Count | Should -Be (1 + @($pins.modules).Count + @(Get-WatchWorkflowPin $script:Repo | ForEach-Object { '{0}@{1}' -f $_.Repository, $_.Tag } | Sort-Object -Unique).Count)
+        $build.Count | Should -Be (1 + @($pins.modules).Count + @($pins.testModules).Count + @(Get-WatchWorkflowPin $script:Repo | ForEach-Object { '{0}@{1}' -f $_.Repository, $_.Tag } | Sort-Object -Unique).Count)
         $pester = @($document.packages | Where-Object { $_.name -eq 'Pester' })[0]
         $pester.checksums[0].checksumValue | Should -BeExactly (@($pins.modules | Where-Object name -eq 'Pester')[0].sha256.ToLowerInvariant())
+        $graphBuild = @($document.packages | Where-Object { $_.SPDXID -eq 'SPDXRef-Build-Microsoft.Graph.Authentication-2.41.1' })
+        $graphBuild.Count | Should -Be 1
+        $graphBuild[0].versionInfo | Should -BeExactly @($pins.testModules)[0].version
+        $graphBuild[0].checksums[0].checksumValue | Should -BeExactly @($pins.testModules)[0].sha256.ToLowerInvariant()
+        $graphBuild[0].comment | Should -Match 'pinned to one version on purpose'
+        @($document.relationships | Where-Object { $_.relationshipType -eq 'BUILD_DEPENDENCY_OF' -and $_.spdxElementId -eq $graphBuild[0].SPDXID }).Count | Should -Be 1
         $declaration = [IO.File]::ReadAllText($script:DeclarationFile)
+        $declaration | Should -Match ([regex]::Escape('| Microsoft.Graph.Authentication | 2.41.1 | ' + @($pins.testModules)[0].sha256.ToLowerInvariant() + ' |'))
         $declaration | Should -Match 'ships no third-party code and no third-party binary'
         $declaration | Should -Match ([regex]::Escape('| ExchangeOnlineManagement | ' + $declared.ExchangeOnlineManagement + ' |'))
         $declaration | Should -Match 'actions/checkout \(GitHub Actions\) \| v7\.0\.1 \| 3d3c42e5aac5ba805825da76410c181273ba90b1'
