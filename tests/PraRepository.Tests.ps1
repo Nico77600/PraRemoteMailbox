@@ -250,16 +250,17 @@ Describe 'Release 3.3.0 - Pester and PSScriptAnalyzer are pinned with the hashes
         }
         foreach ($module in @($pins.modules)) { @($testModules.name) | Should -Not -Contain $module.name }
         $test = Read-RepoText 'tests\PraRemoteMailbox.Tests.ps1'
-        $test | Should -Match ([regex]::Escape("[string]`$_.Version -eq '" + $testModules[0].version + "'"))
+        $test.Contains("'Microsoft.Graph.Authentication\" + $testModules[0].version + "\Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll'") | Should -BeTrue -Because 'the real loader test reads the loader of the pinned version'
+        $test.Contains('$env:CI_MODULE_PATH') | Should -BeTrue -Because 'the real loader test also looks in the module folder of the CI'
     }
     It 'makes the test of the real unsigned loader fail, not skip, when the pinned module is missing on GitHub Actions, and skip elsewhere' {
         $text = Read-RepoText 'tests\PraRemoteMailbox.Tests.ps1'
         $start = $text.IndexOf("It 'accepts the real unsigned loader of the pinned version")
         $start | Should -BeGreaterThan 0
         $block = $text.Substring($start, $text.IndexOf("It 'picks the highest Graph version", $start) - $start)
-        $block | Should -Match "(?s)if \(\`$env:GITHUB_ACTIONS -eq 'true'\) \{ throw .*?\}\s*Set-ItResult -Skipped"
-        $block | Should -Not -Match '[\x00-\x08\x0B\x0C\x0E-\x1F]'
-        $block.Substring(0, $block.IndexOf("`n")) | Should -Not -Match '[\x00-\x1F]'
+        ($block -match "(?s)if \(\`$env:GITHUB_ACTIONS -eq 'true'\) \{ throw .*?\}\s*Set-ItResult -Skipped") | Should -BeTrue -Because 'the test throws on GitHub Actions and skips elsewhere'
+        ($block -match '[\x00-\x08\x0B\x0C\x0E-\x1F]') | Should -BeFalse -Because 'the test holds no control character'
+        ($block.Substring(0, $block.IndexOf("`n")) -match '[\x00-\x1F]') | Should -BeFalse -Because 'the title holds no control character'
     }
     It 'installs a test module the same way as an analysis module, from its own list, with the same hash checks and nothing extracted for a package that differs' -ForEach @(
         @{ Case = 'matching'; Exit = 0 }
