@@ -26,7 +26,7 @@
 
 .NOTES
     Author  : Nicolas Fabert
-    Version : 3.3.0
+    Version : 3.3.1
 #>
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -753,6 +753,25 @@ function Invoke-PraRead {
     }
 }
 
+function Read-PraDomainIdentity {
+    <#
+    .SYNOPSIS
+        The SID and the DNS name of the domain of this run (Context.DomainSid, Context.DomainDnsRoot), read from the domain controller. They are recorded in what this run writes and compared with what a transfer package records.
+    .DESCRIPTION
+        A read only, best effort: a domain that cannot be read leaves both empty, with one Detail line in the log, and the run goes on.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context, [string]$Server = '')
+    $Context.DomainSid = ''; $Context.DomainDnsRoot = ''
+    try {
+        $arguments = @{ ErrorAction = 'Stop' }
+        if ($Server) { $arguments['Server'] = $Server }
+        $domainInfo = ActiveDirectory\Get-ADDomain @arguments
+        $Context.DomainSid = [string](Get-PraValue $domainInfo 'DomainSID' ''); $Context.DomainDnsRoot = [string](Get-PraValue $domainInfo 'DNSRoot' '')
+    }
+    catch { Write-PraLog -Context $Context -Level Detail -Message ('The SID and the DNS name of the domain could not be read: ' + $_.Exception.Message) }
+}
+
 function Initialize-PraDirectory {
     <#
     .SYNOPSIS
@@ -784,13 +803,7 @@ function Initialize-PraDirectory {
     $root = @(Invoke-PraRead $Context 'Get-ADRootDSE' $server { ActiveDirectory\Get-ADRootDSE -Server $server -ErrorAction Stop })
     if ($root.Count -ne 1 -or -not (Get-PraValue $root[0] 'defaultNamingContext' '')) { throw 'AD domain partition not found.' }
     $Context.NamingContext = [string]$root[0].defaultNamingContext
-    # The SID and the DNS name of the domain are recorded in what this run writes; a domain that cannot be read leaves them out (a read-only best effort).
-    $Context.DomainSid = ''; $Context.DomainDnsRoot = ''
-    try {
-        $domainInfo = ActiveDirectory\Get-ADDomain -Server $server -ErrorAction Stop
-        $Context.DomainSid = [string](Get-PraValue $domainInfo 'DomainSID' ''); $Context.DomainDnsRoot = [string](Get-PraValue $domainInfo 'DNSRoot' '')
-    }
-    catch { Write-PraLog -Context $Context -Level Detail -Message ('The SID and the DNS name of the domain could not be read: ' + $_.Exception.Message) }
+    Read-PraDomainIdentity -Context $Context -Server $server
     Write-PraItem -Context $Context -Status Ok -Icon Directory -Text ("{0} {1} {2} {1} account {3}" -f $server, [char]0x00B7, $Context.NamingContext, [Security.Principal.WindowsIdentity]::GetCurrent().Name)
     if ($ValidateScope -and $Context.Config.Scope.SearchBase) {
         $base = [string]$Context.Config.Scope.SearchBase
@@ -1145,7 +1158,7 @@ function Get-PraJournalTouchedObject {
     if ($skipped -and $null -ne $Context) {
         $batchId = [regex]::Match((Split-Path $Path -Leaf), '^Journal-(?<id>[0-9a-fA-F]{8})[0-9a-fA-F]{24}\.jsonl\z').Groups['id'].Value
         $hook = Get-PraValue $Context 'CommandLineFor' $null
-        $command = if ($hook -is [scriptblock] -and $batchId) { ([string](& $hook 'Recover' '' $batchId)) -replace ' -Mode Apply', '' } else { '.\Invoke-PraRemoteMailbox.ps1 -Action Recover -Batch ' + $(if ($batchId) { $batchId } else { '<batch>' }) }
+        $command = if ($hook -is [scriptblock] -and $batchId) { ([string](& $hook 'Recover' '' $batchId)) -replace ' -Mode Apply', '' } else { '.\Invoke-PraRemoteMailbox.ps1 -Action Recover -Batch ' + $(if ($batchId) { ConvertTo-PraBatchArgument $batchId } else { '<batch>' }) }
         Write-PraItem -Context $Context -Status Warn -Text ('{0} line(s) of the journal {1} cannot be read and were skipped: an object that only they name is not listed as written. If an object may have been converted by this batch, roll it back on its own with its Preview first: {2} -Identity <sAMAccountName>, then the same command with -Mode Apply. Or restore it by hand from the backup file of the batch.' -f $skipped, (Split-Path $Path -Leaf), $command)
     }
     return , $set
@@ -1284,7 +1297,7 @@ function Get-PraContinueStep {
     }
     $lines = @($(if ($ids.Count -gt 1) { 'To continue these batches ({0}), run one command per batch:' -f $what } else { 'To continue that batch ({0}), run:' -f $what }))
     foreach ($id in $ids) {
-        $lines += $(if ($hook -is [scriptblock]) { [string](& $hook 'Convert' 'AD' $id) } else { '.\Invoke-PraRemoteMailbox.ps1 -Action Convert -Phase AD -Mode Apply -Batch ' + $id })
+        $lines += $(if ($hook -is [scriptblock]) { [string](& $hook 'Convert' 'AD' $id) } else { '.\Invoke-PraRemoteMailbox.ps1 -Action Convert -Phase AD -Mode Apply -Batch ' + (ConvertTo-PraBatchArgument $id) })
     }
     return $lines
 }
@@ -1697,6 +1710,12 @@ function Write-PraAdDelta {
             Write-PraLog -Context $Context -Level Warning -Message ('{0}: {1} permission entr{2} ignored, account unknown in AD (deleted, or from another domain) or not a user or a group: {3}' -f
                 $record.SamAccountName, $ignoredEntries.Count, $(if ($ignoredEntries.Count -gt 1) { 'ies' } else { 'y' }), ($ignoredEntries -join '; '))
         }
+        $inheritedTable = Get-PraValue $Context '_PraInheritedSendAs' @{}
+        $inheritedFailed = Get-PraValue $Context '_PraInheritedSendAsUnresolved' @{}
+        $inheritedKey = [string]$record.ObjectGuid
+        if (($inheritedTable.ContainsKey($inheritedKey) -or $inheritedFailed.ContainsKey($inheritedKey)) -and (Test-PraOrdinalIgnoreCaseEqual $Stage 'Planned')) {
+            Write-PraLog -Context $Context -Level Warning -Message (Get-PraInheritedSendAsWarning -Name ([string]$record.SamAccountName) -Count $(if ($inheritedTable.ContainsKey($inheritedKey)) { @($inheritedTable[$inheritedKey]).Count } else { 0 }) -Unresolved $(if ($inheritedFailed.ContainsKey($inheritedKey)) { [int]$inheritedFailed[$inheritedKey] } else { 0 }))
+        }
         $deniedTable = Get-PraValue $Context '_PraDeniedTrustees' @{}
         $denied = if ($deniedTable.ContainsKey([string]$record.ObjectGuid)) { $deniedTable[[string]$record.ObjectGuid] } else { $null }
         if ($null -ne $denied -and (Test-PraOrdinalIgnoreCaseEqual $Stage 'Planned')) {
@@ -1710,6 +1729,17 @@ function Write-PraAdDelta {
                 $(if ($grantedList.Count) { ' Denied here and granted anyway (directly or through a group): {0}. They get access in Exchange Online: remove it there after the conversion if they must stay denied.' -f ($grantedList -join ', ') } else { '' }))
         }
     }
+}
+
+function Get-PraInheritedSendAsWarning {
+    <# The one warning about the SendAs holders of a shared mailbox that come only from an inherited entry of its security descriptor: how many they are, why they are not reproduced, and where the list is. #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][int]$Count, [int]$Unresolved = 0)
+    $tail = if ($Unresolved -gt 0) { ' {0} inherited entr{1} could not be resolved: the holders behind {2} are not counted.' -f $Unresolved, $(if ($Unresolved -gt 1) { 'ies' } else { 'y' }), $(if ($Unresolved -gt 1) { 'them' } else { 'it' }) } else { '' }
+    if ($Count -eq 0) { return ('{0}: {1} inherited SendAs entr{2} could not be resolved, so the SendAs holders that come only from inheritance on premises are not known; they are not reproduced in Exchange Online (only the entries of the object itself are). Grant SendAs in Exchange Online after the conversion to the ones that must keep it.' -f $Name, $Unresolved, $(if ($Unresolved -gt 1) { 'ies' } else { 'y' })) }
+    return (('{0}: {1} SendAs holder{2} come{3} only from inheritance on premises and {4} not reproduced in Exchange Online (only the entries of the object itself are). The list is in the log, on the line PERMISSIONS INHERITED SENDAS of this object. Grant SendAs in Exchange Online after the conversion to the ones that must keep it.' -f
+        $Name, $Count, $(if ($Count -gt 1) { 's' } else { '' }), $(if ($Count -gt 1) { '' } else { 's' }), $(if ($Count -gt 1) { 'are' } else { 'is' })) + $tail)
 }
 
 function Get-PraRoutingAddress {
@@ -2069,6 +2099,14 @@ function Get-PraSharedPermission {
     $deniedFull = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase); $deniedSend = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     if (-not $Context.ContainsKey('_PraDeniedTrustees')) { $Context['_PraDeniedTrustees'] = @{} }
     [void]$Context['_PraDeniedTrustees'].Remove(([guid]$User.ObjectGUID).ToString())
+    # SendAs holders that the security descriptor grants only through an inherited entry: they are not reproduced (only explicit entries are), and the plan says how many they are.
+    $inheritedSend = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $inheritedUnknown = New-Object 'Collections.Generic.List[string]'
+    $inheritedFailed = 0
+    if (-not $Context.ContainsKey('_PraInheritedSendAs')) { $Context['_PraInheritedSendAs'] = @{} }
+    if (-not $Context.ContainsKey('_PraInheritedSendAsUnresolved')) { $Context['_PraInheritedSendAsUnresolved'] = @{} }
+    [void]$Context['_PraInheritedSendAs'].Remove(([guid]$User.ObjectGUID).ToString())
+    [void]$Context['_PraInheritedSendAsUnresolved'].Remove(([guid]$User.ObjectGUID).ToString())
     $noteDenied = {
         param([string]$Right, $Ace, $Upns)
         $who = Get-PraDeniedTrustee -Context $Context -Reference $Ace.IdentityReference
@@ -2098,6 +2136,15 @@ function Get-PraSharedPermission {
                 elseif ((Test-PraOrdinalIgnoreCaseEqual $ace.AccessControlType 'Deny') -and (& $hasExtendedRight $ace.ActiveDirectoryRights) -and
                     (Test-PraOrdinalIn ([string]$ace.ObjectType) @('ab721a54-1e2f-11d0-9819-00aa0040529b', '00000000-0000-0000-0000-000000000000') -IgnoreCase)) {
                     & $noteDenied 'SendAs' $ace $deniedSend
+                }
+                elseif ((Test-PraOrdinalIgnoreCaseEqual $ace.AccessControlType 'Allow') -and $ace.IsInherited -and
+                    (& $hasExtendedRight $ace.ActiveDirectoryRights) -and (Test-PraOrdinalIgnoreCaseEqual ([string]$ace.ObjectType) 'ab721a54-1e2f-11d0-9819-00aa0040529b')) {
+                    # The inherited entries only feed a warning: a failure here never stops the capture.
+                    try { foreach ($upn in @(Resolve-PraAclTrustee -Context $Context -Reference $ace.IdentityReference -Unknown $inheritedUnknown)) { [void]$inheritedSend.Add($upn) } }
+                    catch {
+                        $inheritedFailed++
+                        Write-PraLog -Context $Context -Message ('PERMISSIONS INHERITED SENDAS UNRESOLVED | {0} | {1} | {2}' -f $User.SamAccountName, [string]$ace.IdentityReference, $_.Exception.Message) -Level Detail
+                    }
                 }
             }
             if ($null -eq $User.PSObject.Properties['msExchMailboxSecurityDescriptor']) { throw 'msExchMailboxSecurityDescriptor not read.' }
@@ -2174,6 +2221,12 @@ function Get-PraSharedPermission {
     Write-PraMemoryStage -Context $Context -Stage 'PERMISSIONS CAPTURED' -Identity ([string]$User.ObjectGUID) -Detail ("FullAccess=$($full.Count) SendAs=$($send.Count) SendOnBehalf=$($behalf.Count)")
     $ignored = @(@($unknownFullAccess | ForEach-Object { "FullAccess $_" }) + @($unknownSendAs | ForEach-Object { "SendAs $_" }) + @($unknownBehalf | ForEach-Object { "SendOnBehalf $_" }))
     if ($ignored.Count) { $Context['_PraIgnoredTrustees'][([guid]$User.ObjectGUID).ToString()] = [string[]]$ignored }
+    $inheritedOnly = @($inheritedSend | Where-Object { -not $send.Contains($_) } | Get-PraOrdinalSorted -IgnoreCase)
+    if ($inheritedFailed) { $Context['_PraInheritedSendAsUnresolved'][([guid]$User.ObjectGUID).ToString()] = [int]$inheritedFailed }
+    if ($inheritedOnly.Count) {
+        $Context['_PraInheritedSendAs'][([guid]$User.ObjectGUID).ToString()] = [string[]]$inheritedOnly
+        Write-PraLog -Context $Context -Message ('PERMISSIONS INHERITED SENDAS | {0} | ({1}) | {2}' -f $User.SamAccountName, $inheritedOnly.Count, ($inheritedOnly -join ', ')) -Level Detail
+    }
     if ($deniedEntries.Count) {
         $granted = @(@($deniedFull | Where-Object { $full.Contains($_) } | ForEach-Object { "FullAccess $_" }) + @($deniedSend | Where-Object { $send.Contains($_) } | ForEach-Object { "SendAs $_" }))
         $Context['_PraDeniedTrustees'][([guid]$User.ObjectGUID).ToString()] = @{ Entries = [string[]]$deniedEntries.ToArray(); Granted = [string[]]$granted }
@@ -2545,6 +2598,13 @@ function New-PraPlan {
     $ignoredEntries = if ($ignoredTable.ContainsKey($record.ObjectGuid)) { $ignoredTable[$record.ObjectGuid] } else { @() }
     $ignoredEntries = @($ignoredEntries | Where-Object { $_ })
     if ($shared -and (Test-PraOrdinalIgnoreCaseEqual $Operation 'Convert') -and $ignoredEntries.Count) { $row.Warnings = 'Permission entries ignored (account unknown in AD, or not a user or a group): ' + ($ignoredEntries -join '; ') }
+    $inheritedTable = if ($Context.ContainsKey('_PraInheritedSendAs')) { $Context['_PraInheritedSendAs'] } else { @{} }
+    $inheritedFailedTable = if ($Context.ContainsKey('_PraInheritedSendAsUnresolved')) { $Context['_PraInheritedSendAsUnresolved'] } else { @{} }
+    if ($shared -and (Test-PraOrdinalIgnoreCaseEqual $Operation 'Convert') -and ($inheritedTable.ContainsKey($record.ObjectGuid) -or $inheritedFailedTable.ContainsKey($record.ObjectGuid))) {
+        $inheritedCount = if ($inheritedTable.ContainsKey($record.ObjectGuid)) { @($inheritedTable[$record.ObjectGuid]).Count } else { 0 }
+        $inheritedLost = if ($inheritedFailedTable.ContainsKey($record.ObjectGuid)) { [int]$inheritedFailedTable[$record.ObjectGuid] } else { 0 }
+        $row.Warnings = (([string]$row.Warnings) + '; SendAs holders that come only from inheritance, not reproduced: ' + $inheritedCount + $(if ($inheritedLost) { ', ' + $inheritedLost + ' inherited entr' + $(if ($inheritedLost -gt 1) { 'ies' } else { 'y' }) + ' not resolved' } else { '' }) + ' (the list is in the log)').Trim(' ', ';')
+    }
     $deniedTable = if ($Context.ContainsKey('_PraDeniedTrustees')) { $Context['_PraDeniedTrustees'] } else { @{} }
     if ($shared -and (Test-PraOrdinalIgnoreCaseEqual $Operation 'Convert') -and $deniedTable.ContainsKey($record.ObjectGuid)) {
         $deniedEntry = $deniedTable[$record.ObjectGuid]
@@ -3680,14 +3740,14 @@ function Invoke-PraSync {
 #endregion
 
 Export-ModuleMember -Function Test-PraBatchOrigin, Get-PraBatchServerFinding, Test-PraServerInDomain, ConvertTo-PraLdapValue, Get-PraHash, Write-PraImmutableFile, New-PraPrivateDirectory, Write-PraJournal,
-    Initialize-PraDirectory, Get-PraUser, Resolve-PraGroup, Get-PraGroupMember, Get-PraExpectedX500, Get-PraTarget, Find-PraRecoverOfBatch, Get-PraJournalTouchedObject, Assert-PraJournalChain, New-PraRow, New-PraPlan, Import-PraBackup, Invoke-PraAdPreview, Invoke-PraAdBatch,
+    Initialize-PraDirectory, Read-PraDomainIdentity, Get-PraUser, Resolve-PraGroup, Get-PraGroupMember, Get-PraExpectedX500, Get-PraTarget, Find-PraRecoverOfBatch, Get-PraJournalTouchedObject, Assert-PraJournalChain, New-PraRow, New-PraPlan, Import-PraBackup, Invoke-PraAdPreview, Invoke-PraAdBatch,
     Import-PraProof, Invoke-PraSync, Test-PraSyncServer, Start-PraSyncProbe, Invoke-PraAdReplication, Assert-PraReceipt, Assert-PraCloudProofObject, Test-PraStateEqual, Assert-PraFollowupState, Initialize-PraPermissionCache, Test-PraPlanChange
 
 # SIG # Begin signature block
 # MIImKQYJKoZIhvcNAQcCoIImGjCCJhYCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCfUlFA5XaYFLS4
-# zxEBVqi3L234kGiGlf+5faBjPV3ZdqCCDW8wggZyMIIEWqADAgECAghkM1HTxzif
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCWRuYLQC422hwP
+# 4DwJphyKuhMTW4yZqCu+rqwCvVtiAqCCDW8wggZyMIIEWqADAgECAghkM1HTxzif
 # CDANBgkqhkiG9w0BAQsFADB8MQswCQYDVQQGEwJVUzEOMAwGA1UECAwFVGV4YXMx
 # EDAOBgNVBAcMB0hvdXN0b24xGDAWBgNVBAoMD1NTTCBDb3Jwb3JhdGlvbjExMC8G
 # A1UEAwwoU1NMLmNvbSBSb290IENlcnRpZmljYXRpb24gQXV0aG9yaXR5IFJTQTAe
@@ -3764,23 +3824,23 @@ Export-ModuleMember -Function Test-PraBatchOrigin, Get-PraBatchServerFinding, Te
 # A1UEAwwrU1NMLmNvbSBDb2RlIFNpZ25pbmcgSW50ZXJtZWRpYXRlIENBIFJTQSBS
 # MQIQBof4ljXihJpmCqqt2mhAWzANBglghkgBZQMEAgEFAKCBhDAYBgorBgEEAYI3
 # AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEEMBwGCisG
-# AQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBtwBQpp73s
-# WiLU8kD+XZXMQEu/xjAqO9gWn90Lsl5QpDANBgkqhkiG9w0BAQEFAASCAgBYNkCT
-# aN/9yp1fMMQJVg2oT3xQFqvGBsw+gPmKio6UuLtkR9CGazoV9BITJ17rBDAKDyR3
-# kN6FiI1mGGieiuJyPvYp/y8QVWz4ZXdcqnluG1QkCJgBemmbeKcrQ2zxquW42gXa
-# 3I+Shf4LjsBY+ohpF6lYz2w4Ks/ar5laq+PYGrraBWxg+T9ZFArhn/K9cTfuTPVj
-# k9BIoL+HgHOQXD85Z6xZHwfMdJbamVDy+PAS0k6c7i4Lh4/NEsqMHdNbDDj1t3OE
-# XuW75wBiZdTZZ779m1k2CTgW3gMbUHKDO4tm9SxYFa9arIJZeFtHPt2SyBA8WLls
-# k01vKfkgRUq8ZLJWMZmLus6vpGqWhFSrX9JoIgKo4E+2lA17l+DMwftpsbvjZgAF
-# /a5+54fVyosUWj7hEkOHNGwxNbPsVtDNWfZ+v5Z8Awx56c4941auu0Qhqjamkt4W
-# NclpIIXJsdk4ntHgq12G+BvAp1H6jidkZcBpli5McQ4rUydK7RPy5GCTFiM+2awp
-# TaV1gz97e/fEYJGgsXLxgsOPZ6m+5PJeTUfS5rTEWF7PhC/E4m3wwkxHC2L3EEfx
-# 0kYE7IURHbl1HhUuJUANrfeWPJgz/m6bx+KjRRgR3lhZ/9gQ3nlAY4TeeYGNKlN9
-# 728xmWriFEpTBv2oWN8zCPe9AnpO3o/AfAyc0qGCFM0wghTJBgorBgEEAYI3AwMB
+# AQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAYEI33MSFw
+# 4l9ojqaA/vpUZHi3isvCN4rO7Lz1QoI3vDANBgkqhkiG9w0BAQEFAASCAgChksOG
+# tt0McltMY7pzq4cW5KuaaZ7X4FwOsE0TbrJWhl4drB0YAq5wdAN4VZYib+b9cV7/
+# C8yTbb2Cg0ThUWsADZPNNxELOlioZBzhOm1syay/ih04mPWCSezJlzW6IZAMJ8nI
+# LR1DCAUyh16qekACMIKPHKARjyFKkhMqlbdnA5ldxCLc/ZAI+fYjROdm112VbpqS
+# vK2QQj60Hy5+t6Z0a4rHLTKiKGUtHhTocD3nmEj1r/osCVW/vZQbDV/D/hKelcd5
+# aFCmKXgad1VajEMm//BOkHKgqga6PJ/Y7DyIzrGAnxcEm+tJ/ebAQ2PUciAgUY1E
+# +PWghMh6IKTdhwW4gJiImVIrjn2h8Iz1C8+w+8eBIf7y0ZywdH5Va69NWhoCm0DL
+# nnJ7FaoaTlZ8e408S/Z5F0Egj3414tjO7FMHlD2TzFruS5um9w3p+SZpsudvitHa
+# VEysm73F3orBbCzB17NR0igm8rPfTTObDdr076mqwxvr3aYuqyTA+yHSpviZd1ID
+# Q8ImjeSLyFrGeBuczahJH/vd5hMqjD3ZFQiOJe0X7iVVlb98wyHr+mSr7qS2mDPR
+# wiR7gsYumH5ApGW7fsL4YKIR/8jXPZygu6hxEadCIhaVHj1KCvAgMpE8D/+hmX2G
+# Iie4j1pl7ofsmlrx0JtE51L4VHUKZFZYZef4NKGCFM0wghTJBgorBgEEAYI3AwMB
 # MYIUuTCCFLUGCSqGSIb3DQEHAqCCFKYwghSiAgEDMQ0wCwYJYIZIAWUDBAIBMIGJ
 # BgsqhkiG9w0BCRABBKB6BHgwdgIBAQYMKwYBBAGCqTABAwYBMDEwDQYJYIZIAWUD
-# BAIBBQAEIAegIYX2TpvJ64L9pVpIvsOxUHFBjBJn9zucrW0sg9aaAgh3ZbL6GkVe
-# ARgPMjAyNjExMjcwNzQ4NDZaMAMCAQECEC9iHUyu9GMuNvAN4jhv9NCgghGnMIIE
+# BAIBBQAEIIv67bsQxXThiBHll+wxujkJV3PujvHoseXu0y8b6DRCAggAzjM2LgnX
+# XxgPMjAyNjEyMDIyMDE3MjJaMAMCAQECEAWaDmQn7cph7fRG740XGS6gghGnMIIE
 # 8zCCAtugAwIBAgIQVEP4N71a7hgBhHK4XNqO4zANBgkqhkiG9w0BAQsFADByMQsw
 # CQYDVQQGEwJVUzEOMAwGA1UECAwFVGV4YXMxEDAOBgNVBAcMB0hvdXN0b24xETAP
 # BgNVBAoMCFNTTCBDb3JwMS4wLAYDVQQDDCVTU0wuY29tIFRpbWVzdGFtcGluZyBJ
@@ -3879,13 +3939,13 @@ Export-ModuleMember -Function Test-PraBatchOrigin, Get-PraBatchServerFinding, Te
 # czEQMA4GA1UEBwwHSG91c3RvbjERMA8GA1UECgwIU1NMIENvcnAxLjAsBgNVBAMM
 # JVNTTC5jb20gVGltZXN0YW1waW5nIElzc3VpbmcgUlNBIENBIDICEFRD+De9Wu4Y
 # AYRyuFzajuMwCwYJYIZIAWUDBAIBoIIBYDAaBgkqhkiG9w0BCQMxDQYLKoZIhvcN
-# AQkQAQQwHAYJKoZIhvcNAQkFMQ8XDTI2MTEyNzA3NDg0NlowKAYJKoZIhvcNAQk0
-# MRswGTALBglghkgBZQMEAgGhCgYIKoZIzj0EAwIwLwYJKoZIhvcNAQkEMSIEIAh+
-# xCBu1NWvxNNHuiXM5jK6O8ZciT2mq9KGS5rzrD5XMIHIBgsqhkiG9w0BCRACLzGB
+# AQkQAQQwHAYJKoZIhvcNAQkFMQ8XDTI2MTIwMjIwMTcyMlowKAYJKoZIhvcNAQk0
+# MRswGTALBglghkgBZQMEAgGhCgYIKoZIzj0EAwIwLwYJKoZIhvcNAQkEMSIEIAVw
+# ohykTdsM6gHBuE4v+rFOss6xcEulNA74/fBc+plYMIHIBgsqhkiG9w0BCRACLzGB
 # uDCBtTCBsjCBrwQgV0/qF6r6XnxqK5sIyZixc15FCzhzykTmokygkw5j87AwgYow
 # dqR0MHIxCzAJBgNVBAYTAlVTMQ4wDAYDVQQIDAVUZXhhczEQMA4GA1UEBwwHSG91
 # c3RvbjERMA8GA1UECgwIU1NMIENvcnAxLjAsBgNVBAMMJVNTTC5jb20gVGltZXN0
 # YW1waW5nIElzc3VpbmcgUlNBIENBIDICEFRD+De9Wu4YAYRyuFzajuMwCgYIKoZI
-# zj0EAwIERjBEAiBm1nO3b5HqkxNZHBC16Ko+7jYj5MT2zsLyXXuXJ1UwfAIgE/nQ
-# 2p8Glkham+AfRrOjn7F6akyZa2IK7gsTwCg2RqQ=
+# zj0EAwIERjBEAiAbpRm+eJdWc16kFgaafWIOaCbzRo/IkMUtAJ2BE52/uAIgN7Ej
+# uwU+gS30wrfiY8ANa1+3NfVVP9pUxHCHvweE3TA=
 # SIG # End signature block

@@ -7,7 +7,7 @@
     Local metadata is indicative; the engine remains the authority for all backup/proof checks.
 .NOTES
     Author  : Nicolas Fabert
-    Version : 3.3.0
+    Version : 3.3.1
 #>
 #Requires -Version 7.6
 Set-StrictMode -Version Latest
@@ -440,7 +440,7 @@ function Get-PraGuiRetentionProofText {
         $proof=Get-PraRetentionProof -Folder $folders -BatchId ([string]$row.BatchId) -Environment ([string]$config.Environment) -MaxAgeHours ([int]$config.Retention.ProofMaxAgeHours) -Row $tagged -Cache $script:PraGuiProofCache -SourceBackupHash (Get-PraGuiStampedHash ([string]$row.Path)) -PolicyGuid ([string](Get-PraGuiValue (Get-PraGuiValue $config 'Retention' $null) 'PolicyGuid' ''))
     } catch { return ('The retention proof cannot be looked for: {0}. To see what these folders hold, run: Get-ChildItem -LiteralPath {1} -Filter ''RetentionProof-*''. Then choose Refresh in the window.' -f ($_.Exception.Message -replace '\s+',' '),(ConvertTo-PraGuiPowerShellLiteral $folders[0])) }
     $short=([string]$row.BatchId).Substring(0,[Math]::Min(8,([string]$row.BatchId).Length))
-    $check=('.\Invoke-PraRemoteMailbox.ps1 -Action Check -Batch {0} -Expect Retained' -f $short)
+    $check=('.\Invoke-PraRemoteMailbox.ps1 -Action Check -Batch {0} -Expect Retained' -f (ConvertTo-PraBatchArgument $short))
     $policyName=[string](Get-PraGuiValue (Get-PraGuiValue $config 'Retention' $null) 'PolicyName' '')
     $lookup=if ($policyName) { 'Connect-IPPSSession; (Get-RetentionCompliancePolicy -Identity {0}).Guid' -f (ConvertTo-PraGuiPowerShellLiteral $policyName) } else { 'Connect-IPPSSession; Get-RetentionCompliancePolicy | Format-Table Name,Guid' }
     $age=$proof.AgeHours.ToString('0.#',[Globalization.CultureInfo]::InvariantCulture)
@@ -860,7 +860,7 @@ function Start-PraGuiChildProcess {
     if (-not (Test-Path -LiteralPath $Command.FilePath -PathType Leaf)) { throw 'PowerShell 7 (pwsh.exe) is unavailable for the engine child process.' }
     # Does this child sign in to the cloud? (the AD-only OU lookup has no such flag)
     $needsWindow=($null -ne $Command.PSObject.Properties['NeedsCloudWindow']) -and [bool]$Command.NeedsCloudWindow
-    $environment=@{ PRA_EVENT_FILE=$EventPath; PRA_ICONS='Ascii'; PRA_STOP_FILE=$null }
+    $environment=@{ PRA_EVENT_FILE=$EventPath; PRA_ICONS='Ascii'; PRA_STOP_FILE=$null; PRA_OWN_CONSOLE=$null }
     # The engine output files: <base>.stdout.txt and <base>.stderr.txt next to the event file.
     $base=$EventPath -replace '\.events\.jsonl$',''
     # Console and window of the child:
@@ -868,11 +868,12 @@ function Start-PraGuiChildProcess {
     #    needs a parent window): the child gets its OWN new visible console (CREATE_NEW_CONSOLE, Start-PraGuiNativeConsoleChild). It
     #    does not share the console of the terminal that started the window, so closing that terminal cannot kill an Apply in
     #    the middle, and WAM has a window of its own to attach to. Under Windows Terminal as the default terminal application the
-    #    new console opens as a terminal window of its own.
+    #    new console opens as a terminal window of its own. PRA_OWN_CONSOLE tells the engine that it runs in such a console, and it then
+    #    writes one line there that says where an interactive sign-in waits.
     #  * AD-only children (Phase AD, Finalize, OU lookup) never sign in: CREATE_NO_WINDOW, no console window at all.
     #  * stdin is closed at once in both cases. It replaces -NonInteractive, which would also forbid the interactive sign-in:
     #    a prompt gets an empty answer / end of file and the engine's own checks then refuse; nothing waits for a keyboard.
-    if ($needsWindow) { $child=Start-PraGuiNativeConsoleChild $Command $Root $environment }
+    if ($needsWindow) { $environment['PRA_OWN_CONSOLE']='1'; $child=Start-PraGuiNativeConsoleChild $Command $Root $environment }
     else {
         $info=New-Object Diagnostics.ProcessStartInfo
         $info.FileName=$Command.FilePath; $info.Arguments=$Command.Arguments; $info.WorkingDirectory=$Root
@@ -987,11 +988,11 @@ function Get-PraGuiHighestModule {
 $script:GuiCloudModules = $null
 function Get-PraGuiCloudModuleReport {
     <# The report of the cloud modules (PRA.Common). The list of the installed modules is kept until -Refresh; nothing is loaded here. #>
-    param([string]$MinExo, [switch]$Refresh)
+    param([string]$MinExo, [string[]]$AcceptedHash = @(), [switch]$Refresh)
     if ($Refresh -or $null -eq $script:GuiCloudModules) {
         $script:GuiCloudModules=@(Get-Module -ListAvailable -Name 'Microsoft.Graph.Authentication','Microsoft.Graph.Users','ExchangeOnlineManagement' -SkipEditionCheck -ErrorAction SilentlyContinue)
     }
-    return (Get-PraCloudModuleReport -MinExo $MinExo -Available $script:GuiCloudModules -Loaded @())
+    return (Get-PraCloudModuleReport -MinExo $MinExo -Available $script:GuiCloudModules -Loaded @() -AcceptedHash @($AcceptedHash))
 }
 
 function Get-PraGuiPrerequisite {
@@ -1003,14 +1004,14 @@ function Get-PraGuiPrerequisite {
         Lights (Name, Status Ok/Warn/Fail, Detail), AD and Cloud capabilities and the Role (Both, AD, Cloud, None).
     #>
     [CmdletBinding()]
-    param([string]$MinExoVersion='3.10.1', [bool]$DisableWam=$false, [bool]$SyncEnabled=$true, [string]$SyncServer='', [ValidateSet('Cert','Wam')][string]$Signin='Wam', [string]$Thumbprint='', [switch]$Refresh)
+    param([string]$MinExoVersion='3.10.1', [bool]$DisableWam=$false, [bool]$SyncEnabled=$true, [string]$SyncServer='', [ValidateSet('Cert','Wam')][string]$Signin='Wam', [string]$Thumbprint='', [string[]]$AcceptedModuleHash=@(), [switch]$Refresh)
     $lights=New-Object 'Collections.Generic.List[object]'
     $light={ param($Name,$Status,$Detail) $lights.Add([ordered]@{ Name=$Name; Status=$Status; Detail=$Detail }) }
     $ad=Get-PraGuiHighestModule @('ActiveDirectory') -Refresh:$Refresh
     if ($ad) { & $light 'RSAT ActiveDirectory' 'Ok' ('Installed, version {0}.' -f $ad.Version) }
     else { & $light 'RSAT ActiveDirectory' 'Fail' 'Not installed: the Active Directory parts cannot run on this server (install the RSAT feature Active Directory module).' }
     # One light for the cloud modules, from the same report as the engine (Get-PraCloudModuleReport): the minimum versions, and ONE version of the Graph modules.
-    $report=Get-PraGuiCloudModuleReport -MinExo $MinExoVersion -Refresh:$Refresh
+    $report=Get-PraGuiCloudModuleReport -MinExo $MinExoVersion -AcceptedHash @($AcceptedModuleHash) -Refresh:$Refresh
     $exoOk=[bool]$report.Exo.Ok
     $graphOk=[bool]$report.Graph.Ok
     if ($exoOk -and $graphOk) { & $light 'Cloud modules' 'Ok' ('Exchange Online {0}, Microsoft Graph {1} (Authentication and Users).' -f $report.Exo.Version,$report.Graph.Version) }
@@ -1041,7 +1042,7 @@ function Get-PraGuiPrerequisite {
         else { $signinOk=$true; & $light 'Sign-in: Certificate' 'Ok' ('Thumbprint {0} found in CurrentUser\My ({1}), valid until {2}.' -f $short,$env:USERNAME,$found.NotAfter.ToString('d MMM yyyy',[Globalization.CultureInfo]::InvariantCulture)) }
     } else {
         $build=[Environment]::OSVersion.Version.Build
-        if ($DisableWam) { & $light 'Sign-in: Interactive (WAM)' 'Warn' 'The configuration disables the Windows account broker (Exo.DisableWAM): the sign-in falls back to a browser or device code.'; $signinOk=$true }
+        if ($DisableWam) { & $light 'Sign-in: Interactive (WAM)' 'Warn' 'The configuration disables the Windows account broker (Exo.DisableWAM) for Exchange Online and Microsoft Graph: the sign-in uses the browser.'; $signinOk=$true }
         elseif ($build -lt 17763) { & $light 'Sign-in: Interactive (WAM)' 'Fail' 'The Windows account broker needs Windows 10 version 1809 or later.' }
         else { $signinOk=$true; & $light 'Sign-in: Interactive (WAM)' 'Ok' 'A Microsoft sign-in window opens when the run starts.' }
     }
@@ -1935,6 +1936,7 @@ function Invoke-PraGuiDetection {
     $request=@{ Signin=(Get-PraGuiField 'Signin'); Thumbprint=(Get-PraGuiField 'Thumb') }
     if ($cfg) {
         $request.MinExoVersion=[string]$cfg.Exo.MinModuleVersion; $request.DisableWam=[bool]$cfg.Exo.DisableWAM
+        $request.AcceptedModuleHash=[string[]]@(Get-PraList (Get-PraValue $cfg 'Security' @{}) 'AcceptedModuleFileHashes')
         $request.SyncEnabled=[bool]$cfg.EntraConnect.Sync; $request.SyncServer=[string]$cfg.EntraConnect.Server
     }
     if ($Refresh) { $request.Refresh=$true; Stop-PraGuiNetworkCheck; Stop-PraGuiSyncCheck }
@@ -4002,10 +4004,10 @@ Export-ModuleMember -Function Show-PraGui,Remove-PraGuiOldLog,New-PraGuiWindow,N
 #endregion
 
 # SIG # Begin signature block
-# MIImKgYJKoZIhvcNAQcCoIImGzCCJhcCAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# MIImKQYJKoZIhvcNAQcCoIImGjCCJhYCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAyKvU8gUzoEcnp
-# w7HOcwDFL6ggjSKTP1gCSkmaT6YaKaCCDW8wggZyMIIEWqADAgECAghkM1HTxzif
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCD/JpFzXoS/ZHRG
+# DcST0MhNIFkpyAQzEOKlseoplGohF6CCDW8wggZyMIIEWqADAgECAghkM1HTxzif
 # CDANBgkqhkiG9w0BAQsFADB8MQswCQYDVQQGEwJVUzEOMAwGA1UECAwFVGV4YXMx
 # EDAOBgNVBAcMB0hvdXN0b24xGDAWBgNVBAoMD1NTTCBDb3Jwb3JhdGlvbjExMC8G
 # A1UEAwwoU1NMLmNvbSBSb290IENlcnRpZmljYXRpb24gQXV0aG9yaXR5IFJTQTAe
@@ -4077,28 +4079,28 @@ Export-ModuleMember -Function Show-PraGui,Remove-PraGuiOldLog,New-PraGuiWindow,N
 # ULeH38N0Vr83psiJVuBSxQyt5nRVrpYz7FACq5gtXELkyViq/rGOlJKaRrgQ6WWq
 # eoIXqKhVFAdP/jAEm2M8ezoVYsUgPyKY2OcuecV9coulAcxUIUydx6qYiOfsGj5u
 # Dy7l4aYjvB771wkUMzUQwxzcDYXJtMMTaWRe6n9EemR67jc73u5CJyFg3PfA5WR1
-# wZislcdCZuS6MYIYETCCGA0CAQEwgYwweDELMAkGA1UEBhMCVVMxDjAMBgNVBAgM
+# wZislcdCZuS6MYIYEDCCGAwCAQEwgYwweDELMAkGA1UEBhMCVVMxDjAMBgNVBAgM
 # BVRleGFzMRAwDgYDVQQHDAdIb3VzdG9uMREwDwYDVQQKDAhTU0wgQ29ycDE0MDIG
 # A1UEAwwrU1NMLmNvbSBDb2RlIFNpZ25pbmcgSW50ZXJtZWRpYXRlIENBIFJTQSBS
 # MQIQBof4ljXihJpmCqqt2mhAWzANBglghkgBZQMEAgEFAKCBhDAYBgorBgEEAYI3
 # AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEEMBwGCisG
-# AQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBHfi5sJc19
-# NLcafCX4s5vHgb8VpUuqNtugO+GjEHmhLTANBgkqhkiG9w0BAQEFAASCAgBV3gPS
-# ecMzjQTkLTZMEmlbM5sCRXLWgPw5qjJiDjR4khSAmMEHbAK6WAAc1NCNCDRjFHGv
-# WlnAAoEhhGwlOK20WzI1g5jCub0fuDqyR57v/PkaKkb2h5RRXA6RluOfzXs8elXm
-# 4JMPnOkcJQEP3gLAFZHwI/25nmF41MyzLdrZw3PaKlMXMwwXnkGZy1FeiBT8hD1S
-# d5fQngHVJnpJtjS4sRp3zDXNaNtt3G/AHHgDZBj3Tr1ZVGJnPJpKXBFqis8up9iK
-# AWJRDhX+RU1mvkSsmZtEK9R69I0tbrc+h0IfFOKmRDHk4Ms4KokxVFznaTk1eZb6
-# o3dVVfqU9ux4/Jj3OQsF9MT3OE/TXfxxsFe439dHKNHLsFyyqvThQ33ksUubzmsx
-# sfPTmARZXlzVVFWEvRTBxzO3QOIgKVFGr5zciFjb9gLTvF/zr6sT5uW/Api4OWDg
-# ckqtXf1lM6fBvtR9LuJQLYh1oZhV9KPcjz1k8uBVsQkodqVHp1UJlR7/4u69Kzs7
-# zltQBCf8DwiGlvWCI5uoAm0McemUMOEK9C/Zh4THhhwlZTCp6M+xIJltwJCI7GZ4
-# JGOqCKtzjVtgtAY+r/DpXdjHmoYzqk7D8PILgZd0kx4zDvUqnfdWTsJ2+vmyHS/u
-# HJydK6qOs+bTMTFqGWqkb+39q7CywiMiJzGF86GCFM4wghTKBgorBgEEAYI3AwMB
-# MYIUujCCFLYGCSqGSIb3DQEHAqCCFKcwghSjAgEDMQ0wCwYJYIZIAWUDBAIBMIGJ
+# AQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCC47395LOAA
+# XRQbhOw/uX8DNb+gedVx8wr+QWtVP9jPWTANBgkqhkiG9w0BAQEFAASCAgAYGTtJ
+# imeVdkNE5UJkjhw8ip3Nw2k45CelkLb7224ENf8R1jOR7VoVW4bhH2t+9b4ZMmJB
+# aBjYMkWeBz3BJZ/AHeOKyxf7mAXsf9VaEUJflvqGPsPMwucGl3wQ3tQk3qU/5eqC
+# 13KzR/KjnGBmg5qszFJjYd/ZWCErYZKt1aATydmkzBAvAF8qVOoZvWBHDxPiKhmt
+# J3M2w/e6j2x0BgKE7Jq2vedRrtJu4tE1dU+BUHO1w+5rfmYaaeyhX7S1jq80ndJL
+# ryI2hHpCSfh5XoPMTbrzAa7IliqOhY6uX9D7vPbTDZBYx+mibhitUE1CC8WRypnS
+# l4EnE57tHqs7VolO+mBE301d5y6OxWFnOlEW+GsYXOmCN/UJr07f+IMwplB+n0n3
+# GU7QSuzskiY40ZM4zS+iPivN0VxW9/NrziHXeZAiZ2Lypn1Po5UnSkoamNhwyNMC
+# GXb9/6iqtz13ZbMOEX+d+YlhLFiLSiVRg7jGwfanvR74zFEzCpkGbd69kcuQZxAe
+# 3qItK8CQo2LKRkcUXv+uwl98rY6RSGYAkfBnwpaYb6BaDE29lXNoSuEL+nGJ/Bdf
+# qEf1Ug2/jwdu6UGEsSYPlUYYmcQVgrZ2V6kx+km0hMR8bXVCQBvd+0KYBpPZIdZP
+# VHJ28C5zeIRsFMLO7rV3LutKsdsVfYxddAaYp6GCFM0wghTJBgorBgEEAYI3AwMB
+# MYIUuTCCFLUGCSqGSIb3DQEHAqCCFKYwghSiAgEDMQ0wCwYJYIZIAWUDBAIBMIGJ
 # BgsqhkiG9w0BCRABBKB6BHgwdgIBAQYMKwYBBAGCqTABAwYBMDEwDQYJYIZIAWUD
-# BAIBBQAEIDzq2FIGvUxk1koIty3Yn2uOQWke9TToKmM+KYmq3oo5AghrAwU+rkWP
-# ERgPMjAyNjExMjgxNDMxNTJaMAMCAQECEAXB8AQWhdrcx/JakkxPnVOgghGnMIIE
+# BAIBBQAEID+MBmJvYVgPVDRLI8X+QWMgLz7wWBqwMYlACOVhQQoyAghNuUOdssMK
+# iRgPMjAyNjEyMDIyMDE3MzdaMAMCAQECEAsxlTvN/TSqbX2B+POmNxegghGnMIIE
 # 8zCCAtugAwIBAgIQVEP4N71a7hgBhHK4XNqO4zANBgkqhkiG9w0BAQsFADByMQsw
 # CQYDVQQGEwJVUzEOMAwGA1UECAwFVGV4YXMxEDAOBgNVBAcMB0hvdXN0b24xETAP
 # BgNVBAoMCFNTTCBDb3JwMS4wLAYDVQQDDCVTU0wuY29tIFRpbWVzdGFtcGluZyBJ
@@ -4193,17 +4195,17 @@ Export-ModuleMember -Function Show-PraGui,Remove-PraGuiOldLog,New-PraGuiWindow,N
 # rDMtXndUg3qhJL4pA3ZUlo7w5lM5ml+A7ijr/3Gk2v4QRoDeE2ShmTXdHgtqo8L/
 # fT119mYcETycE2NYGRXsBl3N0rzDsHRr8P3TrprqhRrX04iS0P7eQ+lDxgS3yhGn
 # 3OzWGhDt9Gf2x1qe0/qdhFAVOkXxzMZz4Uat6xsAfzX0+/m8GEKW5Ojw/HY+kLvV
-# wzSPOzGCAlYwggJSAgEBMIGGMHIxCzAJBgNVBAYTAlVTMQ4wDAYDVQQIDAVUZXhh
+# wzSPOzGCAlUwggJRAgEBMIGGMHIxCzAJBgNVBAYTAlVTMQ4wDAYDVQQIDAVUZXhh
 # czEQMA4GA1UEBwwHSG91c3RvbjERMA8GA1UECgwIU1NMIENvcnAxLjAsBgNVBAMM
 # JVNTTC5jb20gVGltZXN0YW1waW5nIElzc3VpbmcgUlNBIENBIDICEFRD+De9Wu4Y
 # AYRyuFzajuMwCwYJYIZIAWUDBAIBoIIBYDAaBgkqhkiG9w0BCQMxDQYLKoZIhvcN
-# AQkQAQQwHAYJKoZIhvcNAQkFMQ8XDTI2MTEyODE0MzE1MlowKAYJKoZIhvcNAQk0
-# MRswGTALBglghkgBZQMEAgGhCgYIKoZIzj0EAwIwLwYJKoZIhvcNAQkEMSIEID37
-# 09xYqHalXvOpIP1jzdvmXkAa0byisoH6dZaI/uMEMIHIBgsqhkiG9w0BCRACLzGB
+# AQkQAQQwHAYJKoZIhvcNAQkFMQ8XDTI2MTIwMjIwMTczN1owKAYJKoZIhvcNAQk0
+# MRswGTALBglghkgBZQMEAgGhCgYIKoZIzj0EAwIwLwYJKoZIhvcNAQkEMSIEIOUr
+# QOdYNv7Ch72UKnJoQPlGOMvziQkz4AS5R2erX6/9MIHIBgsqhkiG9w0BCRACLzGB
 # uDCBtTCBsjCBrwQgV0/qF6r6XnxqK5sIyZixc15FCzhzykTmokygkw5j87AwgYow
 # dqR0MHIxCzAJBgNVBAYTAlVTMQ4wDAYDVQQIDAVUZXhhczEQMA4GA1UEBwwHSG91
 # c3RvbjERMA8GA1UECgwIU1NMIENvcnAxLjAsBgNVBAMMJVNTTC5jb20gVGltZXN0
 # YW1waW5nIElzc3VpbmcgUlNBIENBIDICEFRD+De9Wu4YAYRyuFzajuMwCgYIKoZI
-# zj0EAwIERzBFAiA3JlUsOUa8+yUj5qFD3LHedWw8lUCMC27Zq5Y/MgSUiQIhAP/8
-# oi5kH9Hcjtt0XF+EdE7ifySiNaicYmGEymmcmHPT
+# zj0EAwIERjBEAiBxxMeJK3REO4bflMLDLzu+EjVlqbm2tvXZ86aW0Eo6WQIgCdab
+# vqetHn67iRSTLp2b6GykpNIAgfwjB7n4lgOoG9E=
 # SIG # End signature block

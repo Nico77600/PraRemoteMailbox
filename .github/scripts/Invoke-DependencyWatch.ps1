@@ -4,7 +4,9 @@
     Monthly watch of what the repository pins and declares. It only reads public data and only reports.
 .DESCRIPTION
     Reads the pins of .github/ci-pins.json (CI PowerShell, Pester, PSScriptAnalyzer, the signing certificate), the `uses:` pins of the workflows and the
-    minimum versions the package declares, asks the public sources (GitHub releases, tags and advisories, the GitHub Advisory Database for the nuget and
+    minimum versions the package declares. The "testModules" list of the pin file is not compared with the Gallery: those modules are pinned to one version
+    on purpose (the version whose files a test checks), so a newer release is not a finding; the newer releases of Microsoft.Graph.Authentication are
+    reported against the declared minimum below. The watch asks the public sources (GitHub releases, tags and advisories, the GitHub Advisory Database for the nuget and
     actions ecosystems, the PowerShell Gallery) and writes a job summary table and a JSON result. Nothing is written to GitHub: no issue, no pull request,
     no comment.
 

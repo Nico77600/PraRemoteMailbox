@@ -904,13 +904,15 @@ $window=[PraGateNative.Con]::GetConsoleWindow()
 Start-Sleep -Seconds 4
 $all=[Console]::In.ReadToEnd()
 [Console]::Out.WriteLine('stdin-redirected='+[Console]::IsInputRedirected+';stdin-length='+$all.Length)
+[Console]::Out.WriteLine('own-console=['+$env:PRA_OWN_CONSOLE+']')
 [Console]::Out.WriteLine('line-two-after-sleep')
 exit 0
 '@
         $request=New-PraGuiRequest -Phase $Phase
         $events=Join-Path $runtime.Root ([guid]::NewGuid().ToString('N')+'.events.jsonl')
         $command=Get-PraGuiCommand $runtime.Root $runtime.Config $request -ScriptPath $fixture
-        $child=Start-PraGuiChildProcess $command $runtime.Root $events
+        $inheritedOwn=$env:PRA_OWN_CONSOLE; $env:PRA_OWN_CONSOLE='1'
+        try { $child=Start-PraGuiChildProcess $command $runtime.Root $events } finally { $env:PRA_OWN_CONSOLE=$inheritedOwn }
         try {
             $seen=''; $clock=[Diagnostics.Stopwatch]::StartNew(); $earlyWhileRunning=$false
             while ($clock.Elapsed.TotalSeconds -lt 30 -and -not $child.Process.HasExited) {
@@ -929,6 +931,8 @@ exit 0
             # (it does not share the console of the terminal that started the window); an AD-only child has no console window.
             if ($HasWindow) { $full | Should -Match 'console-window=True;console-processes=1(\r?\n|$)' }
             else { $full | Should -Match 'console-window=False;' }
+            # Only the child that owns a console is told so (it then signs in through the browser when Windows Terminal hosts that console); any value inherited from the parent is removed.
+            if ($HasWindow) { $full | Should -Match 'own-console=\[1\]' } else { $full | Should -Match 'own-console=\[\]' }
             # The raw output is kept in files next to the event file, written while the child runs (no collector thread, no compiler).
             $base=$events -replace '\.events\.jsonl$',''
             [IO.File]::ReadAllText($base+'.stdout.txt') | Should -Match 'line-two-after-sleep'
@@ -2839,12 +2843,12 @@ Describe 'Release 3.2.0 - the console shows whether the retention proof of the s
         $hash = (Get-FileHash -LiteralPath $batch.Path -Algorithm SHA256).Hash.ToLowerInvariant()
         $tagged = @([pscustomobject]@{ ObjectGuid = '00000000-0000-0000-0000-000000000001'; UserPrincipalName = 'a@example.invalid'; IsShared = $false; Retention = [pscustomobject]@{ Enabled = $true } }, [pscustomobject]@{ ObjectGuid = '00000000-0000-0000-0000-000000000002'; UserPrincipalName = 'b@example.invalid'; IsShared = $false; Retention = [pscustomobject]@{ Enabled = $true } })
         $case = @{ Batch = $batch; Backup = (Join-Path $runtime.Root 'Backups'); Inbox = $inbox; Hours = 24; Certificate = $false; Tagged = $tagged }
-        (Get-G320GuiText $case) | Should -Match '^No valid retention proof for this batch \(no retention proof of this batch was found\)\. This server cannot sign in to Exchange Online without a person, so the run needs one: run Check with Expected state Retained on the cloud server \(\.\\Invoke-PraRemoteMailbox\.ps1 -Action Check -Batch [0-9a-f]{8} -Expect Retained\), then copy the two proof files \(RetentionProof-\.\.\.json and its \.sha256 file\) to the folder '
+        (Get-G320GuiText $case) | Should -Match '^No valid retention proof for this batch \(no retention proof of this batch was found\)\. This server cannot sign in to Exchange Online without a person, so the run needs one: run Check with Expected state Retained on the cloud server \(\.\\Invoke-PraRemoteMailbox\.ps1 -Action Check -Batch ''?[0-9a-f]{8}''? -Expect Retained\), then copy the two proof files \(RetentionProof-\.\.\.json and its \.sha256 file\) to the folder '
         $certificate = @{} + $case; $certificate.Certificate = $true
         (Get-G320GuiText $certificate) | Should -Match '^No valid retention proof for this batch \(no retention proof of this batch was found\)\. This server asks Exchange Online itself \(certificate sign-in\), so a proof matters only if Exchange Online cannot be reached: then run Check'
         $objects = @([pscustomobject]@{ ObjectGuid = '00000000-0000-0000-0000-000000000001'; Upn = 'a@example.invalid'; Verdict = 'Covered' }, [pscustomobject]@{ ObjectGuid = '00000000-0000-0000-0000-000000000002'; Upn = 'b@example.invalid'; Verdict = 'NotCovered' })
         $null = Write-PraRetentionProof -Folder $inbox -BatchId $batch.Id -SourceBackupHash $hash -Environment 'guisynthetic' -Object $objects
-        (Get-G320GuiText $case) | Should -Match '^A retention proof was found \(\d+(\.\d)? hours old\) but it does not cover every mailbox: 1 of the 2 object\(s\) of this Recover are not covered in it\. The run cannot use it\. Only the newest proof counts, and an older one never completes it: run Check with Expected state Retained again on the cloud server \(\.\\Invoke-PraRemoteMailbox\.ps1 -Action Check -Batch [0-9a-f]{8} -Expect Retained\), then copy the two proof files to the folder .+ The run leaves out the objects that are already rolled back or were not converted, which only the run can tell: this is an estimate\.$'
+        (Get-G320GuiText $case) | Should -Match '^A retention proof was found \(\d+(\.\d)? hours old\) but it does not cover every mailbox: 1 of the 2 object\(s\) of this Recover are not covered in it\. The run cannot use it\. Only the newest proof counts, and an older one never completes it: run Check with Expected state Retained again on the cloud server \(\.\\Invoke-PraRemoteMailbox\.ps1 -Action Check -Batch ''?[0-9a-f]{8}''? -Expect Retained\), then copy the two proof files to the folder .+ The run leaves out the objects that are already rolled back or were not converted, which only the run can tell: this is an estimate\.$'
         (Get-G320GuiText $certificate) | Should -Match 'It matters only if Exchange Online cannot be reached\. Only the newest proof counts, and an older one never completes it: .* The run leaves out the objects that are already rolled back or were not converted, which only the run can tell: this is an estimate\.$'
         Start-Sleep -Milliseconds 30
         $withoutMailbox = @([pscustomobject]@{ ObjectGuid = '00000000-0000-0000-0000-000000000001'; Upn = 'a@example.invalid'; Verdict = 'Covered' }, [pscustomobject]@{ ObjectGuid = '00000000-0000-0000-0000-000000000002'; Upn = 'b@example.invalid'; Verdict = 'NoMailbox' })
@@ -2929,6 +2933,26 @@ Describe 'Release 3.2.0 - the console shows whether the retention proof of the s
         (& (Get-Module PRA.Common) { Test-PraBatchSideFile 'retentionproof-abcdef01-20261119101010000.json.sha256' }) | Should -BeTrue
         (& (Get-Module PRA.Common) { Test-PraBatchSideFile 'Convert-x.json' }) | Should -BeFalse
         (& (Get-Module PRA.Gui) { $null -eq (Get-Command Test-PraGuiBatchSideFile -ErrorAction SilentlyContinue) }) | Should -BeTrue
+    }
+    It 'the Check command of the retention proof text gives back the exact batch ID as a string, whatever the form of the ID (<Id>)' -TestCases @(
+        @{ Id = '96829e48' }, @{ Id = '00123456' }, @{ Id = '1234567d' }, @{ Id = '0b101101' }, @{ Id = '12e4abcd' }, @{ Id = 'abcd1234' }, @{ Id = 'ABCD1234' }
+    ) {
+        param($Id)
+        $runtime = New-GuiTestRoot
+        $batch = New-GuiTestBatch -Runtime $runtime
+        $shown = @{ Id = ($Id + 'a1b2c3d4e5f6a7b8c9d0e1f2'); Path = $batch.Path }
+        $tagged = @([pscustomobject]@{ ObjectGuid = '00000000-0000-0000-0000-000000000001'; UserPrincipalName = 'a@example.invalid'; IsShared = $false; Retention = [pscustomobject]@{ Enabled = $true } })
+        $case = @{ Batch = $shown; Backup = (Join-Path $runtime.Root 'Backups'); Inbox = (Join-Path $runtime.Root 'Backups\Inbox'); Hours = 24; Certificate = $false; Tagged = $tagged }
+        $text = Get-G320GuiText $case
+        $command = [regex]::Match($text, '\.\\Invoke-PraRemoteMailbox\.ps1 -Action Check -Batch \S+ -Expect Retained').Value
+        $command | Should -Not -BeNullOrEmpty -Because $text
+        $parsed = [Management.Automation.Language.Parser]::ParseInput($command, [ref]$null, [ref]$null).Find({ param($n) $n -is [Management.Automation.Language.CommandAst] }, $true).CommandElements
+        $position = 0
+        for ($index = 1; $index -lt $parsed.Count; $index++) { if ($parsed[$index] -is [Management.Automation.Language.CommandParameterAst] -and $parsed[$index].ParameterName -ceq 'Batch') { $position = $index + 1 } }
+        $position | Should -BeGreaterThan 0 -Because $command
+        $parsed[$position] | Should -BeOfType ([Management.Automation.Language.StringConstantExpressionAst]) -Because $command
+        $parsed[$position].Value | Should -BeOfType ([string])
+        $parsed[$position].Value | Should -BeExactly $Id -Because $command
     }
 }
 

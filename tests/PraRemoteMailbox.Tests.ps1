@@ -9,7 +9,7 @@
     No legacy Assert-MockCalled: counters are mutable objects.
 .NOTES
     Author : Nicolas Fabert
-    Version: 3.3.0
+    Version: 3.3.1
     Run it through tests\Invoke-TestGate.ps1 (evidence, PSScriptAnalyzer, mandatory tests).
 #>
 #Requires -Version 7.6
@@ -87,7 +87,7 @@ BeforeAll {
     function global:Import-PraGateGraphProxy {
         # The production Cloud module calls Microsoft Graph with the name of its module (Microsoft.Graph.Users\Get-MgUser). The synthetic functions of a fixture live in a module of their own:
         # this loads two modules with the names and the version of the Microsoft ones, whose functions hand every call to the synthetic function of the fixture (or to the mock that replaces it).
-        param([hashtable]$Map = @{ 'Microsoft.Graph.Users' = @('Get-MgUser', 'Get-MgUserLicenseDetail'); 'Microsoft.Graph.Authentication' = @('Get-MgContext', 'Connect-MgGraph', 'Disconnect-MgGraph') })
+        param([hashtable]$Map = @{ 'Microsoft.Graph.Users' = @('Get-MgUser', 'Get-MgUserLicenseDetail'); 'Microsoft.Graph.Authentication' = @('Get-MgContext', 'Connect-MgGraph', 'Disconnect-MgGraph', 'Get-MgGraphOption', 'Set-MgGraphOption') })
         if (-not $global:PraGate.ContainsKey('GraphStub')) { $global:PraGate.GraphStub = @{} }
         foreach ($moduleName in $Map.Keys) {
             $found = @{}
@@ -168,6 +168,16 @@ function New-GateNativeDescriptor {
         $orphanRights=if ($Mailbox) { [DirectoryServices.ActiveDirectoryRights]::CreateChild } else { [DirectoryServices.ActiveDirectoryRights]::ExtendedRight }
         $orphanType=if ($Mailbox) { [guid]'90000000-0000-0000-0000-000000009999' } else { $sendAs }
         [void]$descriptor.AddAccessRule((New-Object DirectoryServices.ActiveDirectoryAccessRule($orphan,$orphanRights,[Security.AccessControl.AccessControlType]::Allow,$orphanType)))
+    }
+    if ($global:PraGateAd.ContainsKey('InheritedSendAsSids') -and -not $Mailbox) {
+        # Allow entries of SendAs that the object has only by inheritance (the entry carries the inherited flag).
+        $raw=New-Object Security.AccessControl.RawSecurityDescriptor($descriptor.GetSecurityDescriptorBinaryForm(),0)
+        foreach ($inheritedSid in @($global:PraGateAd.InheritedSendAsSids)) {
+            $ace=New-Object Security.AccessControl.ObjectAce([Security.AccessControl.AceFlags]::Inherited,[Security.AccessControl.AceQualifier]::AccessAllowed,0x100,(New-Object Security.Principal.SecurityIdentifier([string]$inheritedSid)),[Security.AccessControl.ObjectAceFlags]::ObjectAceTypePresent,$sendAs,[guid]::Empty,$false,$null)
+            $raw.DiscretionaryAcl.InsertAce($raw.DiscretionaryAcl.Count,$ace)
+        }
+        $rawBytes=New-Object byte[] $raw.BinaryLength; $raw.GetBinaryForm($rawBytes,0)
+        $descriptor.SetSecurityDescriptorBinaryForm($rawBytes)
     }
     return $descriptor
 }
@@ -346,6 +356,7 @@ function Get-ADObject {
     param([object]$Identity,[string]$Filter,[string]$LDAPFilter,[string]$SearchBase,[string[]]$Properties,[string]$Server)
     Assert-GateServer $Server
     Write-GateEvent 'Get-ADObject' $Identity $Server @{Filter=$Filter;Properties=$Properties}
+    if ($Filter -and $global:PraGateAd.ContainsKey('ThrowSids') -and (@($global:PraGateAd.ThrowSids | Where-Object { $Filter -eq "objectSid -eq '$_'" }).Count -gt 0)) { throw 'SYNTHETIC: the directory cannot read this trustee.' }
     if ($global:PraGateAd.ContainsKey('PermissionGroups')) {
         $others=if ($global:PraGateAd.ContainsKey('OtherPrincipals')) { @($global:PraGateAd.OtherPrincipals) } else { @() }
         foreach ($object in @($global:PraGateAd.PermissionGroups)+@($global:PraGateAd.TrusteeUsers)+$others) {
@@ -620,7 +631,7 @@ Export-ModuleMember -Function Get-ADSyncScheduler,Start-ADSyncSyncCycle
         }
     }
     function global:New-GateRuntime {
-        param([string]$Name='case',[string]$Case='Normal',[switch]$Preexisting,[switch]$Shared13,[ValidateRange(3,500)][int]$TrusteeCount=8,[ValidateRange(100,120)][int]$AclCount=100,[ValidateRange(2,13)][int]$UserCount=2,[hashtable]$Extra=@{},[switch]$RealCloud)
+        param([string]$Name='case',[string]$Case='Normal',[switch]$Preexisting,[switch]$Shared13,[ValidateRange(3,500)][int]$TrusteeCount=8,[ValidateRange(100,120)][int]$AclCount=100,[ValidateRange(2,13)][int]$UserCount=2,[hashtable]$Extra=@{},[switch]$RealCloud,[switch]$KeepModuleCheck)
         $caseName=$Name
         $root=Join-Path $global:PraGate.Root ([guid]::NewGuid().ToString('N').Substring(0,6))
         $modules=Join-Path $root 'modules'; $package=Join-Path $root 'package'
@@ -635,6 +646,15 @@ Export-ModuleMember -Function Get-ADSyncScheduler,Start-ADSyncSyncCycle
         Copy-Item -Path (Join-Path $global:PraGate.Package '*') -Destination $package -Recurse -Force
         # -RealCloud keeps the production PRA.Cloud module of the package (its sign-in and its retention check run); otherwise the cloud barrier takes its place.
         if (-not $RealCloud) { [IO.File]::WriteAllText((Join-Path $package 'module\PRA.Cloud.psm1'),$global:PraGate.CloudSource,(New-Object Text.UTF8Encoding($true))) }
+        elseif (-not $KeepModuleCheck) {
+            # The modules of the fixture are synthetic manifests that Microsoft never signed, and the machine may have no real module at all: only the Authenticode check of their files is substituted, in the copy of the module that the run imports. The choice of the module, its version and its import stay the production ones.
+            $cloudCopy = Join-Path $package 'module\PRA.Cloud.psm1'
+            $cloudText = Read-PraFixtureText $cloudCopy
+            $substitute = "`r`n# TEST FIXTURE: the signature check of the Microsoft module files is substituted. Never a release artifact.`r`n" +
+                'function Test-PraModuleSignature { [CmdletBinding()] param([string]$ModuleBase = '''', [string]$Module = '''', [string]$Version = '''', [string[]]$AcceptedHash = @())' + "`r`n    " + '[pscustomobject]@{ Ok = $true; Checked = 1; Problems = @(); ProblemCount = 0; UnknownFiles = @() } }' + "`r`n"
+            $signatureBlock = $cloudText.Text.LastIndexOf("`n# SIG # Begin signature block", [StringComparison]::Ordinal)
+            Write-PraFixtureText $cloudCopy ($(if ($signatureBlock -ge 0) { $cloudText.Text.Substring(0, $signatureBlock + 1) + $substitute.TrimStart("`r`n") + $cloudText.Text.Substring($signatureBlock + 1) } else { $cloudText.Text + $substitute })) $cloudText.Bom
+        }
         Set-PraFixtureHash -Root $package -Relative 'module\PRA.Cloud.psm1'
         $users=@(1..$UserCount | ForEach-Object { New-GateUser $_ })
         if ($Shared13) {
@@ -692,7 +712,7 @@ Export-ModuleMember -Function Get-ADSyncScheduler,Start-ADSyncSyncCycle
             Issues=(New-Object 'Collections.Generic.List[object]'); Rows=(New-Object 'Collections.Generic.List[object]')
             BackupFiles=(New-Object 'Collections.Generic.List[string]'); StateFiles=(New-Object 'Collections.Generic.List[string]')
             BackupFolder=$Runtime.State.BackupFolder; LogFolder=(Join-Path $Runtime.Root 'logs'); ReportFolder=(Join-Path $Runtime.Root 'reports')
-            LogFile=''; TranscriptPath=''; TranscriptStarted=$false; NoReport=$false; Server=$Runtime.State.Server; NamingContext='DC=gate,DC=invalid'
+            LogFile=''; TranscriptPath=''; TranscriptStarted=$false; NoReport=$false; Server=$Runtime.State.Server; NamingContext='DC=gate,DC=invalid'; GraphOptionFolder=(Join-Path $Runtime.Root 'mg')
             AllowMutation=($Mode -eq 'Apply' -and $Action -ne 'Check'); Approval={param($Target,$Operation) $true}
             SourceBackupHash=''; Source=$null; Proof=$null; JournalPath=''; ExitCode=0; ResultStatus=''; CloudConnectFailed=$false
         }
@@ -3103,6 +3123,8 @@ function Connect-MgGraph {
     $s.GraphConnect++
 }
 function Disconnect-MgGraph { [CmdletBinding()]param() Assert-NativeFixture;$global:PraGate.Native.GraphClose++ }
+function Get-MgGraphOption { [CmdletBinding()]param() Assert-NativeFixture;[pscustomobject]@{DisableWAMForMSGraph=$false;DisableLoginByWAM=[bool]$(if($global:PraGate.Native.ContainsKey('GraphWam')){$global:PraGate.Native.GraphWam}else{$false})} }
+function Set-MgGraphOption { [CmdletBinding()]param([bool]$DisableLoginByWAM) Assert-NativeFixture;$global:PraGate.Native.GraphWam=$DisableLoginByWAM }
 function Get-MgContext {
     [CmdletBinding()]param()
     Assert-NativeFixture;$s=$global:PraGate.Native
@@ -3120,7 +3142,7 @@ function Get-MgUser {
     if($s.Case -eq 'GraphMismatchedIdentity'){$oid='90000000-0000-0000-0000-000000000009'}
     [pscustomobject]@{Id=$oid;UserPrincipalName=$UserId}
 }
-Export-ModuleMember -Function Get-ConnectionInformation,Get-EXORecipient,Get-EXOMailbox,Get-EXOMailboxPermission,Get-EXORecipientPermission,Add-MailboxPermission,Add-RecipientPermission,Set-Mailbox,Connect-ExchangeOnline,Disconnect-ExchangeOnline,Connect-MgGraph,Disconnect-MgGraph,Get-MgContext,Get-MgUser
+Export-ModuleMember -Function Get-MgGraphOption,Set-MgGraphOption,Get-ConnectionInformation,Get-EXORecipient,Get-EXOMailbox,Get-EXOMailboxPermission,Get-EXORecipientPermission,Add-MailboxPermission,Add-RecipientPermission,Set-Mailbox,Connect-ExchangeOnline,Disconnect-ExchangeOnline,Connect-MgGraph,Disconnect-MgGraph,Get-MgContext,Get-MgUser
 '@
         [IO.File]::WriteAllText($global:PraGate.NativeModulePath,$nativeSource,(New-Object Text.UTF8Encoding($true)))
         if (-not ('PraGateNativeRight' -as [type])) { Add-Type -TypeDefinition 'public enum PraGateNativeRight { FullAccess=1, SendAs=2 }' }
@@ -3319,6 +3341,10 @@ Export-ModuleMember -Function Get-ConnectionInformation,Get-EXORecipient,Get-EXO
                     if ($Name -notin @('ExchangeOnlineManagement','Microsoft.Graph.Authentication','Microsoft.Graph.Users')) { throw 'SYNTHETIC: unexpected external module import.' }
                     [void]$global:PraGate.Native.ConnectionOrder.Add('Import-'+$Name)
                 }
+                # The signature check of the module files and the import by the checked copy are replaced as well: the order of the imports is what this suite observes.
+                Mock Get-PraVerifiedModule { [pscustomobject]@{ Name=$Name; ManifestPath=('C:\Modules\'+$Name+'.psd1'); ModuleBase=('C:\Modules\'+$Name); Version='2.41.1'; MinimumVersion='' } }
+                Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name='ExchangeOnlineManagement'; ManifestPath='C:\Modules\ExchangeOnlineManagement.psd1'; ModuleBase='C:\Modules\ExchangeOnlineManagement'; Version='3.10.1'; MinimumVersion='3.10.1' } }
+                Mock Import-PraVerifiedModule { [void]$global:PraGate.Native.ConnectionOrder.Add('Import-'+$Module.Name) }
             }
         }
         It 'preflights resolved UPNs with readonly EXO and Graph, no AD proof or write, and honors operator UPN/DisableWAM' {
@@ -4802,6 +4828,7 @@ Describe 'Release 2.3.0 - Confirm-PraApply, command line quoting and the single 
     }
     It 'quotes apostrophes, typographic quotes and spaces in every free-text option of the suggested command line' {
         $quotes=-join (@(0x2018,0x2019,0x201A,0x201B) | ForEach-Object { [char]$_ })
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
         . ([scriptblock]::Create((Get-EntryFunctionText 'ConvertTo-PraLiteral')))
         . ([scriptblock]::Create((Get-EntryFunctionText 'Get-PraCommandLine')))
         $Identity="o'brien@gate.invalid"; $Scope='SharedOnly'; $MaxObjects=5; $BaseConfigPath=''; $Group="PRA O'Brien $($quotes.Substring(0,1))team$($quotes.Substring(1,1))"; $Expect='Provisioned'; $Once=$false; $IgnoreProof=''; $ExpectedFingerprint=''
@@ -4814,9 +4841,11 @@ Describe 'Release 2.3.0 - Confirm-PraApply, command line quoting and the single 
         $line | Should -Match ([regex]::Escape("o''x "+$quotes.Substring(0,1)+$quotes.Substring(0,1)))
         $batch=Get-PraCommandLine -ActionName Recover -PhaseName Cloud -BatchId "C:\x y\it's\batch.json"
         $batch | Should -BeLike "*-Batch 'C:\x y\it''s\batch.json'*"
-        $plain=Get-PraCommandLine -ActionName Recover -BatchId '0a1b2c3d' -OtherServer
-        $plain | Should -BeLike '*-Batch 0a1b2c3d'
+        $plain=Get-PraCommandLine -ActionName Recover -BatchId 'a1b2c3d4' -OtherServer
+        $plain | Should -BeLike '*-Batch a1b2c3d4'
         $plain | Should -Not -Match "-Batch '"
+        $numeric=Get-PraCommandLine -ActionName Recover -BatchId '0a1b2c3d' -OtherServer
+        $numeric | Should -BeLike "*-Batch '0a1b2c3d'"
         # Every suggested line is a valid PowerShell statement.
         $errors=$null
         [void][Management.Automation.Language.Parser]::ParseInput($line,[ref]$null,[ref]$errors)
@@ -4827,7 +4856,7 @@ Describe 'Release 2.3.0 - Confirm-PraApply, command line quoting and the single 
         $version | Should -Match '^\d+\.\d+\.\d+$'
         # External anchors: the version is not only compared with the files that quote it. It must be the release that this tree is
         # (update this literal with the release) and the newest heading of the change log.
-        $version | Should -BeExactly '3.3.0'
+        $version | Should -BeExactly '3.3.1'
         $heading=[regex]::Match([IO.File]::ReadAllText((Join-Path $global:PraGate.Release 'CHANGELOG.md')),'(?m)^## (\d+\.\d+\.\d+)\b')
         $heading.Success | Should -BeTrue
         $heading.Groups[1].Value | Should -BeExactly $version -Because 'the first "## x.y.z" heading of CHANGELOG.md is the version of the tree'
@@ -4926,7 +4955,7 @@ Describe 'Release 2.3.0 - report CSV, shared permission CSV and private output f
     It 'neutralizes spreadsheet formulas in the server CSV exactly as the HTML export does' {
         $runtime=New-GateRuntime -Name 'csv-formulas'
         InModuleScope PRA.Common -Parameters @{ Runtime=$runtime } {
-            foreach ($case in @(@('=1+1',"'=1+1"),@('+SUM(A1)',"'+SUM(A1)"),@('-2+3',"'-2+3"),@('@cmd',"'@cmd"),("`tx","'`tx"),("`rx","'`rx"),@('plain','plain'),@('a=b','a=b'),@('','') )) {
+            foreach ($case in @(@('=1+1',"'=1+1"),@('+SUM(A1)',"'+SUM(A1)"),@('-2+3',"'-2+3"),@('@cmd',"'@cmd"),("`tx","'`tx"),("`rx",'<0x0D>x'),@('plain','plain'),@('a=b','a=b'),@('','') )) {
                 ConvertTo-PraCsvCell $case[0] | Should -BeExactly $case[1]
             }
             ConvertTo-PraCsvCell $null | Should -BeNullOrEmpty
@@ -7436,7 +7465,7 @@ Describe 'Release 3.1.0 - X500 control through the real main (Check of one ident
         $run.MainResult.ErrorCount | Should -Be 0
         $run.MainResult.WarningCount | Should -BeGreaterThan 0
         $next=($run.MainResult.NextSteps -join "`n")
-        $next | Should -Match 'X500 missing in Exchange Online for 1 object\(s\) \(replies to old messages can bounce\): run an Entra Connect synchronisation, then check again: \.\\Invoke-PraRemoteMailbox\.ps1 -Action Check -Batch [0-9a-f]{8} '
+        $next | Should -Match 'X500 missing in Exchange Online for 1 object\(s\) \(replies to old messages can bounce\): run an Entra Connect synchronisation, then check again: \.\\Invoke-PraRemoteMailbox\.ps1 -Action Check -Batch ''?[0-9a-f]{8}''? '
         $next | Should -Match 'To roll back this batch later'
         $run.Output | Should -Match 'X500 missing in Exchange Online'
     }
@@ -7625,7 +7654,7 @@ Describe 'Release 3.1.2 - Entra Connect sync through the real main: stop before 
         $preview.ExitCode | Should -Be 0 -Because ($preview.Output + $preview.Error)
         $preview.Output | Should -Match 'AD changes already made and verified \(they are not changed again\)'
         [string]$preview.MainResult.TransferPackage | Should -BeExactly ''
-        ($preview.MainResult.NextSteps -join ' ') | Should -Match "-Action Convert -Phase AD -Mode Apply -Batch $short"
+        ($preview.MainResult.NextSteps -join ' ') | Should -Match "-Action Convert -Phase AD -Mode Apply -Batch '?$short'?"
         Use-RemoteSync $runtime 'Denied'
         $denied = Invoke-GateProcess $runtime (@{Mode='Apply'} + $arguments) -TimeoutSeconds 120
         $denied.ExitCode | Should -Be 1
@@ -7704,7 +7733,7 @@ Describe 'Release 3.1.2 - Entra Connect sync through the real main: stop before 
         $steps = @($run.MainResult.NextSteps | Where-Object { $_ -notmatch '^Global report' })
         $steps[0] | Should -Match '^AD is changed and verified\. The Entra Connect sync did not run'
         $steps[1] | Should -Match 'Run a delta sync on SRV-SYNC01'
-        $steps[2] | Should -Match '^Then continue this batch from here .*-Action Convert -Phase Cloud -Mode Apply -Batch [0-9a-f]{8}'
+        $steps[2] | Should -Match '^Then continue this batch from here .*-Action Convert -Phase Cloud -Mode Apply -Batch ''?[0-9a-f]{8}''?'
         ($steps -join "`n") | Should -Not -Match 'To roll back this batch later'
         $run.Output | Should -Match 'Not run: the Entra Connect sync cycle could not run'
         @(Get-GateWrites $runtime).Count | Should -BeGreaterThan 0
@@ -7728,10 +7757,10 @@ Describe 'Release 3.1.2 - Entra Connect sync through the real main: stop before 
         $run = Invoke-GateProcess $later @{Action='Convert';Phase='AD';Mode='Preview';CsvPath=$csv;ConfigPath=$later.ConfigPath} -TimeoutSeconds 120
         $run.ExitCode | Should -Be 1
         $run.Output | Should -Match "user1 is already converted by batch $short \(it is a remote mailbox now\): nothing was changed\. That batch can be continued: see the next steps\."
-        $run.Output | Should -Match "run:\s+\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase AD -Mode Apply -Batch $short"
+        $run.Output | Should -Match "run:\s+\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase AD -Mode Apply -Batch '?$short'?"
         $steps = @($run.MainResult.NextSteps)
         $steps[0] | Should -BeExactly 'To continue that batch (Entra Connect sync and transfer package; AD is not changed again), run:'
-        $steps[1] | Should -Match "^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase AD -Mode Apply -Batch $short -ConfigPath '.+'$" -Because 'the command is in the next steps in full, not cut'
+        $steps[1] | Should -Match "^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase AD -Mode Apply -Batch '?$short'? -ConfigPath '.+'$" -Because 'the command is in the next steps in full, not cut'
         $run.Output | Should -Match 'object user1\)' -Because 'the stop message names the object of the text, not the last object read'
         $run.Output | Should -Not -Match 'object user2\)'
         @(Get-GateWrites $later).Count | Should -Be 0
@@ -7836,9 +7865,11 @@ Describe 'Release 3.1.2 - cloud module versions, hand-over exit code, refused wr
     }
     It 'imports every Graph module with the SAME required version, and refuses before importing when no complete set exists' {
         $text = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'module\PRA.Cloud.psm1'))
-        $text | Should -Match 'Import-Module Microsoft\.Graph\.Authentication -RequiredVersion \$graphVersion'
-        $text | Should -Match 'Import-Module Microsoft\.Graph\.Users -RequiredVersion \$graphVersion'
+        # Both Graph modules go through the same verified import, each with the one version that the report chose: nothing is imported by name.
+        $text | Should -Match '(?s)foreach \(\$graphModule in @\(''Microsoft\.Graph\.Authentication'', ''Microsoft\.Graph\.Users''\)\) \{ Import-PraVerifiedModule -Module \(Get-PraVerifiedModule -Context \$Context -Name \$graphModule -RequiredVersion \$graphVersion\) \}'
+        $text | Should -Not -Match 'Import-Module Microsoft\.Graph' -Because 'a module that is imported by its name could be another copy than the one that was checked'
         $text | Should -Match 'if \(-not \$modules\.Graph\.Ok\) \{ throw \$modules\.Graph\.Message \}'
+        $text.IndexOf('if (-not $modules.Graph.Ok) { throw $modules.Graph.Message }', [StringComparison]::Ordinal) | Should -BeLessThan $text.IndexOf('Import-PraVerifiedModule -Module (Get-PraVerifiedModule -Context $Context -Name $graphModule', [StringComparison]::Ordinal) -Because 'the refusal comes before any import'
         [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'config\PraRemoteMailbox.config.psd1')) | Should -Match "MinModuleVersion\s*=\s*'3\.10\.1'"
     }
     It 'the window shows ONE Cloud modules light, with the same answer as the engine' {
@@ -7991,7 +8022,7 @@ Describe 'Release 3.1.2 - the Next steps of a package Preview, and the scope tha
         $preview.ExitCode | Should -BeIn @(0, 2) -Because ($preview.Output + $preview.Error)
         $next = @($preview.MainResult.NextSteps) -join "`n"
         $next | Should -Match ([regex]::Escape("-Action Convert -Phase Cloud -Mode Apply -Batch '" + $target + "'")) -Because 'the exact Apply command, with the package'
-        $next | Should -Not -Match '-Batch [0-9a-f]{8,32}\b' -Because 'a batch ID would not be found: the Preview extracted nothing into the backup folder'
+        $next | Should -Not -Match '-Batch ''?[0-9a-f]{8,32}\b' -Because 'a batch ID would not be found: the Preview extracted nothing into the backup folder'
         @(Get-ChildItem -LiteralPath $cloud.State.BackupFolder -Directory -ErrorAction SilentlyContinue | Where-Object Name -Like 'Batch-*').Count | Should -Be 0
         # The same Preview from a bare file name (the package is in the Inbox of the cloud server): the command repeats what was typed.
         $inbox = Join-Path $cloud.State.BackupFolder 'Inbox'; $null = New-Item -ItemType Directory -Path $inbox -Force
@@ -8432,11 +8463,11 @@ Describe 'Release 3.1.3 - package files, sync wording, rollback command, Preview
         Copy-Item -LiteralPath $zip, ($zip + '.sha256') -Destination $drop
         $second = Invoke-GateProcess $cloud @{Action='Convert';Phase='Cloud';Mode='Apply';Force=$true;ConfigPath=$cloud.ConfigPath;Batch=(Join-Path $drop ([IO.Path]::GetFileName($zip)))} -TimeoutSeconds 120
         $second.ExitCode | Should -BeIn @(0, 2) -Because ($second.Output + $second.Error)
-        (@($second.MainResult.NextSteps) -join "`n") | Should -Match 'To roll back this batch later, on the AD server \(Preview first, then the same command with -Mode Apply\): \.\\Invoke-PraRemoteMailbox\.ps1 -Action Recover -Phase AD -Batch [0-9a-f]{8}$'
+        (@($second.MainResult.NextSteps) -join "`n") | Should -Match 'To roll back this batch later, on the AD server \(Preview first, then the same command with -Mode Apply\): \.\\Invoke-PraRemoteMailbox\.ps1 -Action Recover -Phase AD -Batch ''?[0-9a-f]{8}''?$'
         # A single-server batch keeps the plain rollback command (the one server does both parts).
         $both = New-GateRuntime -Name 'rollback-313b-both'
         $done = Invoke-GateProcess $both @{Action='Convert';Phase='Both';Mode='Apply';Force=$true;ConfigPath=$both.ConfigPath} -TimeoutSeconds 120
-        (@($done.MainResult.NextSteps) -join "`n") | Should -Match 'To roll back this batch later: \.\\Invoke-PraRemoteMailbox\.ps1 -Action Recover -Batch [0-9a-f]{8}'
+        (@($done.MainResult.NextSteps) -join "`n") | Should -Match 'To roll back this batch later: \.\\Invoke-PraRemoteMailbox\.ps1 -Action Recover -Batch ''?[0-9a-f]{8}''?'
     }
     It 'a Preview that knows that the Apply will be refused says what to fix before it proposes the Apply (<Mode>)' -ForEach @(
         @{ Mode = 'Denied';      Fix = 'give this account the rights named in the warning above' }
@@ -8627,7 +8658,7 @@ Describe 'Release 3.1.3 - failures told in words, a Check that ran to the end, t
         $run.Output | Should -Match 'Convert stopped - see the errors below'
         $steps = @($run.MainResult.NextSteps)
         $steps[0] | Should -BeExactly 'Microsoft 365 did not answer from this machine. Nothing was changed: run the Preview again when the connection works:'
-        $steps[1] | Should -Match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase Cloud -Batch [0-9a-f]{8}'
+        $steps[1] | Should -Match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase Cloud -Batch ''?[0-9a-f]{8}''?'
         $steps[1] | Should -Not -Match '-Mode Apply'
     }
     It 'an Apply of the cloud phase that cannot reach Microsoft 365 keeps an accurate message and proposes the same command again' {
@@ -8645,7 +8676,7 @@ Describe 'Release 3.1.3 - failures told in words, a Check that ran to the end, t
         $at = [array]::IndexOf($steps, 'Microsoft 365 did not answer from this machine. What this run already did is kept: run the same command again when the connection works:')
         $at | Should -BeGreaterOrEqual 0 -Because ($steps -join "`n")
         $steps[$at + 1] | Should -Match ('^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase Cloud -Mode Apply -Batch ' + [regex]::Escape("'" + (Join-Path $drop ([IO.Path]::GetFileName($zip))) + "'")) -Because 'the command is the one that was typed: the package path, not the batch ID'
-        $steps[$at + 1] | Should -Not -Match '-Batch [0-9a-f]{32}'
+        $steps[$at + 1] | Should -Not -Match '-Batch ''?[0-9a-f]{32}'
     }
     It 'a Check given an account name whose domain controller does not answer: plain message, an error and not "not as expected", the raw text in the log only, the Next steps' {
         $runtime = New-GateRuntime -Name 'check-dc-down-313c' -Case 'AdServerDown'
@@ -8766,7 +8797,7 @@ Describe 'Release 3.1.3 - rerun commands and error counts after a failure (real 
         $steps = @($run.MainResult.NextSteps)
         $at = [array]::IndexOf($steps, 'Microsoft 365 did not answer from this machine. What this run already did is kept: run the same command again when the connection works:')
         $at | Should -BeGreaterOrEqual 0 -Because ($steps -join "`n")
-        $steps[$at + 1] | Should -Match ('^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase Cloud -Mode Apply -Batch ' + $short + ' -ConfigPath ')
+        $steps[$at + 1] | Should -Match ('^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase Cloud -Mode Apply -Batch ''?' + $short + '''? -ConfigPath ')
     }
     It 'the Error block and the Result line count the same errors, and the stop line of a sign-in failure names the service, not the last object' {
         $runtime = New-GateRuntime -Name 'count-313d' -Case 'CloudConnectFailure'
@@ -8816,7 +8847,7 @@ Describe 'Release 3.1.3 - rerun commands and error counts after a failure (real 
         $run.Output | Should -Match ([regex]::Escape('Microsoft 365 did not answer: the cloud part of this batch is not complete; Active Directory is done, see the next steps.'))
         $steps = @($run.MainResult.NextSteps | Where-Object { $_ -notmatch '^Global report' })
         $steps[0] | Should -BeExactly 'Microsoft 365 did not answer from this machine. What this run already did is kept (Active Directory is changed and verified): run the Exchange Online part when the connection works:'
-        $steps[1] | Should -Match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase Cloud -Mode Apply -Batch [0-9a-f]{8} -ConfigPath '
+        $steps[1] | Should -Match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase Cloud -Mode Apply -Batch ''?[0-9a-f]{8}''? -ConfigPath '
         $steps[1] | Should -Not -Match '-Phase Both'
         $run.Output | Should -Match 'run the Exchange Online part when the connection works'
     }
@@ -8829,7 +8860,7 @@ Describe 'Release 3.1.3 - rerun commands and error counts after a failure (real 
         $run.Output | Should -Not -Match 'run it again with the same command'
         $steps = @($run.MainResult.NextSteps | Where-Object { $_ -notmatch '^Global report' })
         $steps[0] | Should -BeExactly 'What this run already did is kept (Active Directory is changed and verified). Fix the problem named above, then run the Exchange Online part:'
-        $steps[1] | Should -Match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase Cloud -Mode Apply -Batch [0-9a-f]{8} -ConfigPath '
+        $steps[1] | Should -Match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase Cloud -Mode Apply -Batch ''?[0-9a-f]{8}''? -ConfigPath '
         # The cloud pre-check that refuses before any AD write is another case: nothing was written and the existing text stays.
         $before = New-GateRuntime -Name 'both-before-313d' -Case 'CloudPreflightFailure'
         $refused = Invoke-GateProcess $before @{Action='Convert';Phase='Both';Mode='Apply';Force=$true;ConfigPath=$before.ConfigPath} -TimeoutSeconds 120
@@ -8846,8 +8877,8 @@ Describe 'Release 3.1.3 - rerun commands and error counts after a failure (real 
         $run.Output | Should -Match ([regex]::Escape('the cloud part of this batch is not complete; Active Directory is done, see the next steps.'))
         $steps = @($run.MainResult.NextSteps | Where-Object { $_ -notmatch '^Global report' })
         $steps[0] | Should -BeExactly 'What this run already did is kept (Active Directory is changed and verified). Fix the problem named above, then run the Exchange Online part:'
-        $steps[1] | Should -Match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Recover -Phase Cloud -Mode Apply -Batch [0-9a-f]{8} -ConfigPath '
-        $steps[1] | Should -Not -Match ('-Batch ' + [string]$ad.MainResult.BatchId) -Because 'the Recover batch is continued, not the Convert batch'
+        $steps[1] | Should -Match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Recover -Phase Cloud -Mode Apply -Batch ''?[0-9a-f]{8}''? -ConfigPath '
+        $steps[1] | Should -Not -Match ('-Batch ''?' + [string]$ad.MainResult.BatchId) -Because 'the Recover batch is continued, not the Convert batch'
     }
 }
 Describe 'Release 3.1.3 - every stop ends with a next step, and the Error block shows the errors (real main, synthetic)' -Tag 'Release313e' {
@@ -8879,7 +8910,7 @@ Describe 'Release 3.1.3 - every stop ends with a next step, and the Error block 
         $steps.Count | Should -Be 3 -Because ($steps -join "`n")
         $steps[0] | Should -BeExactly $global:PraGate.Sync313e
         $steps[1] | Should -BeExactly 'What this run already did is kept: run the same command again:'
-        $steps[2] | Should -Match ('^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase Cloud -Mode Apply -Batch ' + $short + ' -ConfigPath ')
+        $steps[2] | Should -Match ('^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase Cloud -Mode Apply -Batch ''?' + $short + '''? -ConfigPath ')
         $run.Output | Should -Match ([regex]::Escape('What this run already did is kept: run the same command again:')) -Because 'the Next block is printed'
         # The Error block lists the errors of the objects first, the stop of the run last.
         $first = $run.Output.LastIndexOf('user1@gate.invalid: still not in the expected state'); $second = $run.Output.LastIndexOf('user2@gate.invalid: still not in the expected state'); $stop = $run.Output.LastIndexOf("Stopped at step 'Cloud'")
@@ -8899,7 +8930,7 @@ Describe 'Release 3.1.3 - every stop ends with a next step, and the Error block 
         $steps = @($run.MainResult.NextSteps | Where-Object { $_ -notmatch '^Global report' })
         $steps[0] | Should -BeExactly $global:PraGate.Sync313e
         $steps[1] | Should -BeExactly 'What this run already did is kept: run the same command again:'
-        $steps[2] | Should -Match ('^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Recover -Phase Cloud -Mode Apply -Batch ' + $short + ' -ConfigPath ')
+        $steps[2] | Should -Match ('^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Recover -Phase Cloud -Mode Apply -Batch ''?' + $short + '''? -ConfigPath ')
     }
     It 'the Error block shows the object errors first (five, then how many more) and the stop of the run last' {
         $runtime = New-GateRuntime -Name 'many-errors-313e' -Shared13 -TrusteeCount 3 -Case 'CloudWaitTimeout'
@@ -8922,7 +8953,7 @@ Describe 'Release 3.1.3 - every stop ends with a next step, and the Error block 
         $short = [string]$ad.MainResult.BatchId
         $run = Invoke-GateProcess $runtime @{Action='Convert';Phase='Cloud';Mode='Preview';ConfigPath=$runtime.ConfigPath;Batch=$short} -TimeoutSeconds 120
         $run.ExitCode | Should -Be 1 -Because ($run.Output + $run.Error)
-        Assert-Next313e $run 'Nothing was changed. Fix the problem named above, then run the Preview again:' ('^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase Cloud -Batch ' + $short + ' -ConfigPath ')
+        Assert-Next313e $run 'Nothing was changed. Fix the problem named above, then run the Preview again:' ('^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase Cloud -Batch ''?' + $short + '''? -ConfigPath ')
     }
     It 'a Check that finds objects not in the expected state proposes the sync, then the Check again' {
         $runtime = New-GateRuntime -Name 'check-not-expected-313e' -Case 'CheckNotExpected'
@@ -8940,9 +8971,9 @@ Describe 'Release 3.1.3 - every stop ends with a next step, and the Error block 
         @(Get-GateWrites $runtime).Count | Should -BeGreaterThan 0
         $steps = @($run.MainResult.NextSteps)
         $steps[0] | Should -Match '^Active Directory was changed for [0-9]+ object\(s\) before the stop \(see the journal and the backup named above\) and none of them is verified\. Do not run the Apply again before reading what is left\. To put them back as they were, roll the batch back \(run the Preview first, then the same command with -Mode Apply\):$'
-        $steps[1] | Should -Match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Recover -Batch [0-9a-f]{8} -ConfigPath '
+        $steps[1] | Should -Match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Recover -Batch ''?[0-9a-f]{8}''? -ConfigPath '
         $steps[1] | Should -Not -Match '-Mode Apply'
-        $steps[3] | Should -Match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Check -Batch [0-9a-f]{8} -ConfigPath '
+        $steps[3] | Should -Match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Check -Batch ''?[0-9a-f]{8}''? -ConfigPath '
         $run.Output | Should -Match 'roll the batch back'
     }
     It 'a stop before anything was written ends with the same command, as typed (usage, batch not found, cloud pre-check)' {
@@ -9796,7 +9827,7 @@ Describe 'Release 3.2.0 - a run stopped from outside ends FAIL with exit code 1 
         $run.Output | Should -Match '1 done . 1 pending . 1 error\(s\) . 0 skipped'
         $batch = [regex]::Match($run.Output, '(?m)^\s*\S+\s+Batch\s+(?<id>[0-9a-f]{8})\s*$').Groups['id'].Value
         $batch | Should -Match '^[0-9a-f]{8}$' -Because $run.Output
-        $run.Output | Should -Match ('-Action Convert -Phase AD -Mode Apply -Batch ' + $batch + ' -ConfigPath')
+        $run.Output | Should -Match ('-Action Convert -Phase AD -Mode Apply -Batch ''?' + $batch + '''? -ConfigPath')
         $state = @(Get-ChildItem -LiteralPath $runtime.State.BackupFolder -Recurse -File -Filter 'State-*.json')
         $state.Count | Should -Be 1
         $proof = [IO.File]::ReadAllText($state[0].FullName) | ConvertFrom-Json -DateKind String
@@ -9814,10 +9845,10 @@ Describe 'Release 3.2.0 - a run stopped from outside ends FAIL with exit code 1 
         $batch = [regex]::Match($run.Output, '(?m)^\s*\S+\s+Batch\s+(?<id>[0-9a-f]{8})\s*$').Groups['id'].Value
         $batch | Should -Match '^[0-9a-f]{8}$' -Because $run.Output
         $run.Output | Should -Match 'Active Directory was changed for 2 object\(s\) before the stop \(see the journal and the backup named above\) and all 2 were verified: the stop came after the verification\. To go on with this batch \(the verified objects are not changed again: it runs the Entra Connect synchronisation and writes the transfer package\), run:'
-        $run.Output | Should -Match ('-Action Convert -Phase AD -Mode Apply -Batch ' + $batch + ' -ConfigPath ')
+        $run.Output | Should -Match ('-Action Convert -Phase AD -Mode Apply -Batch ''?' + $batch + '''? -ConfigPath ')
         $run.Output | Should -Match 'To put them back as they were, roll the batch back \(run the Preview first, then the same command with -Mode Apply\):'
-        $run.Output | Should -Match ('-Action Recover -Batch ' + $batch + ' -ConfigPath ')
-        $run.Output | Should -Match ('-Action Check -Batch ' + $batch + ' -ConfigPath ')
+        $run.Output | Should -Match ('-Action Recover -Batch ''?' + $batch + '''? -ConfigPath ')
+        $run.Output | Should -Match ('-Action Check -Batch ''?' + $batch + '''? -ConfigPath ')
         $run.Output | Should -Not -Match 'none of them is verified'
     }
     It 'a Phase Both Apply stopped in the cloud wait: no object is a success, the phase data says Failed, the Exchange Online part is the next step' {
@@ -9828,7 +9859,7 @@ Describe 'Release 3.2.0 - a run stopped from outside ends FAIL with exit code 1 
         $run.Output | Should -Not -Match '(?m)^\s*RESULT: PASS\s*$'
         $run.Output | Should -Match '0 done . 2 pending . 1 error\(s\) . 0 skipped'
         $run.Output | Should -Match 'the run was interrupted before it finished'
-        $run.Output | Should -Match '-Action Convert -Phase Cloud -Mode Apply -Batch [0-9a-f]{8} -ConfigPath'
+        $run.Output | Should -Match '-Action Convert -Phase Cloud -Mode Apply -Batch ''?[0-9a-f]{8}''? -ConfigPath'
         $data = @(Get-ChildItem -LiteralPath $runtime.State.BackupFolder -Recurse -File -Filter 'PhaseData-*.json')
         $data.Count | Should -Be 1
         $phase = [IO.File]::ReadAllText($data[0].FullName) | ConvertFrom-Json -DateKind String
@@ -9986,7 +10017,7 @@ Describe 'Release 3.2.0 - a Convert batch stopped at its first error is continue
         $refused = Invoke-GateProcess $global:PraGate.R2 @{Action='Convert';Phase='AD';Mode='Preview';CsvPath=$global:PraGate.R2Csv;ConfigPath=$global:PraGate.R2.ConfigPath} -TimeoutSeconds 120
         $refused.ExitCode | Should -Be 1 -Because ($refused.Output + $refused.Error)
         $refused.Output | Should -Match ('is already converted by batch ' + $global:PraGate.R2Id.Substring(0, 8))
-        $refused.Output | Should -Match ('-Action Convert -Phase AD -Mode Apply -Batch ' + $global:PraGate.R2Id.Substring(0, 8))
+        $refused.Output | Should -Match ('-Action Convert -Phase AD -Mode Apply -Batch ''?' + $global:PraGate.R2Id.Substring(0, 8))
         $rest = Invoke-GateProcess $global:PraGate.R2 @{Action='Convert';Phase='AD';Mode='Preview';CsvPath=$global:PraGate.R2Rest;ConfigPath=$global:PraGate.R2.ConfigPath} -TimeoutSeconds 120
         $rest.ExitCode | Should -Be 0 -Because ($rest.Output + $rest.Error)
         $rest.MainResult.PlannedCount | Should -Be 7
@@ -10008,7 +10039,7 @@ Describe 'Release 3.2.0 - a Convert batch stopped at its first error is continue
         $at.Count | Should -Be 1 -Because ($steps -join "`n")
         ($steps -join "`n") | Should -Match '-Action Convert -Phase AD -CsvPath ''[^'']*ToConvert-'
         ($steps -join "`n") | Should -Match '1 object\(s\) may be partly changed: user3\.'
-        ($steps -join "`n") | Should -Match ('-Action Recover -Batch ' + $short + ' -ConfigPath')
+        ($steps -join "`n") | Should -Match ('-Action Recover -Batch ''?' + $short + '''? -ConfigPath')
         $csv = [regex]::Match(($steps -join "`n"), 'with the file (?<p>[^ ]+\.csv), which lists only them').Groups['p'].Value
         Test-Path -LiteralPath $csv | Should -BeTrue -Because ($steps -join "`n")
         @(Import-Csv -LiteralPath $csv).Identity -join ',' | Should -BeExactly 'user4,user5,user6,user7,user8,user9'
@@ -10062,7 +10093,7 @@ Describe 'Release 3.2.0 - a Convert batch stopped at its first error is continue
             $run = Invoke-GateProcess $global:PraGate.R2 @{Action='Convert';Phase=$phase;Mode='Apply';Force=$true;ConfigPath=$global:PraGate.R2.ConfigPath;Batch=$short} -TimeoutSeconds 120
             $run.ExitCode | Should -Be 1 -Because ($run.Output + $run.Error)
             $run.Output | Should -Match ('Convert batch ' + $short + ' cannot be resumed: Recover batch [0-9a-f]{8} already rolled back objects of it') -Because $phase
-            ($run.MainResult.NextSteps -join "`n") | Should -Match '-Action Check -Batch [0-9a-f]{8} -Expect Deprovisioned' -Because $phase
+            ($run.MainResult.NextSteps -join "`n") | Should -Match '-Action Check -Batch ''?[0-9a-f]{8}''? -Expect Deprovisioned' -Because $phase
             ($run.MainResult.NextSteps -join "`n") | Should -Match '-Action Convert -Phase AD -ConfigPath' -Because $phase
             $run.Output | Should -Not -Match 'Copy these two files'
         }
@@ -12107,7 +12138,7 @@ Describe 'Release 3.2.0 - Recover from the journal when the State file is unread
             $run.Output | Should -Match 'Recover of batch [0-9a-f]{8} cannot go on: its AD proof is partial but unusable .* line\(s\) of its journal cannot be read, so the objects that the batch wrote cannot be told for certain\. Nothing was changed\.'
             $steps = @($run.MainResult.NextSteps)
             $steps[0] | Should -Match 'has [0-9]+ line\(s\) that cannot be read'
-            @($steps | Where-Object { $_ -match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Recover .*-Batch [0-9a-f]{8} .*-Identity ''' }).Count | Should -Be 1
+            @($steps | Where-Object { $_ -match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Recover .*-Batch ''?[0-9a-f]{8}''? .*-Identity ''' }).Count | Should -Be 1
             @($steps | Where-Object { $_ -match 'restore the attributes of the objects from that backup file by hand' }).Count | Should -Be 1
             $named = Invoke-GateProcess $global:PraGate.R4 -Certificate @{Action='Recover';Phase='AD';Mode='Preview';ConfigPath=$global:PraGate.R4.ConfigPath;Batch=$short;Identity='user5'} -TimeoutSeconds 120
             $named.ExitCode | Should -Be 0 -Because ($named.Output + $named.Error)
@@ -12216,7 +12247,7 @@ Describe 'Release 3.2.0 - a partial batch whose proof cannot be used is rolled b
             @(Get-GateWrites $global:PraGate.R3).Count | Should -Be $before
             $steps = @($run.MainResult.NextSteps); $joined = $steps -join "`n"
             $joined | Should -Match ([regex]::Escape($global:PraGate.R3Json))
-            $joined | Should -Match ('-Action Recover .*-Batch ' + $short + '.*-Identity ''user1''')
+            $joined | Should -Match ('-Action Recover .*-Batch ''?' + $short + '''?.*-Identity ''user1''')
             $joined | Should -Match 'restore the attributes of the objects from that backup file by hand'
             $one = Invoke-GateProcess $global:PraGate.R3 -Certificate @{Action='Recover';Phase='AD';Mode='Preview';ConfigPath=$global:PraGate.R3.ConfigPath;Batch=$short;Identity='USER1'} -TimeoutSeconds 120
             $one.ExitCode | Should -Be 0 -Because ($one.Output + $one.Error)
@@ -12498,6 +12529,22 @@ Export-ModuleMember -Function Get-EXORecipient, Get-EXOMailbox, Get-Mailbox, Get
         $row.RetentionVerdict | Should -BeExactly 'NoMailbox'
         $row.CloudDetail | Should -Match 'No mailbox of this object to retain: the only inactive mailbox with this UPN is not this object''s mailbox'
     }
+    It 'the warning about an inactive mailbox of an earlier account lists it without a filter when the UPN holds an apostrophe' {
+        $context = New-GateContext $global:PraGate.R10Runtime -Mode Preview -Action Check
+        $context.Config.Cloud = @{ CheckMailbox = $true; CheckLicense = $false; MailboxCheckVia = 'Exo'; RequiredSkuPartNumber = ''; IdentityCheck = 'Off'; TenantId = '20000000-0000-0000-0000-000000000002' }
+        $context.Config.Retention = @{ Enabled = $true; PolicyGuid = '40000000-0000-0000-0000-000000000004'; PolicyName = ''; UseComplianceSession = $false }
+        $context.LogFile = Join-Path $global:PraGate.R10Runtime.Root 'logs\retention-earlier-quote.log'
+        $global:PraGate.R10Context = $context; $global:PraGate.R10Rows = @(New-R10Row -Upn "o'brien@gate.invalid")
+        InModuleScope PRA.Cloud {
+            Mock Connect-PraCloudSession { param($Context) $Context['_PraCloudSession'] = @{ Graph = $false; Exo = $true; Subprocess = $false; Binding = $global:PraGate.R10Binding } }
+            Mock Close-PraCloudSession { }
+            Mock Invoke-PraExo { @{ Found = $false; Type = $null; Holds = @(); IsInactive = $false; Litigation = $false; RetentionHold = $false; EarlierAccount = $true } }
+            Invoke-PraRetentionCheck $global:PraGate.R10Context $global:PraGate.R10Rows
+        }
+        $row = $global:PraGate.R10Rows[0]
+        $row.Warnings | Should -Match ([regex]::Escape("To see it, run: Get-EXOMailbox -InactiveMailboxOnly -Properties UserPrincipalName,ExternalDirectoryObjectId,ExchangeGuid,WhenSoftDeleted -ResultSize Unlimited | Where-Object { `$_.UserPrincipalName -eq 'o''brien@gate.invalid' } | Format-List Name,"))
+        $row.Warnings | Should -Not -Match '-Filter'
+    }
     It 'a failure that ends the cloud phase half way keeps the rows that finished and makes an error only of the others' {
         $global:PraGate.R10Rows = New-R10Rows 3
         InModuleScope PRA.Cloud {
@@ -12777,6 +12824,42 @@ Describe 'Release 3.2.0 - the journal fallback and the phase data limits (produc
         $global:PraGate.R10Warning | Should -Match ([regex]::Escape('with its Preview first: .\Invoke-PraRemoteMailbox.ps1 -Action Recover -Batch a1b2c3d4 -ConfigPath ''C:\x.psd1'' -Identity <sAMAccountName>, then the same command with -Mode Apply.'))
         $global:PraGate.R10Warning | Should -Match 'Or restore it by hand from the backup file of the batch\.$'
         foreach ($key in 'R10Path2', 'R10Context', 'R10Warning') { $global:PraGate.Remove($key) }
+    }
+    It 'the commands that the Directory module writes without the command line of the entry script give back the exact batch ID as a string (<Id>)' -ForEach @(
+        @{ Id = '96829e48' }, @{ Id = '00123456' }, @{ Id = '1234567d' }, @{ Id = '0b101101' }, @{ Id = '12e4abcd' }, @{ Id = 'abcd1234' }, @{ Id = 'ABCD1234' }
+    ) {
+        $path = Join-Path $global:PraGate.Root ('Journal-' + $Id + 'a1b2c3d4e5f6a7b8c9d0e1f2.jsonl')
+        [IO.File]::WriteAllText($path, "garbage`r`n", (New-Object Text.UTF8Encoding($false)))
+        $global:PraGate.R10Path2 = $path
+        $global:PraGate.R10Context = @{ Warnings = 0; WarningList = (New-Object 'Collections.Generic.List[object]'); CurrentIdentity = ''; LogFile = '' }
+        $global:PraGate.R10Id = $Id
+        $savedEventFile = $env:PRA_EVENT_FILE; $env:PRA_EVENT_FILE = ''
+        try {
+            $global:PraGate.R10Steps = @(InModuleScope PRA.Directory {
+                Mock Write-PraItem { $global:PraGate.R10Warning = $Text }
+                $null = Get-PraJournalTouchedObject -Path $global:PraGate.R10Path2 -Context $global:PraGate.R10Context
+                $global:PraGate.R10Warning
+                Get-PraContinueStep -Context @{} -BatchId $global:PraGate.R10Id
+            })
+        }
+        finally { $env:PRA_EVENT_FILE = $savedEventFile }
+        $read = {
+            param([string]$Command)
+            $elements = [Management.Automation.Language.Parser]::ParseInput($Command, [ref]$null, [ref]$null).Find({ param($n) $n -is [Management.Automation.Language.CommandAst] }, $true).CommandElements
+            for ($index = 1; $index -lt ($elements.Count - 1); $index++) {
+                if ($elements[$index] -is [Management.Automation.Language.CommandParameterAst] -and $elements[$index].ParameterName -ceq 'Batch') { return $elements[$index + 1] }
+            }
+        }
+        $steps = @($global:PraGate.R10Steps)
+        foreach ($key in 'R10Path2', 'R10Context', 'R10Warning', 'R10Id', 'R10Steps') { $global:PraGate.Remove($key) }
+        $commands = @([regex]::Match([string]$steps[0], '\.\\Invoke-PraRemoteMailbox\.ps1 -Action Recover -Batch \S+').Value) + @($steps | Where-Object { $_ -match '^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Convert -Phase AD ' })
+        $commands.Count | Should -Be 2 -Because ($steps -join ' | ')
+        foreach ($command in $commands) {
+            $element = & $read $command
+            $element | Should -BeOfType ([Management.Automation.Language.StringConstantExpressionAst]) -Because $command
+            $element.Value | Should -BeOfType ([string]) -Because $command
+            $element.Value | Should -BeExactly $Id -Because $command
+        }
     }
     It 'a Recover batch whose journal has a line that cannot be read counts as having rolled back every object, so a Convert is refused rather than guessed' {
         $root = Join-Path $global:PraGate.Root ('recover-damaged-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
@@ -13920,7 +14003,7 @@ Describe 'Release 3.2.0 - the retention check before a Recover in the entry scri
         $run.Output | Should -Match '1 mailbox\(es\) held, 1 not held by the retention policy, 0 not checked\. The Apply will be refused as things stand'
         $next = @($run.MainResult.NextSteps) -join "`n"
         $next | Should -Match 'The Apply would be refused as things stand\. First make the retention policy hold the mailboxes named above'
-        $next | Should -Match '-Action Check -Batch [0-9a-f]{8}.* -Expect Retained'
+        $next | Should -Match '-Action Check -Batch ''?[0-9a-f]{8}.* -Expect Retained'
         $next | Should -Match 'add -AcceptRetentionRisk to the Apply command'
         @($run.MainResult.Warnings).Count | Should -BeGreaterThan 1
         @(Get-GateWrites $runtime).Count | Should -Be 0
@@ -13937,7 +14020,7 @@ Describe 'Release 3.2.0 - the retention check before a Recover in the entry scri
         @(Get-ChildItem -LiteralPath $runtime.State.BackupFolder -Recurse -File).Count | Should -Be $before
         $next = @($run.MainResult.NextSteps)
         ($next -join "`n") | Should -Match 'Connect-IPPSSession; \(Get-RetentionCompliancePolicy -Identity ''PRA-Converted-Retention''\)\.Guid'
-        @($next | Where-Object { $_ -match '-Action Check -Batch [0-9a-f]{8}.* -Expect Retained$' }).Count | Should -Be 1
+        @($next | Where-Object { $_ -match '-Action Check -Batch ''?[0-9a-f]{8}.* -Expect Retained$' }).Count | Should -Be 1
         @($next | Where-Object { $_ -match '-Action Recover -Phase AD -Batch ' -and $_ -notmatch '-Mode Apply' }).Count | Should -Be 1
         @($next | Where-Object { $_ -match '-Action Recover -Phase AD -Mode Apply -Batch .* -AcceptRetentionRisk$' }).Count | Should -Be 1
         ($next -join "`n") | Should -Match 'Retention\.CheckBeforeRecover = \$false'
@@ -14277,6 +14360,21 @@ Describe 'Release 3.2.0 - the retention proof of the cloud server: written intac
         Remove-Item -LiteralPath 'Function:\New-E320Folder', 'Function:\New-E320Objects', 'Function:\New-E320Rows2' -ErrorAction SilentlyContinue
         $global:PraGate.Remove('E320BatchId')
     }
+    It 'counts the objects of the whole proof that have no mailbox in NoMailboxCount, whatever the rows that the call asks about: a proof of 3 objects and a Recover of 1' {
+        $folder = New-E320Folder
+        $objects = @((New-E320Objects 1 -Verdict 'Covered') + [pscustomobject]@{ ObjectGuid = '00000000-0000-0000-0000-000000000002'; Upn = 'User2@Contoso.Invalid'; Verdict = 'NoMailbox' } + [pscustomobject]@{ ObjectGuid = '00000000-0000-0000-0000-000000000003'; Upn = 'User3@Contoso.Invalid'; Verdict = 'NoMailbox' })
+        $null = Write-PraRetentionProof -Folder $folder -BatchId $global:PraGate.E320BatchId -SourceBackupHash 'abc' -Environment 'Prod' -Object $objects
+        $one = Get-PraRetentionProof -Folder @($folder) -BatchId $global:PraGate.E320BatchId -Environment 'PROD' -MaxAgeHours 24 -Row @([pscustomobject]@{ ObjectGuid = '00000000-0000-0000-0000-000000000002'; UserPrincipalName = 'user2@contoso.invalid' })
+        $one.Complete | Should -BeTrue
+        $one.ObjectCount | Should -Be 3
+        $one.CoveredCount | Should -Be 1
+        $one.NoMailboxCount | Should -Be 2 -Because 'it counts the proof, like ObjectCount and CoveredCount'
+        @($one.NoMailbox).Count | Should -Be 1 -Because 'it lists the objects of this Recover'
+        ([int]$one.CoveredCount + [int]$one.NoMailboxCount) | Should -Be $one.ObjectCount
+        $all = Get-PraRetentionProof -Folder @($folder) -BatchId $global:PraGate.E320BatchId -Environment 'PROD' -MaxAgeHours 24
+        $all.NoMailboxCount | Should -Be 2
+        @($all.NoMailbox).Count | Should -Be 2
+    }
     It 'writes the proof and its checksum file, never replaces a file, and reads it back whatever the letter case of the batch, the Environment and the UPNs' {
         $folder = New-E320Folder
         $written = Write-PraRetentionProof -Folder $folder -BatchId $global:PraGate.E320BatchId -SourceBackupHash 'abc' -Environment 'Prod' -PolicyGuid @('40000000000000000000000000000004') -Object (New-E320Objects 3)
@@ -14467,7 +14565,7 @@ Describe 'Release 3.2.0 - the retention proof in the entry script: the Check on 
         Test-Path -LiteralPath $proof | Should -BeTrue
         $run = Invoke-GateProcess $runtime @{Action='Recover';Mode='Apply';Phase='AD';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=$bundles.Source}
         $run.ExitCode | Should -BeIn @(0, 2)
-        $run.Output | Should -Match 'Retention: accepted from the retention proof RetentionProof-[0-9a-f]{32}-\d{17}\.json \(1(\.\d)? hours old, written by a Check on the cloud server\): the 2 object\(s\) that carry the retention tag are covered'
+        $run.Output | Should -Match 'Retention: accepted from the retention proof RetentionProof-[0-9a-f]{32}-\d{17}\.json \(1(\.\d)? hours old, written by a Check on the cloud server\): the 2 object\(s\) that carry the retention tag are covered or have no mailbox to retain'
         @($run.Events | Where-Object Operation -eq 'RetentionGate-SyntheticBarrier').Count | Should -Be 0
         @(Get-GateWrites $runtime).Count | Should -BeGreaterThan 0
         @($run.MainResult.Issues).Count | Should -Be 0
@@ -14493,7 +14591,7 @@ Describe 'Release 3.2.0 - the retention proof in the entry script: the Check on 
         $run.Output | Should -Match ('No retention proof stands in for the check: .*' + $Reason)
         @(Get-GateWrites $runtime).Count | Should -Be 0
         $next = @($run.MainResult.NextSteps)
-        @($next | Where-Object { $_ -match '-Action Check -Batch [0-9a-f]{8}.* -Expect Retained$' }).Count | Should -Be 1
+        @($next | Where-Object { $_ -match '-Action Check -Batch ''?[0-9a-f]{8}.* -Expect Retained$' }).Count | Should -Be 1
         if ($Why -ceq 'tampered') {
             ($next -join "`n") | Should -Match ('Copy both files again, RetentionProof-\.\.\.json and its \.sha256 file, from the Backups\\Outbox folder of the cloud server to the folder ' + [regex]::Escape((Join-Path $runtime.State.BackupFolder 'Inbox')) + ' of this server')
             ($next -join "`n") | Should -Match 'An older proof never stands in for it'
@@ -14503,7 +14601,7 @@ Describe 'Release 3.2.0 - the retention proof in the entry script: the Check on 
             ($next -join "`n") | Should -Match ('Copy those two files to the folder ' + [regex]::Escape((Join-Path $runtime.State.BackupFolder 'Inbox')) + ' of this server')
             ($next -join "`n") | Should -Match 'as many hours as its own Retention\.ProofMaxAgeHours says \(24\)'
         }
-        @($next | Where-Object { $_ -match '-Action Check -Batch [0-9a-f]{8}.* -Expect Retained$' })[0] | Should -Not -Match '-ConfigPath' -Because 'the command is for the cloud server, which has its own configuration file'
+        @($next | Where-Object { $_ -match '-Action Check -Batch ''?[0-9a-f]{8}.* -Expect Retained$' })[0] | Should -Not -Match '-ConfigPath' -Because 'the command is for the cloud server, which has its own configuration file'
         $next[-1] | Should -Match '-Action Recover -Phase AD -Mode Apply -Batch .* -AcceptRetentionRisk$' -Because 'the override is the last line'
     }
     It 'is blocked by a proof of another batch, and by no proof at all, with the same way out' {
@@ -14550,7 +14648,7 @@ Describe 'Release 3.2.0 - the retention proof in the entry script: the Check on 
         $found.Missing.Count | Should -Be 1
         $nextText = @($check.MainResult.NextSteps) -join "`n"
         $nextText | Should -Match 'copy these two files to its Backups\\Inbox folder: .* The AD server accepts a proof for as many hours as its own Retention\.ProofMaxAgeHours says'
-        $nextText | Should -Match '-Action Recover -Phase AD -Batch [0-9a-f]{8}'
+        $nextText | Should -Match '-Action Recover -Phase AD -Batch ''?[0-9a-f]{8}''?'
         $runtime.State.Case = 'RetentionVerdictsAll'; Save-E320State2 $runtime
         $again = Invoke-GateProcess $runtime @{Action='Check';Mode='Preview';Expect='Retained';Once=$true;ConfigPath=$runtime.ConfigPath;Batch=$bundles.Source}
         $again.Output | Should -Match 'Retention proof written: 2 of 2 object\(s\) covered'
@@ -14873,7 +14971,9 @@ Describe 'Release 3.2.0 - the retention check reads the tagged active mailboxes 
 if ($env:PRA_GATE_NONET -cne 'SYNTHETIC-NO-NETWORK') { throw 'Synthetic interlock absent.' }
 function Get-EXOMailbox { [CmdletBinding()]param($Identity, $ExternalDirectoryObjectId, $UserPrincipalName, $Filter, $Properties, $ResultSize, [switch]$InactiveMailboxOnly) throw 'SYNTHETIC BLOCK: EXO mailbox' }
 function Get-ConnectionInformation { [CmdletBinding()]param() [pscustomobject]@{ TenantID = '20000000-0000-0000-0000-000000000002'; State = 'Connected'; TokenStatus = 'Active'; ConnectionId = '30000000-0000-0000-0000-000000000003'; ModuleName = $global:PraGate.G320Path } }
-Export-ModuleMember -Function Get-EXOMailbox, Get-ConnectionInformation
+function Get-EXORecipient { [CmdletBinding()]param($Identity, $ExternalDirectoryObjectId, $UserPrincipalName, $Filter, $Properties, $ResultSize) throw 'SYNTHETIC BLOCK: EXO recipient' }
+function Get-Mailbox { [CmdletBinding()]param($Identity, $Filter, $ResultSize) throw 'SYNTHETIC BLOCK: mailbox' }
+Export-ModuleMember -Function Get-EXOMailbox, Get-EXORecipient, Get-Mailbox, Get-ConnectionInformation
 '@
         [IO.File]::WriteAllText($global:PraGate.G320Path, $networkSource, (New-Object Text.UTF8Encoding($true)))
         Get-Module PRA.Cloud, PraGateG320Network -All | Remove-Module -Force -ErrorAction SilentlyContinue
@@ -14890,16 +14990,58 @@ Export-ModuleMember -Function Get-EXOMailbox, Get-ConnectionInformation
         }
         # The mock of Get-EXOMailbox over the store: the bulk search (tag and UPNs in the filter), the search by id, the search of one UPN, active or inactive.
         function global:Invoke-G320Search {
-            param($Identity, $ExternalDirectoryObjectId, $Filter, $Properties, $ResultSize, $InactiveMailboxOnly)
-            $global:PraGate.G320Calls.Add([pscustomobject]@{ Filter = [string]$Filter; Id = [string]$ExternalDirectoryObjectId; Inactive = [bool]$InactiveMailboxOnly; Properties = @($Properties); ResultSize = [string]$ResultSize })
+            param($Identity, $ExternalDirectoryObjectId, $Filter, $Properties, $ResultSize, $InactiveMailboxOnly, $UserPrincipalName)
+            $global:PraGate.G320Calls.Add([pscustomobject]@{ Filter = [string]$Filter; Id = [string]$ExternalDirectoryObjectId; Upn = [string]$UserPrincipalName; Inactive = [bool]$InactiveMailboxOnly; Properties = @($Properties); ResultSize = [string]$ResultSize })
             $store = @($global:PraGate.G320Store | Where-Object { [bool]$_.IsInactiveMailbox -eq [bool]$InactiveMailboxOnly })
-            if ($ExternalDirectoryObjectId) { return @($store | Where-Object { $_.ExternalDirectoryObjectId -ieq $ExternalDirectoryObjectId }) }
+            if ($ExternalDirectoryObjectId) {
+                $byIdHit = @($store | Where-Object { $_.ExternalDirectoryObjectId -ieq $ExternalDirectoryObjectId })
+                if (-not $byIdHit.Count -and $global:PraGate.ContainsKey('G320IdAbsent404') -and $global:PraGate.G320IdAbsent404) {
+                    $message = "Error executing request. The operation couldn't be performed because object '$ExternalDirectoryObjectId' couldn't be found on 'SYNTHETIC'."
+                    $payload = @{ error = @{ code = 'NotFound'; message = $message; details = @(@{ code = 'Context'; message = ('Ex6F9304|Microsoft.Exchange.Configuration.Tasks.ManagementObjectNotFoundException|' + $message); target = '' }) } }
+                    throw ('Error while querying REST service. HttpStatusCode=404 ErrorMessage=' + ($payload | ConvertTo-Json -Depth 6 -Compress))
+                }
+                return $byIdHit
+            }
+            if ($UserPrincipalName) {
+                # The service does not narrow a read of the inactive mailboxes by the UPN selector: every inactive mailbox comes back.
+                if ($InactiveMailboxOnly) { return @($store) }
+                $hit = @($store | Where-Object { $_.UserPrincipalName -ieq $UserPrincipalName })
+                if ($hit.Count) { return $hit }
+                $message = "Error executing request. The operation couldn't be performed because object '$UserPrincipalName' couldn't be found on 'SYNTHETIC'."
+                $payload = @{ error = @{ code = 'NotFound'; message = $message; details = @(@{ code = 'Context'; message = ('Ex6F9304|Microsoft.Exchange.Configuration.Tasks.ManagementObjectNotFoundException|' + $message); target = '' }) } }
+                throw ('Error while querying REST service. HttpStatusCode=404 ErrorMessage=' + ($payload | ConvertTo-Json -Depth 6 -Compress))
+            }
+            if (-not [string]$Filter) { return @($store) }
             if ([string]$Filter -match "^\(CustomAttribute\d+ -eq '(?<v>(?:[^']|'')*)'\) -and \((?<u>.*)\)\z") {
                 $wanted = $Matches.v.Replace("''", "'"); $names = @([regex]::Matches($Matches.u, "UserPrincipalName -eq '((?:[^']|'')*)'") | ForEach-Object { $_.Groups[1].Value.Replace("''", "'") })
                 return @($store | Where-Object { $_.CustomAttribute1 -ceq $wanted -and ($names -contains $_.UserPrincipalName) })
             }
             if ([string]$Filter -match "^UserPrincipalName -eq '(?<u>.*)'\z") { return @($store | Where-Object { $_.UserPrincipalName -ieq $Matches.u.Replace("''", "'") }) }
             throw "SYNTHETIC: unexpected filter $Filter"
+        }
+        # The recipients and the mailbox of the store of the delegation tests: a recipient is found by its UPN (selector), its name (-Identity) or the name of a filter; an object that is not there is the 404 of the REST service.
+        function global:Invoke-G320Recipient {
+            param($Identity, $UserPrincipalName, $Filter)
+            $global:PraGate.G320RecipientCalls.Add([pscustomobject]@{ Identity = [string]$Identity; Upn = [string]$UserPrincipalName; Filter = [string]$Filter })
+            $key = if ($UserPrincipalName) { [string]$UserPrincipalName } elseif ($Identity) { [string]$Identity } else { [regex]::Match([string]$Filter, "^Name -eq '(?<n>.*)'\z").Groups['n'].Value }
+            if ($global:PraGate.G320Recipients.ContainsKey($key)) { return $global:PraGate.G320Recipients[$key] }
+            if ($Filter) { return }
+            $message = "Error executing request. The operation couldn't be performed because object '$key' couldn't be found on 'SYNTHETIC'."
+            $payload = @{ error = @{ code = 'NotFound'; message = $message; details = @(@{ code = 'Context'; message = ('Ex6F9304|Microsoft.Exchange.Configuration.Tasks.ManagementObjectNotFoundException|' + $message); target = '' }) } }
+            throw ('Error while querying REST service. HttpStatusCode=404 ErrorMessage=' + ($payload | ConvertTo-Json -Depth 6 -Compress))
+        }
+        function global:Invoke-G320GetMailbox {
+            param($Filter, $Identity)
+            $global:PraGate.G320RecipientCalls.Add([pscustomobject]@{ Identity = [string]$Identity; Upn = ''; Filter = [string]$Filter; Mailbox = $true })
+            if ($Identity -and $null -ne $global:PraGate.G320SharedMailbox -and [string]$global:PraGate.G320SharedMailbox.PSObject.Properties['UserPrincipalName'].Value -and $global:PraGate.G320SharedMailbox.UserPrincipalName -ine [string]$Identity) {
+                $message = "Error executing request. The operation couldn't be performed because object '$Identity' couldn't be found on 'SYNTHETIC'."
+                throw ('Error while querying REST service. HttpStatusCode=404 ErrorMessage=' + (@{ error = @{ code = 'NotFound'; message = $message; details = @(@{ code = 'Context'; message = ('Ex6F9304|Microsoft.Exchange.Configuration.Tasks.ManagementObjectNotFoundException|' + $message); target = '' }) } } | ConvertTo-Json -Depth 6 -Compress))
+            }
+            return $global:PraGate.G320SharedMailbox
+        }
+        function global:New-G320Recipient {
+            param([string]$Upn, [string]$Name, [string]$Id, [string]$Guid)
+            return [pscustomobject]@{ RecipientTypeDetails = 'UserMailbox'; UserPrincipalName = $Upn; PrimarySmtpAddress = $Upn; ExternalDirectoryObjectId = $Id; Guid = [guid]$Guid; DistinguishedName = ('CN=' + $Name); Name = $Name }
         }
         function global:New-G320Request {
             param([int]$Index, [string]$Upn = '<default>', [string]$ById = '')
@@ -14914,7 +15056,9 @@ Export-ModuleMember -Function Get-EXOMailbox, Get-ConnectionInformation
             param([string]$Operation, [hashtable]$Params)
             InModuleScope PRA.Cloud {
                 param($Operation, $Params)
-                Mock Get-EXOMailbox { Invoke-G320Search -Identity $Identity -ExternalDirectoryObjectId $ExternalDirectoryObjectId -Filter $Filter -Properties $Properties -ResultSize $ResultSize -InactiveMailboxOnly $InactiveMailboxOnly }
+                Mock Get-EXOMailbox { Invoke-G320Search -Identity $Identity -ExternalDirectoryObjectId $ExternalDirectoryObjectId -UserPrincipalName $UserPrincipalName -Filter $Filter -Properties $Properties -ResultSize $ResultSize -InactiveMailboxOnly $InactiveMailboxOnly }
+                Mock Get-EXORecipient { Invoke-G320Recipient -Identity $Identity -UserPrincipalName $UserPrincipalName -Filter $Filter }
+                Mock Get-Mailbox { Invoke-G320GetMailbox -Filter $Filter -Identity $Identity }
                 & $script:PraExoWorker $Operation $Params $null $global:PraGate.G320Binding $null $null
             } -Parameters @{ Operation = $Operation; Params = $Params }
         }
@@ -14922,11 +15066,16 @@ Export-ModuleMember -Function Get-EXOMailbox, Get-ConnectionInformation
     BeforeEach {
         $global:PraGate.G320Calls = New-Object 'Collections.Generic.List[object]'
         $global:PraGate.G320Store = @()
+        $global:PraGate.G320RecipientCalls = New-Object 'Collections.Generic.List[object]'
+        $global:PraGate.G320Recipients = @{}
+        $global:PraGate.G320SharedMailbox = $null
+        $global:PraGate.G320IdAbsent404 = $false
+        InModuleScope PRA.Cloud { $script:PraInactiveCache = $null }
     }
     AfterAll {
-        Remove-Item -LiteralPath 'Function:\New-G320Mailbox', 'Function:\Invoke-G320Search', 'Function:\New-G320Request', 'Function:\New-G320Groups', 'Function:\Invoke-G320Worker' -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath 'Function:\New-G320Mailbox', 'Function:\Invoke-G320Search', 'Function:\Invoke-G320Recipient', 'Function:\Invoke-G320GetMailbox', 'Function:\New-G320Recipient', 'Function:\New-G320Request', 'Function:\New-G320Groups', 'Function:\Invoke-G320Worker' -ErrorAction SilentlyContinue
         Remove-Module PRA.Cloud, PraGateG320Network -Force -ErrorAction SilentlyContinue
-        foreach ($key in 'G320Path', 'G320Binding', 'G320Calls', 'G320Store') { $global:PraGate.Remove($key) }
+        foreach ($key in 'G320Path', 'G320Binding', 'G320Calls', 'G320Store', 'G320RecipientCalls', 'G320Recipients', 'G320SharedMailbox') { $global:PraGate.Remove($key) }
     }
     It 'reads the active mailboxes that carry the tag and one of the UPNs with one server-side filter, all the properties that the decision needs, unlimited, and matches the rows in memory: any letter case of the UPN, the confirmed id when known' {
         $global:PraGate.G320Store = @((New-G320Mailbox 1 -Upn 'USER1@Gate.Invalid'), (New-G320Mailbox 2), (New-G320Mailbox 3 -Id 'dddddddd-0000-0000-0000-000000000003'), (New-G320Mailbox 9 -Upn 'inactive9@gate.invalid' -Inactive $true))
@@ -14986,15 +15135,156 @@ Export-ModuleMember -Function Get-EXOMailbox, Get-ConnectionInformation
         { Invoke-G320Worker 'HoldBulk' @{ Groups = (New-G320Groups @((New-G320Request 1)) -Attribute $Attribute -Value $Value) } } | Should -Throw '*Invalid retention tag filter*'
         $global:PraGate.G320Calls.Count | Should -Be 0
     }
-    It 'doubles the apostrophes of the tag value and of the UPNs in the filter, leaves out a UPN that is empty or holds a line break, and asks nothing when no UPN is left' {
-        $global:PraGate.G320Store = @((New-G320Mailbox 1 -Upn "o'brien@gate.invalid" -Tag "O'Brien"))
-        $answer = Invoke-G320Worker 'HoldBulk' @{ Groups = (New-G320Groups @((New-G320Request 1 -Upn "o'brien@gate.invalid"), (New-G320Request 2 -Upn ''), (New-G320Request 3 -Upn "a`nb@gate.invalid")) -Attribute 'CustomAttribute2' -Value "O'Brien") }
+    It 'leaves out a UPN that is empty, holds a line break or an apostrophe, and asks nothing when no UPN is left' {
+        $global:PraGate.G320Store = @((New-G320Mailbox 1 -Upn "o'brien@gate.invalid"), (New-G320Mailbox 5))
+        $answer = Invoke-G320Worker 'HoldBulk' @{ Groups = (New-G320Groups @((New-G320Request 1 -Upn "o'brien@gate.invalid"), (New-G320Request 2 -Upn ''), (New-G320Request 3 -Upn "a`nb@gate.invalid"), (New-G320Request 5))) }
         $global:PraGate.G320Calls.Count | Should -Be 1
-        $global:PraGate.G320Calls[0].Filter | Should -BeExactly "(CustomAttribute2 -eq 'O''Brien') -and ((UserPrincipalName -eq 'o''brien@gate.invalid'))"
+        $global:PraGate.G320Calls[0].Filter | Should -BeExactly "(CustomAttribute1 -eq 'Converted') -and ((UserPrincipalName -eq 'user5@gate.invalid'))"
         $global:PraGate.G320Calls.Clear()
-        $none = Invoke-G320Worker 'HoldBulk' @{ Groups = (New-G320Groups @((New-G320Request 2 -Upn ''))) }
-        @($none.Results).Count | Should -Be 0
+        foreach ($left in @((New-G320Request 2 -Upn ''), (New-G320Request 1 -Upn "o'brien@gate.invalid"))) {
+            $none = Invoke-G320Worker 'HoldBulk' @{ Groups = (New-G320Groups @($left)) }
+            @($none.Results).Count | Should -Be 0
+        }
         $global:PraGate.G320Calls.Count | Should -Be 0
+    }
+    It 'an apostrophe in a UPN never fails the other 49 of the batch: the 49 are read in one search, the one with the apostrophe is left to the read of one mailbox' {
+        $global:PraGate.G320Store = @(1..49 | ForEach-Object { New-G320Mailbox $_ }) + @(New-G320Mailbox 50 -Upn "o'brien@gate.invalid")
+        $rows = @(1..49 | ForEach-Object { New-G320Request $_ }) + @(New-G320Request 50 -Upn "o'brien@gate.invalid")
+        $answer = Invoke-G320Worker 'HoldBulk' @{ Groups = (New-G320Groups $rows) }
+        $global:PraGate.G320Calls.Count | Should -Be 1
+        $global:PraGate.G320Calls[0].Filter | Should -Not -Match "o'brien"
+        ([regex]::Matches($global:PraGate.G320Calls[0].Filter, 'UserPrincipalName -eq')).Count | Should -Be 49
+        $answer.Searches | Should -Be 1
+        $answer.ChunkFailures | Should -Be 0
+        @($answer.Results).Count | Should -Be 49
+        @($answer.Results | Where-Object { $_.Key -ceq '50' }).Count | Should -Be 0 -Because 'the row with the apostrophe is read on its own'
+    }
+    It 'a tag value that holds an apostrophe is never put in a filter: the group is not searched, nothing fails, its rows are left to the read of one mailbox' {
+        $global:PraGate.G320Store = @((New-G320Mailbox 1 -Tag "O'Brien"))
+        $answer = Invoke-G320Worker 'HoldBulk' @{ Groups = (New-G320Groups @((New-G320Request 1)) -Attribute 'CustomAttribute2' -Value "O'Brien") }
+        $global:PraGate.G320Calls.Count | Should -Be 0
+        $answer.Found | Should -BeTrue
+        @($answer.Results).Count | Should -Be 0
+        $answer.ChunkFailures | Should -Be 0
+    }
+    It 'reads the mailbox of a UPN with an apostrophe through the UPN selector, never a filter: found, absent, and any other failure still stops' {
+        $global:PraGate.G320Store = @((New-G320Mailbox 1 -Upn "O'Brien@Gate.Invalid"))
+        $found = Invoke-G320Worker 'Mailbox' @{ Upn = "o'brien@gate.invalid"; VerifiedObjectIds = @{} }
+        $found.Found | Should -BeTrue
+        $found.Type | Should -BeExactly 'UserMailbox'
+        $global:PraGate.G320Calls.Count | Should -Be 1
+        $global:PraGate.G320Calls[0].Upn | Should -BeExactly "o'brien@gate.invalid"
+        $global:PraGate.G320Calls[0].Filter | Should -BeExactly ''
+        $absent = Invoke-G320Worker 'Mailbox' @{ Upn = "d'arcy@gate.invalid"; VerifiedObjectIds = @{} }
+        $absent.Found | Should -BeFalse
+        $global:PraGate.G320Calls[1].Filter | Should -BeExactly ''
+        $failure = InModuleScope PRA.Cloud {
+            Mock Get-EXOMailbox { throw 'Error while querying REST service. HttpStatusCode=503 ErrorMessage=Service Unavailable' }
+            try { & $script:PraExoWorker 'Mailbox' @{ Upn = "o'brien@gate.invalid"; VerifiedObjectIds = @{} } $null $global:PraGate.G320Binding $null $null; 'no failure' } catch { $_.Exception.Message }
+        }
+        $failure | Should -BeLike '*503*'
+    }
+    It 'finds the inactive mailbox of a UPN with an apostrophe by listing the inactive mailboxes and matching the whole UPN, whatever the letter case, without any filter and without the UPN selector' {
+        $global:PraGate.G320Store = @((New-G320Mailbox 1 -Upn "O'Brien@Gate.Invalid" -Inactive $true -Id ''), (New-G320Mailbox 2 -Upn 'other@gate.invalid' -Inactive $true -Id ''), (New-G320Mailbox 3 -Upn "d'arcy@gate.invalid" -Inactive $true -Id ''))
+        $answer = Invoke-G320Worker 'Hold' @{ Upn = "o'brien@gate.invalid"; VerifiedObjectIds = @{}; MailboxGuids = [string[]]@(); GuidKept = $false; AbsenceConfirms = $true }
+        $answer.Found | Should -BeTrue
+        $answer.IsInactive | Should -BeTrue
+        $answer.IdentityByUpn | Should -BeTrue
+        $inactiveReads = @($global:PraGate.G320Calls | Where-Object { $_.Inactive })
+        $inactiveReads.Count | Should -Be 1
+        $inactiveReads[0].Filter | Should -BeExactly ''
+        $inactiveReads[0].Upn | Should -BeExactly '' -Because 'the UPN selector does not narrow a read of the inactive mailboxes'
+        $inactiveReads[0].Properties | Should -Contain 'UserPrincipalName'
+        $global:PraGate.G320Calls.Count | Should -Be 2 -Because 'the active read by UPN, then the inactive list'
+    }
+    It 'says how to list the inactive mailboxes of a UPN with an apostrophe without a filter, with the apostrophe doubled in the quoted value' {
+        $global:PraGate.G320Store = @((New-G320Mailbox 1 -Upn "o'brien@gate.invalid" -Inactive $true -Id ''), (New-G320Mailbox 2 -Upn "o'brien@gate.invalid" -Inactive $true -Id '' -Guid 'bbbbbbbb-0000-0000-0000-0000000000f2'))
+        $failure = try { Invoke-G320Worker 'Hold' @{ Upn = "o'brien@gate.invalid"; VerifiedObjectIds = @{}; MailboxGuids = [string[]]@(); GuidKept = $false; AbsenceConfirms = $true }; '' } catch { $_.Exception.Message }
+        $failure | Should -Match 'To list them, run: Get-EXOMailbox -InactiveMailboxOnly -Properties UserPrincipalName,'
+        $failure | Should -Match ([regex]::Escape("Where-Object { `$_.UserPrincipalName -eq 'o''brien@gate.invalid' } | Format-List Name,"))
+        $failure | Should -Not -Match '-Filter'
+    }
+    It 'a value that tries to change the filter is data, never a filter: with an apostrophe it goes to the selector, without one the filter keeps it as one literal under -eq' {
+        $global:PraGate.G320Store = @()
+        $hostile = "x' -or UserPrincipalName -ne 'y"
+        $answer = Invoke-G320Worker 'Mailbox' @{ Upn = $hostile; VerifiedObjectIds = @{} }
+        $answer.Found | Should -BeFalse
+        @($global:PraGate.G320Calls | Where-Object { $_.Filter }).Count | Should -Be 0
+        $global:PraGate.G320Calls[0].Upn | Should -BeExactly $hostile
+        $global:PraGate.G320Calls.Clear()
+        $star = Invoke-G320Worker 'Mailbox' @{ Upn = '*@gate.invalid'; VerifiedObjectIds = @{} }
+        $star.Found | Should -BeFalse
+        $global:PraGate.G320Calls[0].Filter | Should -BeExactly "UserPrincipalName -eq '*@gate.invalid'"
+        { Invoke-G320Worker 'Mailbox' @{ Upn = "a`nb@gate.invalid"; VerifiedObjectIds = @{} } } | Should -Throw '*Empty or invalid UPN*'
+    }
+    It 'resolves a SendOnBehalf delegate whose name holds an apostrophe by its identity, never a filter, and still requires the same name and the trustee itself: <Case>' -ForEach @(
+        @{ Case = 'the delegate is the trustee'; Name = "O'Brien (delegate)"; Returned = "O'BRIEN (delegate)"; Guid = '11111111-0000-0000-0000-0000000000a2'; Expected = $true }
+        @{ Case = 'another recipient answers to that identity'; Name = "O'Brien (delegate)"; Returned = 'Someone else'; Guid = '11111111-0000-0000-0000-0000000000a2'; Expected = $false }
+        @{ Case = 'the delegate is another object than the trustee'; Name = "O'Brien (delegate)"; Returned = "O'Brien (delegate)"; Guid = '11111111-0000-0000-0000-0000000000ff'; Expected = $false }
+        @{ Case = 'no recipient has that name'; Name = "O'Brien (missing)"; Returned = ''; Guid = ''; Expected = $false }) {
+        $global:PraGate.G320Recipients['trustee1@gate.invalid'] = New-G320Recipient 'trustee1@gate.invalid' 'trustee1' 'aaaaaaaa-0000-0000-0000-0000000000a2' '11111111-0000-0000-0000-0000000000a2'
+        $global:PraGate.G320Recipients['shared1@gate.invalid'] = New-G320Recipient 'shared1@gate.invalid' 'shared1' 'aaaaaaaa-0000-0000-0000-0000000000a1' '11111111-0000-0000-0000-0000000000a1'
+        $global:PraGate.G320SharedMailbox = [pscustomobject]@{ ExternalDirectoryObjectId = 'aaaaaaaa-0000-0000-0000-0000000000a1'; GrantSendOnBehalfTo = @($Name) }
+        if ($Returned) { $global:PraGate.G320Recipients[$Name] = New-G320Recipient 'delegate@gate.invalid' $Returned 'aaaaaaaa-0000-0000-0000-0000000000ee' $Guid }
+        $answer = Invoke-G320Worker 'Permission' @{ Upn = 'shared1@gate.invalid'; Trustee = 'trustee1@gate.invalid'; Right = 'SendOnBehalf'; VerifiedObjectIds = @{} }
+        $answer.TrusteeFound | Should -BeTrue
+        $answer.Verified | Should -Be $Expected
+        $byName = @($global:PraGate.G320RecipientCalls | Where-Object { $_.Identity -ceq $Name })
+        $byName.Count | Should -Be 1
+        $byName[0].Filter | Should -BeExactly ''
+        @($global:PraGate.G320RecipientCalls | Where-Object { $_.Filter -and $_.Filter -like 'Name -eq*' }).Count | Should -Be 0
+    }
+    It 'answers "no mailbox" for an object that has no mailbox, active or inactive, on every lookup path, never an error: <Case> (<Operation>)' -ForEach @(
+        @{ Case = 'a UPN without an apostrophe, no account id'; Upn = 'user77@gate.invalid'; Ids = @{}; Absent404 = $false; Operation = 'Hold' }
+        @{ Case = 'a UPN without an apostrophe, no account id'; Upn = 'user77@gate.invalid'; Ids = @{}; Absent404 = $false; Operation = 'Mailbox' }
+        @{ Case = 'a UPN without an apostrophe, the account id answers an empty result'; Upn = 'user77@gate.invalid'; Ids = @{ 'user77@gate.invalid' = 'aaaaaaaa-0000-0000-0000-000000000077' }; Absent404 = $false; Operation = 'Hold' }
+        @{ Case = 'a UPN without an apostrophe, the account id answers 404'; Upn = 'user77@gate.invalid'; Ids = @{ 'user77@gate.invalid' = 'aaaaaaaa-0000-0000-0000-000000000077' }; Absent404 = $true; Operation = 'Hold' }
+        @{ Case = 'a UPN without an apostrophe, the account id answers 404'; Upn = 'user77@gate.invalid'; Ids = @{ 'user77@gate.invalid' = 'aaaaaaaa-0000-0000-0000-000000000077' }; Absent404 = $true; Operation = 'Mailbox' }
+        @{ Case = 'a UPN with an apostrophe, no account id (the selector answers 404, the inactive list is empty)'; Upn = "O'Brien77@gate.invalid"; Ids = @{}; Absent404 = $false; Operation = 'Hold' }
+        @{ Case = 'a UPN with an apostrophe, no account id'; Upn = "O'Brien77@gate.invalid"; Ids = @{}; Absent404 = $false; Operation = 'Mailbox' }
+        @{ Case = 'a UPN with an apostrophe, the account id answers 404'; Upn = "O'Brien77@gate.invalid"; Ids = @{ "O'Brien77@gate.invalid" = 'aaaaaaaa-0000-0000-0000-000000000078' }; Absent404 = $true; Operation = 'Hold' }) {
+        $global:PraGate.G320Store = @((New-G320Mailbox 1 -Upn 'other@gate.invalid'), (New-G320Mailbox 2 -Upn 'inactive@gate.invalid' -Inactive $true -Id ''))
+        $global:PraGate.G320IdAbsent404 = $Absent404
+        $answer = Invoke-G320Worker $Operation @{ Upn = $Upn; VerifiedObjectIds = $Ids; MailboxGuids = [string[]]@(); GuidKept = $false; AbsenceConfirms = $true }
+        $answer.Found | Should -BeFalse
+        $answer.Type | Should -BeNullOrEmpty
+        @($answer.Holds).Count | Should -Be 0
+        if ($Operation -eq 'Hold') { @($global:PraGate.G320Calls | Where-Object { $_.Inactive }).Count | Should -BeGreaterThan 0 -Because 'the inactive mailboxes are looked at too' }
+    }
+    It 'lists the inactive mailboxes once for the Exchange Online session of the run: an object read again, or another object, does not list them again, and the UPN is matched whatever its letter case' {
+        $global:PraGate.G320Store = @((New-G320Mailbox 1 -Upn "O'Brien@Gate.Invalid" -Inactive $true -Id ''), (New-G320Mailbox 3 -Upn "d'arcy@gate.invalid" -Inactive $true -Id ''))
+        $hold = { param($Upn) Invoke-G320Worker 'Hold' @{ Upn = $Upn; VerifiedObjectIds = @{}; MailboxGuids = [string[]]@(); GuidKept = $false; AbsenceConfirms = $true } }
+        (& $hold "o'brien@gate.invalid").Found | Should -BeTrue
+        (& $hold "O'BRIEN@GATE.INVALID").Found | Should -BeTrue
+        (& $hold "d'arcy@gate.invalid").Found | Should -BeTrue
+        @($global:PraGate.G320Calls | Where-Object { $_.Inactive }).Count | Should -Be 1 -Because 'one listing for three reads'
+        InModuleScope PRA.Cloud { $script:PraInactiveCache = $null }
+        (& $hold "o'brien@gate.invalid").Found | Should -BeTrue
+        @($global:PraGate.G320Calls | Where-Object { $_.Inactive }).Count | Should -Be 2 -Because 'a new session lists again'
+    }
+    It 'reads the SendOnBehalf mailbox of a UPN with an apostrophe by its identity, never a filter, and still requires the whole UPN' {
+        $global:PraGate.G320Recipients['trustee1@gate.invalid'] = New-G320Recipient 'trustee1@gate.invalid' 'trustee1' 'aaaaaaaa-0000-0000-0000-0000000000a2' '11111111-0000-0000-0000-0000000000a2'
+        $global:PraGate.G320Recipients["o'shared@gate.invalid"] = New-G320Recipient "o'shared@gate.invalid" "o'shared" 'aaaaaaaa-0000-0000-0000-0000000000a1' '11111111-0000-0000-0000-0000000000a1'
+        $global:PraGate.G320Recipients['Delegate'] = New-G320Recipient 'delegate@gate.invalid' 'Delegate' 'aaaaaaaa-0000-0000-0000-0000000000ee' '11111111-0000-0000-0000-0000000000a2'
+        $global:PraGate.G320SharedMailbox = [pscustomobject]@{ UserPrincipalName = "O'Shared@Gate.Invalid"; ExternalDirectoryObjectId = 'aaaaaaaa-0000-0000-0000-0000000000a1'; GrantSendOnBehalfTo = @('Delegate') }
+        $answer = Invoke-G320Worker 'Permission' @{ Upn = "o'shared@gate.invalid"; Trustee = 'trustee1@gate.invalid'; Right = 'SendOnBehalf'; VerifiedObjectIds = @{} }
+        $answer.TrusteeFound | Should -BeTrue
+        $answer.Verified | Should -BeTrue
+        $mailboxReads = @($global:PraGate.G320RecipientCalls | Where-Object { $_.PSObject.Properties['Mailbox'] })
+        $mailboxReads.Count | Should -Be 1
+        $mailboxReads[0].Identity | Should -BeExactly "o'shared@gate.invalid"
+        $mailboxReads[0].Filter | Should -BeExactly ''
+        $global:PraGate.G320SharedMailbox = [pscustomobject]@{ UserPrincipalName = 'another@gate.invalid'; ExternalDirectoryObjectId = 'aaaaaaaa-0000-0000-0000-0000000000a1'; GrantSendOnBehalfTo = @('Delegate') }
+        { Invoke-G320Worker 'Permission' @{ Upn = "o'shared@gate.invalid"; Trustee = 'trustee1@gate.invalid'; Right = 'SendOnBehalf'; VerifiedObjectIds = @{} } } | Should -Throw '*Mailbox not unique for the SendOnBehalf read*'
+    }
+    It 'resolves a SendOnBehalf delegate whose name holds no apostrophe with the filter on its name, as before' {
+        $global:PraGate.G320Recipients['trustee1@gate.invalid'] = New-G320Recipient 'trustee1@gate.invalid' 'trustee1' 'aaaaaaaa-0000-0000-0000-0000000000a2' '11111111-0000-0000-0000-0000000000a2'
+        $global:PraGate.G320Recipients['shared1@gate.invalid'] = New-G320Recipient 'shared1@gate.invalid' 'shared1' 'aaaaaaaa-0000-0000-0000-0000000000a1' '11111111-0000-0000-0000-0000000000a1'
+        $global:PraGate.G320SharedMailbox = [pscustomobject]@{ ExternalDirectoryObjectId = 'aaaaaaaa-0000-0000-0000-0000000000a1'; GrantSendOnBehalfTo = @('Delegate Name') }
+        $global:PraGate.G320Recipients['Delegate Name'] = New-G320Recipient 'delegate@gate.invalid' 'Delegate Name' 'aaaaaaaa-0000-0000-0000-0000000000ee' '11111111-0000-0000-0000-0000000000a2'
+        $answer = Invoke-G320Worker 'Permission' @{ Upn = 'shared1@gate.invalid'; Trustee = 'trustee1@gate.invalid'; Right = 'SendOnBehalf'; VerifiedObjectIds = @{} }
+        $answer.Verified | Should -BeTrue
+        @($global:PraGate.G320RecipientCalls | Where-Object { $_.Filter -ceq "Name -eq 'Delegate Name'" }).Count | Should -Be 1
     }
     It 'resolves 5,000 objects with 100 searches of Exchange Online, 50 UPNs each, never more' {
         $global:PraGate.G320Store = @(1..5000 | ForEach-Object { New-G320Mailbox $_ })
@@ -15315,7 +15605,7 @@ Describe 'Release 3.2.0 - the retention gate asks Exchange Online first and read
         $run.Output | Should -Not -Match 'No retention proof stands in'
         $next = @($run.MainResult.NextSteps) -join "`n"
         $next | Should -Not -Match 'RetentionProof|Backups\\Inbox|On the cloud server|clocks'
-        @($run.MainResult.NextSteps | Where-Object { $_ -match '-Action Check -Batch [0-9a-f]{8}.* -ConfigPath .* -Expect Retained$' }).Count | Should -Be 1 -Because 'the Check runs on this server, with its configuration file'
+        @($run.MainResult.NextSteps | Where-Object { $_ -match '-Action Check -Batch ''?[0-9a-f]{8}.* -ConfigPath .* -Expect Retained$' }).Count | Should -Be 1 -Because 'the Check runs on this server, with its configuration file'
         @(Get-GateWrites $runtime).Count | Should -Be 0
     }
     It 'a failure of one mailbox is an answer of Exchange Online, not a reason to read the proof' {
@@ -15339,7 +15629,7 @@ Describe 'Release 3.2.0 - the retention gate asks Exchange Online first and read
         $apply.Output | Should -Match 'This run cannot sign in to Exchange Online by itself'
         $next = @($apply.MainResult.NextSteps)
         ($next -join "`n") | Should -Match 'On the cloud server, with the batch folder there, make the retention policy hold the mailboxes named above'
-        $check = @($next | Where-Object { $_ -match '-Action Check -Batch [0-9a-f]{8} -Expect Retained$' })
+        $check = @($next | Where-Object { $_ -match '-Action Check -Batch ''?[0-9a-f]{8}''? -Expect Retained$' })
         $check.Count | Should -Be 1 -Because 'the Check is for the cloud server: its own configuration file, no -ConfigPath'
         $check[0] | Should -Not -Match 'ConfigPath'
         (@($preview.MainResult.NextSteps) -join "`n") | Should -Match 'on the cloud server'
@@ -16284,7 +16574,7 @@ Describe 'Release 3.2.0 - the gate end to end: a failed sign-in of a person fall
         $withoutProof.Output | Should -Match 'No retention proof stands in for the check: no retention proof of this batch was found'
         $next = @($withoutProof.MainResult.NextSteps)
         ($next -join "`n") | Should -Match 'On the cloud server, with the batch folder there, make the retention policy hold the mailboxes named above'
-        @($next | Where-Object { $_ -match '-Action Check -Batch [0-9a-f]{8} -Expect Retained$' }).Count | Should -Be 1
+        @($next | Where-Object { $_ -match '-Action Check -Batch ''?[0-9a-f]{8}''? -Expect Retained$' }).Count | Should -Be 1
         @(Get-GateWrites $runtime).Count | Should -Be 0
         Remove-Item -LiteralPath $runtime.EventPath -Force -ErrorAction SilentlyContinue
         $null = New-H320MainProof $runtime $bundles
@@ -16348,7 +16638,7 @@ Describe 'Release 3.2.0 - the gate end to end: a failed sign-in of a person fall
         $rename.ExitCode | Should -Be 1
         $rename.Output | Should -Match 'the file was renamed'
         $rename.Output | Should -Not -Match 'Retention: accepted from'
-        (@($rename.MainResult.NextSteps) -join "`n") | Should -Match '-Action Check -Batch [0-9a-f]{8} -Expect Retained'
+        (@($rename.MainResult.NextSteps) -join "`n") | Should -Match '-Action Check -Batch ''?[0-9a-f]{8}''? -Expect Retained'
     }
     It 'copies of one proof in the Inbox and in the Outbox count once and the accepted proof is recorded once; without Retention.PolicyGuid the OK line prints the policy the proof names' {
         $apply = @{Action='Recover';Mode='Apply';Phase='AD';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=$bundles.Source}
@@ -16410,7 +16700,7 @@ Describe 'Release 3.2.0 - the gate end to end: a failed sign-in of a person fall
         $steps | Should -Match 'is of another retention policy: it names 40000000000000000000000000000004, and Retention\.PolicyGuid in the configuration file of this server is 50000000-0000-0000-0000-000000000005'
         $steps | Should -Match 'on the cloud server and on this server'
         $steps | Should -Match ([regex]::Escape('Connect-IPPSSession; Get-RetentionCompliancePolicy | Format-Table Name,Guid'))
-        $steps | Should -Match '-Action Check -Batch [0-9a-f]{8} -Expect Retained'
+        $steps | Should -Match '-Action Check -Batch ''?[0-9a-f]{8}''? -Expect Retained'
         @(Get-GateWrites $runtime).Count | Should -Be 0
     }
     It 'a Retention.PolicyGuid that is not a GUID refuses the proof, and the Next steps say to correct the setting, with the command that reads the GUID' {
@@ -16506,7 +16796,7 @@ Describe 'Release 3.2.0 - a failed sign-in on the AD part that a proof stands in
     It 'the Apply goes on with the proof, ends 0 or 2 and not 1, has no "Failure reported by the run" issue, and warns with the reason of the failed sign-in' {
         $null = New-I320Proof $runtime $bundles
         $run = Invoke-GateProcess $runtime -Certificate -ExoSignInFails @{Action='Recover';Mode='Apply';Phase='AD';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=$bundles.Source}
-        $run.ExitCode | Should -BeIn @(0, 2)
+        $run.ExitCode | Should -BeIn @(0, 2) -Because ($run.Output + $run.Error)
         $run.Output | Should -Match 'Retention: accepted from the retention proof RetentionProof-'
         $run.Output | Should -Match 'Exchange Online could not be asked by this run: .*AADSTS50126'
         $run.Output | Should -Not -Match 'Failure reported by the run'
@@ -16527,7 +16817,7 @@ Describe 'Release 3.2.0 - a failed sign-in on the AD part that a proof stands in
         $blocked = Invoke-GateProcess $runtime -Certificate -ExoSignInFails @{Action='Recover';Mode='Apply';Phase='AD';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=$bundles.Source}
         $blocked.ExitCode | Should -Be 1
         $blocked.Output | Should -Match 'AADSTS50126'
-        (@($blocked.MainResult.NextSteps) -join "`n") | Should -Match '-Action Check -Batch [0-9a-f]{8} -Expect Retained'
+        (@($blocked.MainResult.NextSteps) -join "`n") | Should -Match '-Action Check -Batch ''?[0-9a-f]{8}''? -Expect Retained'
         @(Get-GateWrites $runtime).Count | Should -Be 0
     }
     It 'the harness refuses a -Certificate that it cannot apply, instead of leaving the run without a sign-in' {
@@ -16713,9 +17003,12 @@ Describe 'Release 3.3.0 - limits of the retention proof, documented as they are 
 
 Describe 'Release 3.3.0 - hostile directory text: the log and the console replace control characters, the CSV guards a formula after spaces, the report encodes markup (production Common module)' -Tag 'Release330a' {
     BeforeAll { Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global }
-    It 'neutralises a leading = + - @ TAB or CR in a CSV cell, also after leading spaces; a control or bidirectional character in front is still written as it is' {
-        foreach ($text in @('=cmd', '+1', '-1', '@sum', "`t=cmd", "`r=cmd", ' =cmd', '  +1', " `t=cmd", "$([char]0xA0)-1")) { (ConvertTo-PraCsvCell $text) | Should -BeExactly ("'" + $text) }
-        foreach ($text in @("$([char]0x202E)=cmd", "$([char]27)[31m=cmd", 'plain', 'a =b')) { (ConvertTo-PraCsvCell $text) | Should -BeExactly $text }
+    It 'neutralises a leading = + - @ TAB or CR in a CSV cell, also after leading spaces; a control or bidirectional character in front is written as its placeholder' {
+        foreach ($text in @('=cmd', '+1', '-1', '@sum', "`t=cmd", ' =cmd', '  +1', " `t=cmd", "$([char]0xA0)-1")) { (ConvertTo-PraCsvCell $text) | Should -BeExactly ("'" + $text) }
+        foreach ($text in @('plain', 'a =b')) { (ConvertTo-PraCsvCell $text) | Should -BeExactly $text }
+        (ConvertTo-PraCsvCell "`r=cmd") | Should -BeExactly '<0x0D>=cmd' -Because 'a carriage return is a control character: its placeholder is what the cell starts with'
+        (ConvertTo-PraCsvCell "$([char]0x202E)=cmd") | Should -BeExactly '<0x202E>=cmd'
+        (ConvertTo-PraCsvCell "$([char]27)[31m=cmd") | Should -BeExactly '<0x1B>[31m=cmd'
         $row = [pscustomobject]@{ DisplayName = ' =HYPERLINK("x")'; Mail = '=1+1'; Count = 3; Ok = $true }
         $safe = InModuleScope PRA.Common -Parameters @{ Row = $row } { param($Row) ConvertTo-PraCsvRow $Row }
         $safe.DisplayName | Should -BeExactly "' =HYPERLINK(""x"")"
@@ -17919,12 +18212,12 @@ Describe 'Release 3.3.0 - the entry script: what a package, a backup and a proof
             [IO.File]::WriteAllText($Runtime.StatePath, [Management.Automation.PSSerializer]::Serialize($Runtime.State, 35))
         }
         function script:New-C330Proof {
-            param($Runtime, $Bundles, [string]$Folder = '', [switch]$Tamper, [System.Collections.IDictionary]$Identity)
+            param($Runtime, $Bundles, [string]$Folder = '', [switch]$Tamper, [System.Collections.IDictionary]$Identity, [string]$Verdict = 'Covered', [object[]]$ExtraObject = @())
             if (-not $Folder) { $Folder = Join-Path $Runtime.State.BackupFolder 'Inbox' }
             $source = Get-Content -LiteralPath $Bundles.Source -Raw | ConvertFrom-Json
             $hash = (Get-FileHash -LiteralPath $Bundles.Source -Algorithm SHA256).Hash.ToLowerInvariant()
-            $objects = @($source.Records | ForEach-Object { [pscustomobject]@{ ObjectGuid = [string]$_.ObjectGuid; Upn = [string]$_.UserPrincipalName; Verdict = 'Covered' } })
-            $parameters = @{ Folder = $Folder; BatchId = [string]$source.BatchId; SourceBackupHash = $hash; Environment = 'SYNTHETIC_GATE'; Object = $objects }
+            $objects = @($source.Records | ForEach-Object { [pscustomobject]@{ ObjectGuid = [string]$_.ObjectGuid; Upn = [string]$_.UserPrincipalName; Verdict = $Verdict } })
+            $parameters = @{ Folder = $Folder; BatchId = [string]$source.BatchId; SourceBackupHash = $hash; Environment = 'SYNTHETIC_GATE'; Object = @($objects + @($ExtraObject)) }
             if ($null -ne $Identity) { $parameters['Identity'] = $Identity }
             $written = Write-PraRetentionProof @parameters
             if ($Tamper) { [IO.File]::WriteAllText($written.Sidecar, ('0' * 64)) }
@@ -18035,6 +18328,29 @@ Describe 'Release 3.3.0 - the entry script: what a package, a backup and a proof
         $goes.ExitCode | Should -BeIn @(0, 2) -Because (Get-C330Why $goes)
         (Get-C330Flat $goes) | Should -Match 'Retention\.Tag of this configuration is extensionAttribute2'
     }
+    It 'counts the objects of the proof that have no mailbox as covered in both messages of the retention check, so that one message never says all covered next to a message that says none covered' {
+        $context = New-GateContext $runtime; $context.BackupFolder = $runtime.State.BackupFolder
+        $bundles = New-GateSourceBundles $context
+        Remove-Item -LiteralPath $runtime.EventPath -Force -ErrorAction SilentlyContinue
+        $runtime.State.Case = 'RetentionUnverified'; Set-C330Converted $runtime $bundles
+        $proof = New-C330Proof $runtime $bundles -Verdict 'NoMailbox'
+        $run = Invoke-GateProcess $runtime @{Action='Recover';Mode='Apply';Phase='AD';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=$bundles.Source}
+        $run.ExitCode | Should -BeIn @(0, 2) -Because (Get-C330Why $run)
+        (Get-C330Flat $run) | Should -Match 'the 2 object\(s\) that carry the retention tag are covered or have no mailbox to retain'
+        (Get-C330Flat $run) | Should -Match ('Retention proof used: ' + [regex]::Escape((Split-Path $proof.Path -Leaf)) + ', fingerprint ' + [regex]::Escape($proof.Fingerprint) + ', \d+(\.\d)? hours old, 2 of 2 object\(s\) covered or without a mailbox in the proof, 2 object\(s\) needed by this Recover\.')
+        (Get-C330Flat $run) | Should -Not -Match '0 of 2 object\(s\) covered'
+    }
+    It 'counts the whole proof in the message of the retention check when the proof holds more objects than the Recover: 3 of 3, never a count that mixes the proof and the rows' {
+        $context = New-GateContext $runtime; $context.BackupFolder = $runtime.State.BackupFolder
+        $bundles = New-GateSourceBundles $context
+        Remove-Item -LiteralPath $runtime.EventPath -Force -ErrorAction SilentlyContinue
+        $runtime.State.Case = 'RetentionUnverified'; Set-C330Converted $runtime $bundles
+        $extra = [pscustomobject]@{ ObjectGuid = '00000000-0000-0000-0000-0000000000f1'; Upn = 'elsewhere@gate.invalid'; Verdict = 'NoMailbox' }
+        $proof = New-C330Proof $runtime $bundles -Verdict 'NoMailbox' -ExtraObject @($extra)
+        $run = Invoke-GateProcess $runtime @{Action='Recover';Mode='Apply';Phase='AD';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=$bundles.Source}
+        $run.ExitCode | Should -BeIn @(0, 2) -Because (Get-C330Why $run)
+        (Get-C330Flat $run) | Should -Match ('Retention proof used: ' + [regex]::Escape((Split-Path $proof.Path -Leaf)) + ', fingerprint ' + [regex]::Escape($proof.Fingerprint) + ', \d+(\.\d)? hours old, 3 of 3 object\(s\) covered or without a mailbox in the proof, 2 object\(s\) needed by this Recover')
+    }
     It 'a Recover on the AD server says what decided the retention check: the proof, its fingerprint, its age, what it covers, the route, and the three reasons to prefer a live answer' {
         $context = New-GateContext $runtime; $context.BackupFolder = $runtime.State.BackupFolder
         $bundles = New-GateSourceBundles $context
@@ -18043,7 +18359,7 @@ Describe 'Release 3.3.0 - the entry script: what a package, a backup and a proof
         $proof = New-C330Proof $runtime $bundles
         $run = Invoke-GateProcess $runtime @{Action='Recover';Mode='Apply';Phase='AD';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=$bundles.Source}
         $run.ExitCode | Should -BeIn @(0, 2) -Because (Get-C330Why $run)
-        (Get-C330Flat $run) | Should -Match ('Retention proof used: ' + [regex]::Escape((Split-Path $proof.Path -Leaf)) + ', fingerprint ' + [regex]::Escape($proof.Fingerprint) + ', \d+(\.\d)? hours old, 2 of 2 object\(s\) covered in the proof, 2 object\(s\) needed by this Recover\. Route: the proof stood in for the live answer of Exchange Online\.')
+        (Get-C330Flat $run) | Should -Match ('Retention proof used: ' + [regex]::Escape((Split-Path $proof.Path -Leaf)) + ', fingerprint ' + [regex]::Escape($proof.Fingerprint) + ', \d+(\.\d)? hours old, 2 of 2 object\(s\) covered or without a mailbox in the proof, 2 object\(s\) needed by this Recover\. Route: the proof stood in for the live answer of Exchange Online\.')
         (Get-C330Flat $run) | Should -Match 'stood in for a live answer because this configuration has no certificate sign-in \(Cloud\.AppId and Cloud\.CertificateThumbprint\)'
         (Get-C330Flat $run) | Should -Match 'stood in for a live answer because -Force was given'
         (Get-C330Flat $run) | Should -Match 'Retention\.PolicyGuid is empty, so a proof that names any retention policy is accepted'
@@ -18984,7 +19300,7 @@ Describe 'Release 3.3.0 - the Exchange Online child starts from its standard inp
     BeforeAll {
         Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
         $cloudAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $global:PraGate.Package 'module\PRA.Cloud.psm1'), [ref]$null, [ref]$null)
-        $script:ExoFunctions = (@('Get-PraExecutionPolicyState', 'Test-PraExoSecurityError', 'Get-PraExoPolicyRefusal', 'Get-PraExoErrorDetail', 'Test-PraExoPolicyRefusal', 'Read-PraExoRefusalDetail', 'Get-PraFileSignatureFact', 'Test-PraExoModuleSignature', 'Get-PraExoModuleCandidate', 'Get-PraExoVerifiedModule', 'Get-PraExoChildFolderPath', 'Test-PraExoChildFallback', 'Remove-PraExoChildFolder', 'Invoke-PraExoChild', 'Invoke-PraExoSubprocess') | ForEach-Object {
+        $script:ExoFunctions = (@('Get-PraExecutionPolicyState', 'Test-PraExoSecurityError', 'Get-PraExoPolicyRefusal', 'Get-PraExoErrorDetail', 'Test-PraExoPolicyRefusal', 'Read-PraExoRefusalDetail', 'Get-PraFileSignatureFact', 'Test-PraModuleSignature', 'Get-PraModuleCandidate', 'Get-PraVerifiedModule', 'Get-PraExoVerifiedModule', 'Get-PraExoChildFolderPath', 'Test-PraExoChildFallback', 'Remove-PraExoChildFolder', 'Invoke-PraExoChild', 'Invoke-PraExoSubprocess') | ForEach-Object {
                 $name = $_
                 $function = $cloudAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true)
                 if ($null -eq $function) { throw ('function not found: ' + $name) }
@@ -19138,6 +19454,7 @@ exit 3
         @{ Start = '' }
     ) {
         . ([scriptblock]::Create($script:ExoFunctions))
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         Mock Get-PraExecutionPolicyState { [pscustomobject]@{ Effective = 'RemoteSigned'; Source = 'LocalMachine'; Enforced = $false } }
         $script:PraExoWorker = { 'worker' }
         Mock Invoke-PraExoChild {
@@ -19154,6 +19471,7 @@ exit 3
     }
     It 'starts the second time when the first start throws, and says so once' {
         . ([scriptblock]::Create($script:ExoFunctions))
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         Mock Get-PraExecutionPolicyState { [pscustomobject]@{ Effective = 'RemoteSigned'; Source = 'LocalMachine'; Enforced = $false } }
         $script:PraExoWorker = { 'worker' }
         Mock Invoke-PraExoChild {
@@ -19168,6 +19486,7 @@ exit 3
     }
     It 'never starts the second time after the child connected: the child that stopped after its sign-in is an error, started once, without a warning' {
         . ([scriptblock]::Create($script:ExoFunctions))
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         Mock Get-PraExecutionPolicyState { [pscustomobject]@{ Effective = 'RemoteSigned'; Source = 'LocalMachine'; Enforced = $false } }
         $script:PraExoWorker = { 'worker' }
         Mock Invoke-PraExoChild {
@@ -19183,6 +19502,7 @@ exit 3
     }
     It 'starts the child once and says nothing about the execution policy when the child ran its script and failed before it connected (sign-in or module failure): the failure is reported once' {
         . ([scriptblock]::Create($script:ExoFunctions))
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         Mock Get-PraExecutionPolicyState { [pscustomobject]@{ Effective = 'RemoteSigned'; Source = 'LocalMachine'; Enforced = $false } }
         $script:PraExoWorker = { 'worker' }
         Mock Invoke-PraExoChild {
@@ -19211,6 +19531,8 @@ exit 3
         $script:PraExoWorker = { 'worker' }
         $empty = Join-Path ([IO.Path]::GetTempPath()) ('praexo-empty-' + [guid]::NewGuid().ToString('N'))
         $null = New-Item -ItemType Directory -Path $empty -Force
+        $global:PraGate.L330DEmpty = $empty
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = (Join-Path $global:PraGate.L330DEmpty 'ExchangeOnlineManagement\ExchangeOnlineManagement.psd1'); ModuleBase = (Join-Path $global:PraGate.L330DEmpty 'ExchangeOnlineManagement'); Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         $before = $env:PSModulePath
         $global:PraGate.L330DRuns = 0
         try {
@@ -19223,10 +19545,11 @@ exit 3
             $context.Warnings | Should -Be 0
             @(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Filter 'praexo_*.started' -Force -ErrorAction SilentlyContinue).Count | Should -Be 0
         }
-        finally { $env:PSModulePath = $before; Remove-Item -LiteralPath $empty -Recurse -Force -ErrorAction SilentlyContinue; $global:PraGate.Remove('L330DRuns') }
+        finally { $env:PSModulePath = $before; Remove-Item -LiteralPath $empty -Recurse -Force -ErrorAction SilentlyContinue; $global:PraGate.Remove('L330DRuns'); $global:PraGate.Remove('L330DEmpty') }
     }
     It 'never starts the second time after a timeout, the state of a write being unknown' {
         . ([scriptblock]::Create($script:ExoFunctions))
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         Mock Get-PraExecutionPolicyState { [pscustomobject]@{ Effective = 'RemoteSigned'; Source = 'LocalMachine'; Enforced = $false } }
         $script:PraExoWorker = { 'worker' }
         Mock Invoke-PraExoChild { $global:PraGate.L330DModes.Add($Mode); [pscustomobject]@{ Out = ''; Err = ''; ExitCode = 0; TimedOut = $true } }
@@ -19241,6 +19564,7 @@ exit 3
         @{ Start = 'FILE'; Expected = 'File' }
     ) {
         . ([scriptblock]::Create($script:ExoFunctions))
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         Mock Get-PraExecutionPolicyState { [pscustomobject]@{ Effective = 'RemoteSigned'; Source = 'LocalMachine'; Enforced = $false } }
         $script:PraExoWorker = { 'worker' }
         Mock Invoke-PraExoChild { $global:PraGate.L330DModes.Add($Mode); [pscustomobject]@{ Out = ''; Err = 'failed'; ExitCode = 1; TimedOut = $false } }
@@ -21020,7 +21344,7 @@ Describe 'Release 3.3.0 - the Windows event of a failed Apply carries the batch 
                 WindowsEventSink = { param($Id, $Type, $Text) $global:PraGate.L330GSink.Add([pscustomobject]@{ Id = [int]$Id; Type = [string]$Type; Text = [string]$Text }) } }
         }
         $cloudAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $global:PraGate.Package 'module\PRA.Cloud.psm1'), [ref]$null, [ref]$null)
-        $script:ExoFunctions = (@('Get-PraExecutionPolicyState', 'Test-PraExoSecurityError', 'Get-PraExoPolicyRefusal', 'Get-PraExoErrorDetail', 'Test-PraExoPolicyRefusal', 'Read-PraExoRefusalDetail', 'Get-PraFileSignatureFact', 'Test-PraExoModuleSignature', 'Get-PraExoModuleCandidate', 'Get-PraExoVerifiedModule', 'Get-PraExoChildFolderPath', 'Test-PraExoChildFallback', 'Remove-PraExoChildFolder', 'Invoke-PraExoChild', 'Invoke-PraExoSubprocess') | ForEach-Object {
+        $script:ExoFunctions = (@('Get-PraExecutionPolicyState', 'Test-PraExoSecurityError', 'Get-PraExoPolicyRefusal', 'Get-PraExoErrorDetail', 'Test-PraExoPolicyRefusal', 'Read-PraExoRefusalDetail', 'Get-PraFileSignatureFact', 'Test-PraModuleSignature', 'Get-PraModuleCandidate', 'Get-PraVerifiedModule', 'Get-PraExoVerifiedModule', 'Get-PraExoChildFolderPath', 'Test-PraExoChildFallback', 'Remove-PraExoChildFolder', 'Invoke-PraExoChild', 'Invoke-PraExoSubprocess') | ForEach-Object {
                 $name = $_
                 $function = $cloudAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true)
                 if ($null -eq $function) { throw ('function not found: ' + $name) }
@@ -21077,6 +21401,7 @@ Describe 'Release 3.3.0 - the Windows event of a failed Apply carries the batch 
     }
     It 'logs once, as a detail, that the Exchange Online child started from its standard input, and again only when the way it starts changes' {
         . ([scriptblock]::Create($script:ExoFunctions))
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         Mock Get-PraExecutionPolicyState { [pscustomobject]@{ Effective = 'RemoteSigned'; Source = 'LocalMachine'; Enforced = $false } }
         $script:PraExoWorker = { 'worker' }
         Mock Invoke-PraExoChild {
@@ -21097,6 +21422,7 @@ Describe 'Release 3.3.0 - the Windows event of a failed Apply carries the batch 
         @{ Start = 'file'; Warnings = 0 }
     ) {
         . ([scriptblock]::Create($script:ExoFunctions))
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         Mock Get-PraExecutionPolicyState { [pscustomobject]@{ Effective = 'RemoteSigned'; Source = 'LocalMachine'; Enforced = $false } }
         $script:PraExoWorker = { 'worker' }
         Mock Invoke-PraExoChild {
@@ -21113,6 +21439,7 @@ Describe 'Release 3.3.0 - the Windows event of a failed Apply carries the batch 
     }
     It 'logs nothing about the start of a child that did not run to the end' {
         . ([scriptblock]::Create($script:ExoFunctions))
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         Mock Get-PraExecutionPolicyState { [pscustomobject]@{ Effective = 'RemoteSigned'; Source = 'LocalMachine'; Enforced = $false } }
         $script:PraExoWorker = { 'worker' }
         Mock Invoke-PraExoChild { $global:PraGate.L330GModes.Add($Mode); [pscustomobject]@{ Out = ''; Err = 'failed'; ExitCode = 1; TimedOut = $false } }
@@ -21224,6 +21551,7 @@ Describe 'Release 3.3.0 - the command printed for the next phase or the other se
             $parsed = @{}
             for ($position = 1; $position -lt $tokens.Count; $position++) {
                 if ($tokens[$position] -isnot [Management.Automation.Language.CommandParameterAst]) { continue }
+                if ($tokens[$position].ParameterName -ceq 'Batch' -and $tokens[$position + 1] -isnot [Management.Automation.Language.StringConstantExpressionAst]) { throw ('The value of -{0} is not read as a string by PowerShell: {1}' -f $tokens[$position].ParameterName, $Text) }
                 $parsed[$tokens[$position].ParameterName] = [string]$tokens[$position + 1].Value
             }
             $parsed
@@ -21908,7 +22236,7 @@ Describe 'Release 3.3.0 - Exchange Online under the execution policy AllSigned: 
     BeforeAll {
         Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
         $cloudAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $global:PraGate.Package 'module\PRA.Cloud.psm1'), [ref]$null, [ref]$null)
-        $script:PolicyFunctions = (@('Get-PraExecutionPolicyState', 'Test-PraExoSecurityError', 'Get-PraExoPolicyRefusal', 'Get-PraExoErrorDetail', 'Test-PraExoPolicyRefusal', 'Read-PraExoRefusalDetail', 'Get-PraFileSignatureFact', 'Test-PraExoModuleSignature', 'Get-PraExoModuleCandidate', 'Get-PraExoVerifiedModule', 'Get-PraExoChildFolderPath', 'Test-PraExoChildFallback', 'Remove-PraExoChildFolder', 'Invoke-PraExoChild', 'Invoke-PraExoSubprocess') | ForEach-Object {
+        $script:PolicyFunctions = (@('Get-PraExecutionPolicyState', 'Test-PraExoSecurityError', 'Get-PraExoPolicyRefusal', 'Get-PraExoErrorDetail', 'Test-PraExoPolicyRefusal', 'Read-PraExoRefusalDetail', 'Get-PraFileSignatureFact', 'Test-PraModuleSignature', 'Get-PraModuleCandidate', 'Get-PraVerifiedModule', 'Get-PraExoVerifiedModule', 'Get-PraExoChildFolderPath', 'Test-PraExoChildFallback', 'Remove-PraExoChildFolder', 'Invoke-PraExoChild', 'Invoke-PraExoSubprocess') | ForEach-Object {
                 $name = $_
                 $function = $cloudAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true)
                 if ($null -eq $function) { throw ('function not found: ' + $name) }
@@ -22070,13 +22398,13 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
         $request.ExoManifest | Should -BeExactly $global:PraGate.L330SVerified.ManifestPath
         $request.ExoMinVersion | Should -BeExactly '3.10.1'
     }
-    It 'checks the module and gives its path to the child only under AllSigned, and warns only when the child starts from the file (<Start>, <Effective>)' -ForEach @(
-        @{ Start = 'Auto'; Effective = 'RemoteSigned'; Modes = 'Stdin'; Warnings = 0; Checked = $false }
-        @{ Start = 'Auto'; Effective = 'Unrestricted'; Modes = 'Stdin'; Warnings = 0; Checked = $false }
-        @{ Start = 'Auto'; Effective = ''; Modes = 'Stdin'; Warnings = 0; Checked = $false }
-        @{ Start = 'Stdin'; Effective = 'AllSigned'; Modes = 'Stdin'; Warnings = 0; Checked = $true }
-        @{ Start = 'File'; Effective = 'AllSigned'; Modes = 'File'; Warnings = 1; Checked = $true }
-        @{ Start = 'FILE'; Effective = 'RemoteSigned'; Modes = 'File'; Warnings = 0; Checked = $false }
+    It 'checks the module and gives its path to the child under every policy, and warns only when the child starts from the file under AllSigned (<Start>, <Effective>)' -ForEach @(
+        @{ Start = 'Auto'; Effective = 'RemoteSigned'; Modes = 'Stdin'; Warnings = 0 }
+        @{ Start = 'Auto'; Effective = 'Unrestricted'; Modes = 'Stdin'; Warnings = 0 }
+        @{ Start = 'Auto'; Effective = ''; Modes = 'Stdin'; Warnings = 0 }
+        @{ Start = 'Stdin'; Effective = 'AllSigned'; Modes = 'Stdin'; Warnings = 0 }
+        @{ Start = 'File'; Effective = 'AllSigned'; Modes = 'File'; Warnings = 1 }
+        @{ Start = 'FILE'; Effective = 'RemoteSigned'; Modes = 'File'; Warnings = 0 }
     ) {
         . ([scriptblock]::Create($script:PolicyFunctions))
         $script:PraExoWorker = { 'worker' }
@@ -22089,33 +22417,37 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
         ($global:PraGate.L330SModes -join ',') | Should -BeExactly $Modes
         $context.Warnings | Should -Be $Warnings
         $request = Get-L330SRequest $global:PraGate.L330SChild
-        if ($Checked) { $request.ExoManifest | Should -BeExactly $global:PraGate.L330SVerified.ManifestPath; Should -Invoke Get-PraExoVerifiedModule -Times 1 -Exactly }
-        else { $request.ExoManifest | Should -BeExactly ''; Should -Invoke Get-PraExoVerifiedModule -Times 0 -Exactly }
+        $request.ExoManifest | Should -BeExactly $global:PraGate.L330SVerified.ManifestPath
+        $request.ExoMinVersion | Should -BeExactly '3.10.1'
+        Should -Invoke Get-PraExoVerifiedModule -Times 1 -Exactly
     }
-    It 'stops before any child starts when ExchangeOnlineManagement is not validly signed or not installed, with the error and the Next steps, and does not check it under a Group Policy' {
+    It 'stops before any child starts when ExchangeOnlineManagement is not validly signed or not installed, with the error and the Next steps, and checks it under a Group Policy too' {
         . ([scriptblock]::Create($script:PolicyFunctions))
         $script:PraExoWorker = { 'worker' }
         Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
         Mock Invoke-PraExoChild { $global:PraGate.L330SModes.Add($Mode); [pscustomobject]@{ Out = ''; Err = ''; ExitCode = 0; TimedOut = $false } }
-        Mock Get-PraExoModuleCandidate { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; Version = [version]'3.10.1'; Path = 'C:\Modules\EOM\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\EOM\3.10.1' } }
-        Mock Test-PraExoModuleSignature { [pscustomobject]@{ Ok = $false; Checked = 40; Problems = @('netCore\Tampered.dll: HashMismatch', 'ExchangeOnlineManagement.psm1: NotSigned'); ProblemCount = 2 } }
+        Mock Get-PraModuleCandidate { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; Version = [version]'3.10.1'; Path = 'C:\Modules\EOM\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\EOM\3.10.1' } }
+        Mock Test-PraModuleSignature { [pscustomobject]@{ Ok = $false; Checked = 40; Problems = @('netCore\Tampered.dll: HashMismatch', 'ExchangeOnlineManagement.psm1: NotSigned'); ProblemCount = 2 } }
         & $script:SetPolicy 'AllSigned' 'CurrentUser'
         $context = & $script:NewContext 'Auto'
-        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*ExchangeOnlineManagement 3.10.1 (C:\Modules\EOM\3.10.1) is not validly signed by Microsoft: 2 problem(s) in 40 file(s), first: netCore\Tampered.dll: HashMismatch; ExchangeOnlineManagement.psm1: NotSigned*Nothing was started and nothing was sent to Exchange Online.'
+        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*ExchangeOnlineManagement 3.10.1 (C:\Modules\EOM\3.10.1) is not validly signed by Microsoft: 2 problem(s) in 40 file(s), first: netCore\Tampered.dll: HashMismatch; ExchangeOnlineManagement.psm1: NotSigned*a copy of the same name and version placed earlier in the module path cannot run in it. The module was not imported and no sign-in or call was made with it.'
         $global:PraGate.L330SModes.Count | Should -Be 0
         $context.NextOnFailure | Should -BeTrue
         $context.NextSteps.Count | Should -Be 2
-        $context.NextSteps[0] | Should -BeLike 'Install the module again from the PowerShell Gallery and do not edit its files*'
-        Mock Get-PraExoModuleCandidate { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; Version = [version]'3.9.0'; Path = 'C:\Modules\EOM\3.9.0\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\EOM\3.9.0' } }
+        $context.NextSteps[0] | Should -BeLike 'Install the module again from the PowerShell Gallery and do not edit its files: Install-Module ExchangeOnlineManagement -MinimumVersion 3.10.1 -Force -Scope AllUsers, in a window opened as administrator. If the folder named in the error is a copy that you did not install*delete it*$env:PSModulePath*run the same command again.'
+        $context.NextSteps[1] | Should -BeExactly 'If a file of Microsoft is reported as not valid only because this computer does not trust the Microsoft root certificates, fix that first: the tool cannot judge a module that Windows does not trust.'
+        Mock Get-PraModuleCandidate { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; Version = [version]'3.9.0'; Path = 'C:\Modules\EOM\3.9.0\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\EOM\3.9.0' } }
         $context = & $script:NewContext 'Auto'
-        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*ExchangeOnlineManagement 3.10.1 or later is not installed*Nothing was sent to Exchange Online.'
+        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*ExchangeOnlineManagement 3.10.1 or later is not installed*No sign-in or call was made with it.'
         $context.NextSteps[0] | Should -BeLike 'Install ExchangeOnlineManagement 3.10.1 or later from the PowerShell Gallery*'
         $global:PraGate.L330SModes.Count | Should -Be 0
         & $script:SetPolicy 'AllSigned' 'MachinePolicy'
         $global:PraGate.L330SRefuse = @('Stdin')
         $context = & $script:NewContext 'Auto'
-        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw -ExceptionType ([System.Management.Automation.RuntimeException])
-        Should -Invoke Test-PraExoModuleSignature -Times 1 -Exactly -Because 'only the two runs under a policy that the tool can work with checked the module'
+        Mock Get-PraModuleCandidate { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; Version = [version]'3.10.1'; Path = 'C:\Modules\EOM\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\EOM\3.10.1' } }
+        { Invoke-PraExoSubprocess -Context $context -Operation 'Probe' -Params @{} -Permit $null -OnApplied $null -OnProgress $null 6>$null } | Should -Throw '*is not validly signed by Microsoft*'
+        Should -Invoke Test-PraModuleSignature -Times 2 -Exactly -Because 'the module is checked in every run, also under a Group Policy, once for each run'
+        $global:PraGate.L330SModes.Count | Should -Be 0
     }
     It 'picks the highest installed version at the minimum or later, checks it once per run and does not take a lower one (<Case>)' -ForEach @(
         @{ Case = 'three versions'; Versions = @('3.9.0', '3.11.0', '3.10.1'); Picked = '3.11.0' }
@@ -22123,8 +22455,8 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
     ) {
         . ([scriptblock]::Create($script:PolicyFunctions))
         $global:PraGate.L330SVersions = $Versions
-        Mock Get-PraExoModuleCandidate { foreach ($v in $global:PraGate.L330SVersions) { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; Version = [version]$v; Path = ('C:\M\' + $v + '\ExchangeOnlineManagement.psd1'); ModuleBase = ('C:\M\' + $v) } } }
-        Mock Test-PraExoModuleSignature { [pscustomobject]@{ Ok = $true; Checked = 10; Problems = @(); ProblemCount = 0 } }
+        Mock Get-PraModuleCandidate { foreach ($v in $global:PraGate.L330SVersions) { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; Version = [version]$v; Path = ('C:\M\' + $v + '\ExchangeOnlineManagement.psd1'); ModuleBase = ('C:\M\' + $v) } } }
+        Mock Test-PraModuleSignature { [pscustomobject]@{ Ok = $true; Checked = 10; Problems = @(); ProblemCount = 0 } }
         try {
             $context = & $script:NewContext 'Auto'
             $first = Get-PraExoVerifiedModule -Context $context
@@ -22132,7 +22464,7 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
             $first.ManifestPath | Should -BeExactly ('C:\M\' + $Picked + '\ExchangeOnlineManagement.psd1')
             $first.MinimumVersion | Should -BeExactly '3.10.1'
             $null = Get-PraExoVerifiedModule -Context $context
-            Should -Invoke Test-PraExoModuleSignature -Times 1 -Exactly
+            Should -Invoke Test-PraModuleSignature -Times 1 -Exactly
         }
         finally { $global:PraGate.Remove('L330SVersions') }
     }
@@ -22164,7 +22496,7 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
             [pscustomobject]@{ Status = $fact[0]; Signer = $fact[1]; Root = $fact[2] }
         }
         try {
-            $result = Test-PraExoModuleSignature -ModuleBase $base
+            $result = Test-PraModuleSignature -ModuleBase $base
             $result.Ok | Should -Be $Ok -Because (@($result.Problems) -join '; ')
             if ($Problem) { @($result.Problems) | Should -Contain $Problem }
             $result.Checked | Should -BeGreaterThan 0
@@ -22177,7 +22509,7 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
         $null = New-Item -ItemType Directory -Path $base -Force
         [IO.File]::WriteAllText((Join-Path $base 'readme.txt'), 'x')
         Mock Get-PraFileSignatureFact { throw 'no file is to be read' }
-        $result = Test-PraExoModuleSignature -ModuleBase $base
+        $result = Test-PraModuleSignature -ModuleBase $base
         $result.Ok | Should -BeFalse -Because 'a folder without any file to check is not a module that was checked'
         $result.Checked | Should -Be 0
     }
@@ -22204,12 +22536,12 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
         $null = New-Item -ItemType Directory -Path $psmDir -Force
         Copy-Item -LiteralPath (Join-Path $installed $psdRel) -Destination (Join-Path $copy $psdRel)
         Copy-Item -LiteralPath (Join-Path $installed $psmRel) -Destination (Join-Path $copy $psmRel)
-        $good = Test-PraExoModuleSignature -ModuleBase $copy
+        $good = Test-PraModuleSignature -ModuleBase $copy
         $good.Ok | Should -BeTrue -Because (@($good.Problems) -join '; ')
         $good.Checked | Should -Be 2
         $changed = Join-Path $copy $psmRel
         [IO.File]::WriteAllText($changed, ("# changed`r`n" + [IO.File]::ReadAllText($changed)), (New-Object Text.UTF8Encoding($true)))
-        $bad = Test-PraExoModuleSignature -ModuleBase $copy
+        $bad = Test-PraModuleSignature -ModuleBase $copy
         $bad.Ok | Should -BeFalse
         @($bad.Problems)[0] | Should -BeExactly ($psmRel + ': HashMismatch')
         $fact = Get-PraFileSignatureFact -Path (Join-Path $installed $psdRel)
@@ -22258,6 +22590,7 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
     }
     It 'starts once more from the script file, with one warning and the reason in the log, when the child from the standard input is refused by the policy (<Culture>)' -ForEach @(@{ Culture = 'en-US' }, @{ Culture = 'fr-FR' }) {
         . ([scriptblock]::Create($script:PolicyFunctions))
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         $script:PraExoWorker = { 'worker' }
         Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
         $global:PraGate.L330SRefuse = @('Stdin')
@@ -22283,6 +22616,7 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
     }
     It 'does not start a second time for a child that ran and failed for another reason, even under AllSigned' {
         . ([scriptblock]::Create($script:PolicyFunctions))
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         $script:PraExoWorker = { 'worker' }
         Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
         Mock Invoke-PraExoChild {
@@ -22315,6 +22649,7 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
     }
     It 'under another policy, a refusal that is not a security exception starts the child once more in Auto and is reported as it is in Stdin (<Culture>)' -ForEach @(@{ Culture = 'en-US' }, @{ Culture = 'fr-FR' }) {
         . ([scriptblock]::Create($script:PolicyFunctions))
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         $script:PraExoWorker = { 'worker' }
         Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
         $global:PraGate.L330SRefuse = @('Stdin')
@@ -22336,12 +22671,12 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
         $context.ContainsKey('NextSteps') | Should -BeFalse -Because 'a policy that is not AllSigned and an error that is not a refusal by it: the error is told as it is'
         $global:PraGate.Remove('L330SDetail')
     }
-    It 'under a Group Policy that enforces AllSigned no start mode can work: one start from the standard input, no check of the module, a clear error with the original error and Next steps (<Culture>)' -ForEach @(@{ Culture = 'en-US' }, @{ Culture = 'fr-FR' }) {
+    It 'under a Group Policy that enforces AllSigned no start mode can work: one start from the standard input, the module checked like in every run, a clear error with the original error and Next steps (<Culture>)' -ForEach @(@{ Culture = 'en-US' }, @{ Culture = 'fr-FR' }) {
         . ([scriptblock]::Create($script:PolicyFunctions))
         $script:PraExoWorker = { 'worker' }
         & $script:SetPolicy 'AllSigned' 'MachinePolicy'
         Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
-        Mock Get-PraExoVerifiedModule { throw 'the module is not checked under a Group Policy' }
+        Mock Get-PraExoVerifiedModule { $global:PraGate.L330SVerified }
         $global:PraGate.L330SDetail = $script:RefusalDetail
         Mock Invoke-PraExoChild {
             $global:PraGate.L330SModes.Add($Mode)
@@ -22361,6 +22696,7 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
     }
     It 'refuses Exo.ChildStart = File under a Group Policy that enforces AllSigned before it starts anything (UserPolicy)' {
         . ([scriptblock]::Create($script:PolicyFunctions))
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         $script:PraExoWorker = { 'worker' }
         & $script:SetPolicy 'AllSigned' 'UserPolicy'
         Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
@@ -22485,6 +22821,8 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
         Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
         Mock Get-PraCloudModuleReport { [pscustomobject]@{ Exo = [pscustomobject]@{ Ok = $true; Message = '' }; Graph = [pscustomobject]@{ Ok = $true; Message = ''; Version = '2.41.1' } } }
         function Import-Module { [CmdletBinding()] param([Parameter(Position = 0)]$Name, $MinimumVersion, $RequiredVersion) }
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
+        function Import-PraVerifiedModule { [CmdletBinding()] param($Module) }
         function Get-ConnectionInformation { [CmdletBinding()] param() @() }
         function Disconnect-ExchangeOnline { [CmdletBinding()] param($ConnectionId, [switch]$Confirm) }
         $attempt = $Throw
@@ -22511,6 +22849,8 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
         Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
         Mock Get-PraCloudModuleReport { [pscustomobject]@{ Exo = [pscustomobject]@{ Ok = $true; Message = '' }; Graph = [pscustomobject]@{ Ok = $true; Message = ''; Version = '2.41.1' } } }
         function Import-Module { [CmdletBinding()] param([Parameter(Position = 0)]$Name, $MinimumVersion, $RequiredVersion) }
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
+        function Import-PraVerifiedModule { [CmdletBinding()] param($Module) }
         function Get-ConnectionInformation { [CmdletBinding()] param() @() }
         function Disconnect-ExchangeOnline { [CmdletBinding()] param($ConnectionId, [switch]$Confirm) }
         $attempt = $Throw
@@ -22521,6 +22861,7 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
     }
     It 'builds a child script that parses, carries the security test and the error detail, and writes the marker of the refusal only before the connection marker exists' {
         . ([scriptblock]::Create($script:PolicyFunctions))
+        Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
         $script:PraExoWorker = { 'worker' }
         Mock Get-PraExecutionPolicyState { $global:PraGate.L330SPolicy }
         Mock Invoke-PraExoChild {
@@ -22541,7 +22882,9 @@ try { throw 'is not digitally signed' } catch { $words = [string](Test-PraExoSec
         $connected = (Join-Path $temp ('praexo_' + $global:PraGate.L330SId + '.connected')).Replace("'", "''")
         $global:PraGate.L330SChild.Contains("-and -not [IO.File]::Exists('" + $connected + "')) { [IO.File]::WriteAllText('" + $policy + "',(Get-PraExoErrorDetail `$_)) }") | Should -BeTrue
         $request = Get-L330SRequest $global:PraGate.L330SChild
-        $request.ExoManifest | Should -BeExactly ''
+        $request.ExoManifest | Should -BeExactly 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'
+        $global:PraGate.L330SChild | Should -Not -Match 'Import-Module ExchangeOnlineManagement -ErrorAction Stop' -Because 'the child never imports the module by its name: a copy found earlier in the module path would be the one'
+        $global:PraGate.L330SChild | Should -Match 'Import-Module -Name \$cfg\.ExoManifest -MinimumVersion \$cfg\.ExoMinVersion'
         $global:PraGate.Remove('L330SId')
     }
 }
@@ -22587,5 +22930,1275 @@ Describe 'Release 3.3.0 - the configuration file keeps its UTF-8 byte order mark
     It 'starts with the byte order mark, like the other text files of the package' {
         $bytes = [IO.File]::ReadAllBytes((Join-Path $global:PraGate.Package 'config\PraRemoteMailbox.config.psd1'))
         ($bytes[0..2] -join ',') | Should -BeExactly '239,187,191'
+    }
+}
+Describe 'Release 3.3.1 - an interactive sign-in of the window child says where it waits, and Exo.DisableWAM is the one opt-in for the browser sign-in, Exchange Online and Microsoft Graph alike (production Common and Cloud modules, mocked boundaries, no network)' -Tag 'Release331' {
+    BeforeAll {
+        $global:PraGate.G331Path = Join-Path $global:PraGate.Root 'PraGateG331Network.psm1'
+        $networkSource = @'
+if ($env:PRA_GATE_NONET -cne 'SYNTHETIC-NO-NETWORK') { throw 'Synthetic interlock absent.' }
+function Get-MgContext { [CmdletBinding()]param() $null }
+function Connect-MgGraph { [CmdletBinding()]param($TenantId, $ContextScope, [switch]$NoWelcome, $Scopes, $ClientId, $CertificateThumbprint) throw 'SYNTHETIC BLOCK: Graph sign-in' }
+function Set-MgGraphOption { [CmdletBinding()]param([bool]$DisableLoginByWAM) throw 'SYNTHETIC BLOCK: Graph option' }
+function Get-MgGraphOption { [CmdletBinding()]param() throw 'SYNTHETIC BLOCK: Graph option' }
+function Get-MgUser { [CmdletBinding()]param($UserId, $Filter, $Property) throw 'SYNTHETIC BLOCK: Graph user' }
+function Connect-ExchangeOnline { [CmdletBinding()]param($UserPrincipalName, $AppId, $CertificateThumbprint, $Organization, [switch]$ShowBanner, [switch]$DisableWAM) throw 'SYNTHETIC BLOCK: Exchange Online sign-in' }
+function Disconnect-ExchangeOnline { [CmdletBinding(SupportsShouldProcess)]param($ConnectionId) }
+function Get-ConnectionInformation { [CmdletBinding()]param() @() }
+Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption, Get-MgGraphOption, Get-MgUser, Connect-ExchangeOnline, Disconnect-ExchangeOnline, Get-ConnectionInformation
+'@
+        [IO.File]::WriteAllText($global:PraGate.G331Path, $networkSource, (New-Object Text.UTF8Encoding($true)))
+        Get-Module PRA.Cloud, PraGateG331Network -All | Remove-Module -Force -ErrorAction SilentlyContinue
+        Import-Module $global:PraGate.G331Path -Global -Force
+        Import-PraGateGraphProxy -Map @{ 'Microsoft.Graph.Authentication' = @('Get-MgContext', 'Connect-MgGraph', 'Set-MgGraphOption', 'Get-MgGraphOption'); 'Microsoft.Graph.Users' = @('Get-MgUser') }
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Cloud.psm1') -Force -Global
+        $global:PraGate.G331Own = $env:PRA_OWN_CONSOLE
+    }
+    BeforeEach {
+        $global:PraGate.G331Runtime = New-GateRuntime -Name 'signin-331'
+        $context = New-GateContext $global:PraGate.G331Runtime -Mode Preview -Action Check
+        $context.Config.Cloud = @{ CheckMailbox = $true; CheckLicense = $false; MailboxCheckVia = 'Exo'; RequiredSkuPartNumber = ''; IdentityCheck = 'Off'; TenantId = '20000000-0000-0000-0000-000000000002'; AppId = ''; CertificateThumbprint = '' }
+        $context.Config.Exo = @{ MinModuleVersion = '3.10.1'; UseSubprocess = $false; DisableWAM = $false }
+        $context.LogFile = Join-Path $global:PraGate.G331Runtime.Root ('logs\signin-331-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.log')
+        $global:PraGate.G331Context = $context
+        $global:PraGate.G331Calls = New-Object 'Collections.Generic.List[string]'
+        $global:PraGate.G331Notices = New-Object 'Collections.Generic.List[string]'
+        $global:PraGate.G331Wam = $false
+    }
+    AfterAll {
+        $env:PRA_OWN_CONSOLE = $global:PraGate.G331Own
+        Remove-Module PRA.Cloud, PraGateG331Network -Force -ErrorAction SilentlyContinue
+        foreach ($key in 'G331Path', 'G331Own', 'G331Runtime', 'G331Context', 'G331Calls', 'G331Notices', 'G331Case', 'G331Worker', 'G331Wam') { $global:PraGate.Remove($key) }
+    }
+    It 'has no automatic switch to the browser: the console binding is gone, and nothing but Exo.DisableWAM turns the broker off (static check of the production code)' {
+        $cloud = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'module\PRA.Cloud.psm1'))
+        $common = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'module\PRA.Common.psm1'))
+        $common | Should -Not -Match 'Test-PraTerminalHostedConsole|Get-PraConsoleWindowClass|PseudoConsoleWindow'
+        $cloud | Should -Not -Match 'Test-PraTerminalHostedConsole|BrowserOnly'
+        ([regex]::Matches($cloud, 'Microsoft\.Graph\.Authentication\\Set-MgGraphOption -DisableLoginByWAM')).Count | Should -Be 3
+        $cloud | Should -Match '(?s)if \(\[bool\]\$wamPrevious -ne \[bool\]\$disableWam\) \{.*?Write-PraGraphOptionMarker -Context \$Context -Previous \$wamPrevious; Microsoft\.Graph\.Authentication\\Set-MgGraphOption -DisableLoginByWAM \$disableWam'
+        (Get-Command -Module PRA.Common -Name 'Test-PraTerminalHostedConsole' -ErrorAction SilentlyContinue) | Should -BeNullOrEmpty
+    }
+    It 'writes a notice to the console screen without failing when the process has no console to write to' {
+        { Write-PraConsoleNotice 'a line for the console window' } | Should -Not -Throw
+    }
+    It 'Microsoft Graph interactive sign-in: with Exo.DisableWAM = $true the broker is turned off before the sign-in and the notice says the browser is used; with $false the broker stays on and the notice says where to look (<Case>)' -ForEach @(
+        @{ Case = 'opt-in'; DisableWam = $true; Previous = $false; Calls = @('Set-MgGraphOption DisableLoginByWAM=True', 'Notice', 'Connect-MgGraph', 'Set-MgGraphOption DisableLoginByWAM=False'); Like = '*on the Microsoft page that opens in your browser (Exo.DisableWAM = $true)*' }
+        @{ Case = 'opt-in, the profile already says true: nothing to set, nothing to put back'; DisableWam = $true; Previous = $true; Calls = @('Notice', 'Connect-MgGraph'); Like = '*on the Microsoft page that opens in your browser (Exo.DisableWAM = $true)*' }
+        @{ Case = 'default, a leftover true in the profile is turned off for this sign-in and put back'; DisableWam = $false; Previous = $true; Calls = @('Set-MgGraphOption DisableLoginByWAM=False', 'Notice', 'Connect-MgGraph', 'Set-MgGraphOption DisableLoginByWAM=True'); Like = '*a Microsoft sign-in window may open and can be hidden behind other windows: look for it in the taskbar. Exo.DisableWAM = $true signs in through the browser instead.*' }
+        @{ Case = 'default'; DisableWam = $false; Previous = $false; Calls = @('Notice', 'Connect-MgGraph'); Like = '*a Microsoft sign-in window may open and can be hidden behind other windows: look for it in the taskbar. Exo.DisableWAM = $true signs in through the browser instead.*' }) {
+        $global:PraGate.G331Context.Config.Exo.DisableWAM = $DisableWam
+        $global:PraGate.G331Wam = $Previous
+        $env:PRA_OWN_CONSOLE = '1'
+        try {
+            InModuleScope PRA.Cloud {
+                Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
+                Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '\2.41.1\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name + '\2.41.1'); Version = '2.41.1'; MinimumVersion = '' } }
+                Mock Import-PraVerifiedModule { }
+                Mock Get-MgContext { if ($global:PraGate.G331Calls.Contains('Connect-MgGraph')) { [pscustomobject]@{ TenantId = '20000000-0000-0000-0000-000000000002'; ContextScope = 'Process'; ClientId = 'client'; Account = 'admin@gate.invalid'; AuthType = 'Delegated' } } }
+                Mock Get-MgGraphOption { [pscustomobject]@{ DisableWAMForMSGraph = $false; DisableLoginByWAM = [bool]$global:PraGate.G331Wam } }
+                Mock Set-MgGraphOption { $global:PraGate.G331Calls.Add('Set-MgGraphOption DisableLoginByWAM=' + $DisableLoginByWAM); $global:PraGate.G331Wam = $DisableLoginByWAM }
+                Mock Connect-MgGraph { $global:PraGate.G331Calls.Add('Connect-MgGraph') }
+                Mock Write-PraConsoleNotice { $global:PraGate.G331Notices.Add($Text); $global:PraGate.G331Calls.Add('Notice') }
+                Connect-PraCloudSession $global:PraGate.G331Context $true $false
+            }
+        } finally { $env:PRA_OWN_CONSOLE = $global:PraGate.G331Own }
+        @($global:PraGate.G331Calls) | Should -BeExactly @($Calls)
+        $global:PraGate.G331Notices.Count | Should -Be 1
+        $global:PraGate.G331Notices[0] | Should -BeLike $Like
+        $global:PraGate.G331Notices[0] | Should -Not -Match '[^\x20-\x7E]' -Because 'the console reads the bytes with its own code page: ASCII only'
+        $global:PraGate.G331Wam | Should -Be $Previous -Because 'the option of the profile is what it was before the sign-in'
+    }
+    It 'Microsoft Graph interactive sign-in: the Graph option is put back also when the sign-in fails, and a failure to put it back is a warning that does not hide the sign-in error' {
+        $global:PraGate.G331Context.Config.Exo.DisableWAM = $true
+        $failure = InModuleScope PRA.Cloud {
+            Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
+            Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name); Version = '2.41.1'; MinimumVersion = '' } }
+            Mock Import-PraVerifiedModule { }
+            Mock Get-MgContext { $null }
+            Mock Get-MgGraphOption { [pscustomobject]@{ DisableLoginByWAM = $false } }
+            Mock Set-MgGraphOption { $global:PraGate.G331Calls.Add('Set-MgGraphOption DisableLoginByWAM=' + $DisableLoginByWAM); if (-not $DisableLoginByWAM) { throw 'SYNTHETIC: the option file is locked' } }
+            Mock Connect-MgGraph { throw 'SYNTHETIC: sign-in failed' }
+            try { Connect-PraCloudSession $global:PraGate.G331Context $true $false; '' } catch { $_.Exception.Message }
+        }
+        $failure | Should -BeExactly 'SYNTHETIC: sign-in failed'
+        @($global:PraGate.G331Calls) | Should -BeExactly @('Set-MgGraphOption DisableLoginByWAM=True', 'Set-MgGraphOption DisableLoginByWAM=False')
+        [IO.File]::ReadAllText($global:PraGate.G331Context.LogFile) | Should -Match 'DisableLoginByWAM could not be put back to False.*SYNTHETIC: the option file is locked'
+    }
+    It 'Microsoft Graph interactive sign-in: the value to put back is kept in a marker file before the option is changed, and the marker is gone once the option is back' {
+        $global:PraGate.G331Context.Config.Exo.DisableWAM = $true
+        $marker = Join-Path $global:PraGate.G331Context.GraphOptionFolder 'pra-graphoption-restore.json'
+        $global:PraGate.G331Wam = $false
+        $seen = InModuleScope PRA.Cloud {
+            Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
+            Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name); Version = '2.41.1'; MinimumVersion = '' } }
+            Mock Import-PraVerifiedModule { }
+            Mock Get-MgContext { if (@($global:PraGate.G331Calls | Where-Object { $_ -like 'Connect-MgGraph*' }).Count) { [pscustomobject]@{ TenantId = '20000000-0000-0000-0000-000000000002'; ContextScope = 'Process'; ClientId = 'client'; Account = 'admin@gate.invalid'; AuthType = 'Delegated'; Scopes = @('User.Read.All') } } }
+            Mock Get-MgGraphOption { [pscustomobject]@{ DisableLoginByWAM = [bool]$global:PraGate.G331Wam } }
+            $marker = Join-Path $global:PraGate.G331Context.GraphOptionFolder 'pra-graphoption-restore.json'
+            Mock Set-MgGraphOption { $global:PraGate.G331Calls.Add('Set=' + $DisableLoginByWAM + ' marker=' + $(if ([IO.File]::Exists($marker)) { [IO.File]::ReadAllText($marker) } else { 'none' })); $global:PraGate.G331Wam = $DisableLoginByWAM }
+            Mock Connect-MgGraph { $global:PraGate.G331Calls.Add('Connect-MgGraph marker=' + $(if ([IO.File]::Exists($marker)) { 'kept' } else { 'none' })) }
+            Mock Write-PraConsoleNotice { }
+            Connect-PraCloudSession $global:PraGate.G331Context $true $false
+        }
+        @($global:PraGate.G331Calls) | Should -BeExactly @('Set=True marker={"Previous":false}', 'Connect-MgGraph marker=kept', 'Set=False marker={"Previous":false}')
+        Test-Path -LiteralPath $marker | Should -BeFalse -Because 'the option is back, so the marker has no use'
+    }
+    It 'Microsoft Graph interactive sign-in: a marker that a cut-short sign-in left puts the option back before anything else of the Graph block, once, with one Detail line (<Case>)' -ForEach @(
+        @{ Case = 'the previous value was false, left true by the cut-short sign-in'; Content = '{"Previous":false}'; Initial = $true; Wanted = $false; Expect = @('Set=False', 'Connect-MgGraph'); Detail = 'The Microsoft Graph option DisableLoginByWAM was put back to False: an earlier sign-in of this tool was cut short' }
+        @{ Case = 'the previous value was true'; Content = '{"Previous":true}'; Initial = $false; Wanted = $true; Expect = @('Set=True', 'Connect-MgGraph'); Detail = 'The Microsoft Graph option DisableLoginByWAM was put back to True' }
+        @{ Case = 'a marker that holds nothing usable is deleted and the option is left alone'; Content = 'not json'; Initial = $false; Wanted = $false; Expect = @('Connect-MgGraph'); Detail = 'did not hold the value of the Microsoft Graph option DisableLoginByWAM: it was deleted and the option was left as it is' }
+        @{ Case = 'a marker that holds a string instead of true or false'; Content = '{"Previous":"False"}'; Initial = $false; Wanted = $false; Expect = @('Connect-MgGraph'); Detail = 'did not hold the value of the Microsoft Graph option DisableLoginByWAM' }) {
+        $folder = $global:PraGate.G331Context.GraphOptionFolder
+        $null = New-Item -ItemType Directory -Path $folder -Force
+        $marker = Join-Path $folder 'pra-graphoption-restore.json'
+        [IO.File]::WriteAllText($marker, $Content)
+        $global:PraGate.G331Context.Config.Exo.DisableWAM = $Wanted
+        $global:PraGate.G331Wam = $Initial
+        InModuleScope PRA.Cloud {
+            Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
+            Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name); Version = '2.41.1'; MinimumVersion = '' } }
+            Mock Import-PraVerifiedModule { }
+            Mock Get-MgContext { if ($global:PraGate.G331Calls.Contains('Connect-MgGraph')) { [pscustomobject]@{ TenantId = '20000000-0000-0000-0000-000000000002'; ContextScope = 'Process'; ClientId = 'client'; Account = 'admin@gate.invalid'; AuthType = 'Delegated'; Scopes = @('User.Read.All') } } }
+            Mock Get-MgGraphOption { [pscustomobject]@{ DisableLoginByWAM = [bool]$global:PraGate.G331Wam } }
+            Mock Set-MgGraphOption { $global:PraGate.G331Calls.Add('Set=' + $DisableLoginByWAM); $global:PraGate.G331Wam = $DisableLoginByWAM }
+            Mock Connect-MgGraph { $global:PraGate.G331Calls.Add('Connect-MgGraph') }
+            Mock Write-PraConsoleNotice { }
+            Connect-PraCloudSession $global:PraGate.G331Context $true $false
+        }
+        @($global:PraGate.G331Calls) | Should -BeExactly @($Expect) -Because 'the restore comes first, then the sign-in'
+        Test-Path -LiteralPath $marker | Should -BeFalse
+        $log = [IO.File]::ReadAllText($global:PraGate.G331Context.LogFile)
+        ([regex]::Matches($log, [regex]::Escape($Detail))).Count | Should -Be 1
+        $log | Should -Match '\[DETAIL\]'
+    }
+    It 'Microsoft Graph interactive sign-in: a marker stays when the option cannot be put back, and the next sign-in tries again' {
+        $global:PraGate.G331Context.Config.Exo.DisableWAM = $true
+        $marker = Join-Path $global:PraGate.G331Context.GraphOptionFolder 'pra-graphoption-restore.json'
+        $global:PraGate.G331Wam = $false
+        InModuleScope PRA.Cloud {
+            Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
+            Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name); Version = '2.41.1'; MinimumVersion = '' } }
+            Mock Import-PraVerifiedModule { }
+            Mock Get-MgContext { $null }
+            Mock Get-MgGraphOption { [pscustomobject]@{ DisableLoginByWAM = $false } }
+            Mock Set-MgGraphOption { if (-not $DisableLoginByWAM) { throw 'SYNTHETIC: the option file is locked' } }
+            Mock Connect-MgGraph { throw 'SYNTHETIC: sign-in failed' }
+            Mock Write-PraConsoleNotice { }
+            try { Connect-PraCloudSession $global:PraGate.G331Context $true $false } catch { $null = $_ }
+        }
+        Test-Path -LiteralPath $marker | Should -BeTrue -Because 'the option could not be put back'
+        [IO.File]::ReadAllText($marker) | Should -BeExactly '{"Previous":false}'
+        $global:PraGate.G331Context.Config.Exo.DisableWAM = $false
+        $global:PraGate.G331Calls.Clear()
+        InModuleScope PRA.Cloud {
+            Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
+            Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name); Version = '2.41.1'; MinimumVersion = '' } }
+            Mock Import-PraVerifiedModule { }
+            Mock Get-MgContext { $null }
+            Mock Get-MgGraphOption { [pscustomobject]@{ DisableLoginByWAM = $false } }
+            Mock Set-MgGraphOption { $global:PraGate.G331Calls.Add('Set=' + $DisableLoginByWAM) }
+            Mock Connect-MgGraph { throw 'SYNTHETIC: stop here' }
+            Mock Write-PraConsoleNotice { }
+            try { Connect-PraCloudSession $global:PraGate.G331Context $true $false } catch { $null = $_ }
+        }
+        @($global:PraGate.G331Calls) | Should -BeExactly @('Set=False')
+        Test-Path -LiteralPath $marker | Should -BeFalse
+    }
+    It 'Microsoft Graph interactive sign-in: a marker that is still there is never overwritten, the option is left as it is for this run, and the sign-in goes on' {
+        $global:PraGate.G331Context.Config.Exo.DisableWAM = $true
+        $folder = $global:PraGate.G331Context.GraphOptionFolder
+        $null = New-Item -ItemType Directory -Path $folder -Force
+        $marker = Join-Path $folder 'pra-graphoption-restore.json'
+        [IO.File]::WriteAllText($marker, '{"Previous":true}')
+        $global:PraGate.G331Wam = $false
+        InModuleScope PRA.Cloud {
+            Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
+            Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name); Version = '2.41.1'; MinimumVersion = '' } }
+            Mock Import-PraVerifiedModule { }
+            Mock Get-MgContext { if (@($global:PraGate.G331Calls | Where-Object { $_ -like 'Connect-MgGraph*' }).Count) { [pscustomobject]@{ TenantId = '20000000-0000-0000-0000-000000000002'; ContextScope = 'Process'; ClientId = 'client'; Account = 'admin@gate.invalid'; AuthType = 'Delegated'; Scopes = @('User.Read.All') } } }
+            Mock Get-MgGraphOption { [pscustomobject]@{ DisableLoginByWAM = [bool]$global:PraGate.G331Wam } }
+            Mock Set-MgGraphOption { $global:PraGate.G331Calls.Add('Set=' + $DisableLoginByWAM); throw 'SYNTHETIC: the option file is locked' }
+            Mock Connect-MgGraph { $global:PraGate.G331Calls.Add('Connect-MgGraph') }
+            Mock Write-PraConsoleNotice { $global:PraGate.G331Notices.Add($Text) }
+            $env:PRA_OWN_CONSOLE = '1'
+            try { Connect-PraCloudSession $global:PraGate.G331Context $true $false } finally { $env:PRA_OWN_CONSOLE = $global:PraGate.G331Own }
+        }
+        @($global:PraGate.G331Calls) | Should -BeExactly @('Set=True', 'Connect-MgGraph') -Because 'one attempt to restore, no change of the option for this run, then the sign-in'
+        [IO.File]::ReadAllText($marker) | Should -BeExactly '{"Previous":true}' -Because 'the original value is kept'
+        $log = [IO.File]::ReadAllText($global:PraGate.G331Context.LogFile)
+        $log | Should -Match 'The Microsoft Graph option DisableLoginByWAM is left as it is for this sign-in: the file .*pra-graphoption-restore\.json still keeps the value to put back'
+        $global:PraGate.G331Notices[0] | Should -BeLike '*a Microsoft sign-in window may open*' -Because 'the option was not changed, so the notice does not promise the browser'
+    }
+    It 'Microsoft Graph interactive sign-in: no marker when the option already has the wanted value, and none for a certificate sign-in' -ForEach @(
+        @{ Case = 'already true, wanted true'; Previous = $true; Wanted = $true; AppId = '' }
+        @{ Case = 'already false, wanted false'; Previous = $false; Wanted = $false; AppId = '' }
+        @{ Case = 'certificate'; Previous = $false; Wanted = $true; AppId = '30000000-0000-0000-0000-0000000000aa' }) {
+        $global:PraGate.G331Context.Config.Exo.DisableWAM = $Wanted
+        if ($AppId) { $global:PraGate.G331Context.Config.Cloud.AppId = $AppId; $global:PraGate.G331Context.Config.Cloud.CertificateThumbprint = 'ABCDEF0123456789ABCDEF0123456789ABCDEF01' }
+        $global:PraGate.G331Wam = $Previous
+        $global:PraGate.G331Case = @{ AppId = $AppId }
+        InModuleScope PRA.Cloud {
+            Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
+            Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name); Version = '2.41.1'; MinimumVersion = '' } }
+            Mock Import-PraVerifiedModule { }
+            Mock Get-MgContext { $null }
+            Mock Get-MgGraphOption { [pscustomobject]@{ DisableLoginByWAM = [bool]$global:PraGate.G331Wam } }
+            Mock Set-MgGraphOption { $global:PraGate.G331Calls.Add('Set=' + $DisableLoginByWAM) }
+            Mock Connect-MgGraph { throw 'SYNTHETIC: stop here' }
+            Mock Write-PraConsoleNotice { }
+            try { Connect-PraCloudSession $global:PraGate.G331Context $true $false } catch { $null = $_ }
+        }
+        @($global:PraGate.G331Calls).Count | Should -Be 0
+        Test-Path -LiteralPath (Join-Path $global:PraGate.G331Context.GraphOptionFolder 'pra-graphoption-restore.json') | Should -BeFalse
+    }
+    It 'Microsoft Graph interactive sign-in: no notice outside the window child, the option follows Exo.DisableWAM wherever the run is, and a certificate sign-in is never changed (<Case>)' -ForEach @(
+        @{ Case = 'not the window child'; Own = $null; AppId = ''; Calls = @('Set-MgGraphOption', 'Connect-MgGraph', 'Set-MgGraphOption') }
+        @{ Case = 'another value of the variable'; Own = 'true'; AppId = ''; Calls = @('Set-MgGraphOption', 'Connect-MgGraph', 'Set-MgGraphOption') }
+        @{ Case = 'certificate sign-in in the window child, option on'; Own = '1'; AppId = '30000000-0000-0000-0000-0000000000aa'; Calls = @('Connect-MgGraph') }) {
+        $global:PraGate.G331Context.Config.Exo.DisableWAM = $true
+        if ($AppId) { $global:PraGate.G331Context.Config.Cloud.AppId = $AppId; $global:PraGate.G331Context.Config.Cloud.CertificateThumbprint = 'ABCDEF0123456789ABCDEF0123456789ABCDEF01' }
+        $global:PraGate.G331Case = @{ AppId = $AppId }
+        $env:PRA_OWN_CONSOLE = $Own
+        try {
+            InModuleScope PRA.Cloud {
+                Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
+                Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name); Version = '2.41.1'; MinimumVersion = '' } }
+                Mock Import-PraVerifiedModule { }
+                Mock Get-MgContext { if ($global:PraGate.G331Calls.Contains('Connect-MgGraph')) { [pscustomobject]@{ TenantId = '20000000-0000-0000-0000-000000000002'; ContextScope = 'Process'; ClientId = $(if ($global:PraGate.G331Case.AppId) { $global:PraGate.G331Case.AppId } else { 'client' }); Account = 'admin@gate.invalid'; AuthType = 'Delegated' } } }
+                Mock Get-MgGraphOption { [pscustomobject]@{ DisableWAMForMSGraph = $false; DisableLoginByWAM = $false } }
+                Mock Set-MgGraphOption { $global:PraGate.G331Calls.Add('Set-MgGraphOption') }
+                Mock Connect-MgGraph { $global:PraGate.G331Calls.Add('Connect-MgGraph') }
+                Mock Write-PraConsoleNotice { $global:PraGate.G331Calls.Add('Notice') }
+                Connect-PraCloudSession $global:PraGate.G331Context $true $false
+            }
+        } finally { $env:PRA_OWN_CONSOLE = $global:PraGate.G331Own }
+        @($global:PraGate.G331Calls) | Should -BeExactly @($Calls)
+    }
+    It 'Exchange Online interactive sign-in in this process: -DisableWAM follows Exo.DisableWAM and nothing else, and the notice says where it waits (<Case>)' -ForEach @(
+        @{ Case = 'opt-in'; DisableWam = $true; Own = '1'; Notices = 1 }
+        @{ Case = 'default'; DisableWam = $false; Own = '1'; Notices = 1 }
+        @{ Case = 'default outside the window child'; DisableWam = $false; Own = $null; Notices = 0 }) {
+        $global:PraGate.G331Context.Config.Exo.DisableWAM = $DisableWam
+        $env:PRA_OWN_CONSOLE = $Own
+        $global:PraGate.G331Worker = InModuleScope PRA.Cloud { $script:PraExoWorker }
+        try {
+            InModuleScope PRA.Cloud {
+                $script:PraExoWorker = { @{ Binding = @{ TenantId = '20000000-0000-0000-0000-000000000002' } } }
+                Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
+                Mock Get-PraExoVerifiedModule { [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' } }
+                Mock Import-PraVerifiedModule { }
+                Mock Get-ConnectionInformation { @() }
+                Mock Connect-ExchangeOnline { $global:PraGate.G331Calls.Add('Connect-ExchangeOnline DisableWAM=' + [bool]$DisableWAM) }
+                Mock Write-PraConsoleNotice { $global:PraGate.G331Notices.Add($Text) }
+                Connect-PraCloudSession $global:PraGate.G331Context $false $true
+            }
+        } finally {
+            $env:PRA_OWN_CONSOLE = $global:PraGate.G331Own
+            InModuleScope PRA.Cloud { $script:PraExoWorker = $global:PraGate.G331Worker }
+        }
+        @($global:PraGate.G331Calls) | Should -BeExactly @('Connect-ExchangeOnline DisableWAM=' + $DisableWam)
+        $global:PraGate.G331Notices.Count | Should -Be $Notices
+        if ($Notices) { $global:PraGate.G331Notices[0] | Should -Match '^Exchange Online sign-in: ' }
+    }
+    It 'refuses an Exo.DisableWAM that is not a boolean before the Graph sign-in' {
+        $global:PraGate.G331Context.Config.Exo.DisableWAM = 'yes'
+        $failure = InModuleScope PRA.Cloud {
+            Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
+            Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name); Version = '2.41.1'; MinimumVersion = '' } }
+            Mock Import-PraVerifiedModule { }
+            Mock Get-MgContext { $null }
+            Mock Connect-MgGraph { $global:PraGate.G331Calls.Add('Connect-MgGraph') }
+            try { Connect-PraCloudSession $global:PraGate.G331Context $true $false; '' } catch { $_.Exception.Message }
+        }
+        $failure | Should -BeExactly 'Exo.DisableWAM must be $true or $false.'
+        $global:PraGate.G331Calls.Count | Should -Be 0
+    }
+}
+
+Describe 'Release 3.3.1 - the Microsoft Graph and Exchange Online modules are imported by the full path of a copy whose files the tool has checked, in this process and in the child (production Cloud module, mocked boundaries, synthetic and real module folders)' -Tag 'Release331' {
+    BeforeAll {
+        $global:PraGate.G331bPath = Join-Path $global:PraGate.Root 'PraGateG331bNetwork.psm1'
+        $networkSource = @'
+if ($env:PRA_GATE_NONET -cne 'SYNTHETIC-NO-NETWORK') { throw 'Synthetic interlock absent.' }
+function Get-MgContext { [CmdletBinding()]param() $null }
+function Connect-MgGraph { [CmdletBinding()]param($TenantId, $ContextScope, [switch]$NoWelcome, $Scopes, $ClientId, $CertificateThumbprint) throw 'SYNTHETIC BLOCK: Graph sign-in' }
+function Set-MgGraphOption { [CmdletBinding()]param([bool]$DisableLoginByWAM) throw 'SYNTHETIC BLOCK: Graph option' }
+function Get-MgGraphOption { [CmdletBinding()]param() throw 'SYNTHETIC BLOCK: Graph option' }
+function Get-MgUser { [CmdletBinding()]param($UserId, $Filter, $Property) throw 'SYNTHETIC BLOCK: Graph user' }
+function Connect-ExchangeOnline { [CmdletBinding()]param($UserPrincipalName, $AppId, $CertificateThumbprint, $Organization, [switch]$ShowBanner, [switch]$DisableWAM) throw 'SYNTHETIC BLOCK: Exchange Online sign-in' }
+function Disconnect-ExchangeOnline { [CmdletBinding(SupportsShouldProcess)]param($ConnectionId) }
+function Get-ConnectionInformation { [CmdletBinding()]param() @() }
+Export-ModuleMember -Function Get-MgContext, Connect-MgGraph, Set-MgGraphOption, Get-MgGraphOption, Get-MgUser, Connect-ExchangeOnline, Disconnect-ExchangeOnline, Get-ConnectionInformation
+'@
+        [IO.File]::WriteAllText($global:PraGate.G331bPath, $networkSource, (New-Object Text.UTF8Encoding($true)))
+        Get-Module PRA.Cloud, PraGateG331bNetwork -All | Remove-Module -Force -ErrorAction SilentlyContinue
+        Import-Module $global:PraGate.G331bPath -Global -Force
+        Import-PraGateGraphProxy -Map @{ 'Microsoft.Graph.Authentication' = @('Get-MgContext', 'Connect-MgGraph', 'Set-MgGraphOption', 'Get-MgGraphOption'); 'Microsoft.Graph.Users' = @('Get-MgUser') }
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Cloud.psm1') -Force -Global
+        $global:PraGate.G331bTree = Join-Path $global:PraGate.Root ('g331b-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $null = New-Item -ItemType Directory -Path $global:PraGate.G331bTree -Force
+        $global:PraGate.G331bOwn = $env:PRA_OWN_CONSOLE
+        $global:PraGate.G331bModulePath = $env:PSModulePath
+    }
+    BeforeEach {
+        $global:PraGate.G331bRuntime = New-GateRuntime -Name 'modules-331'
+        $context = New-GateContext $global:PraGate.G331bRuntime -Mode Preview -Action Check
+        $context.Config.Cloud = @{ CheckMailbox = $true; CheckLicense = $false; MailboxCheckVia = 'Exo'; RequiredSkuPartNumber = ''; IdentityCheck = 'Off'; TenantId = '20000000-0000-0000-0000-000000000002'; AppId = ''; CertificateThumbprint = '' }
+        $context.Config.Exo = @{ MinModuleVersion = '3.10.1'; UseSubprocess = $false; DisableWAM = $false }
+        $context.LogFile = Join-Path $global:PraGate.G331bRuntime.Root ('logs\modules-331-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.log')
+        $global:PraGate.G331bContext = $context
+        $global:PraGate.G331bCalls = New-Object 'Collections.Generic.List[string]'
+        $env:PRA_OWN_CONSOLE = $null
+    }
+    AfterEach { $env:PSModulePath = $global:PraGate.G331bModulePath }
+    AfterAll {
+        $env:PRA_OWN_CONSOLE = $global:PraGate.G331bOwn; $env:PSModulePath = $global:PraGate.G331bModulePath
+        Remove-Module PRA.Cloud, PraGateG331bNetwork, PraGateShadowCheck -Force -ErrorAction SilentlyContinue
+        foreach ($key in 'G331bPath', 'G331bTree', 'G331bOwn', 'G331bModulePath', 'G331bRuntime', 'G331bContext', 'G331bCalls', 'G331bCandidates', 'G331bFacts') { $global:PraGate.Remove($key) }
+    }
+    It 'picks Graph by its exact version, Exchange Online by the highest version at the minimum or later, and for the same version the first copy of the module path, and checks that copy: <Case>' -ForEach @(
+        @{ Case = 'Graph, exact version although a higher one is installed'; Name = 'Microsoft.Graph.Users'; Required = '2.41.1'; Minimum = $null; Copies = @('C:\A\2.42.0', 'C:\B\2.41.1', 'C:\C\2.41.1'); Expected = 'C:\B\2.41.1' }
+        @{ Case = 'Exchange Online, the highest of three'; Name = 'ExchangeOnlineManagement'; Required = $null; Minimum = '3.10.1'; Copies = @('C:\A\3.9.0', 'C:\B\3.11.0', 'C:\C\3.10.1'); Expected = 'C:\B\3.11.0' }
+        @{ Case = 'Exchange Online, two copies of the same version: the first one'; Name = 'ExchangeOnlineManagement'; Required = $null; Minimum = '3.10.1'; Copies = @('C:\Shadow\3.10.1', 'C:\Real\3.10.1'); Expected = 'C:\Shadow\3.10.1' }) {
+        $global:PraGate.G331bCandidates = $Copies
+        $global:PraGate.G331bCase = @{ Name = $Name }
+        $global:PraGate.G331bExpected = $Expected
+        $result = InModuleScope PRA.Cloud -Parameters @{ Name = $Name; Required = $Required; Minimum = $Minimum } {
+            param($Name, $Required, $Minimum)
+            Mock Get-PraModuleCandidate { foreach ($copy in $global:PraGate.G331bCandidates) { [pscustomobject]@{ Name = $global:PraGate.G331bCase.Name; Version = [version](Split-Path $copy -Leaf); Path = (Join-Path $copy ($global:PraGate.G331bCase.Name + '.psd1')); ModuleBase = $copy } } }
+            Mock Test-PraModuleSignature { [pscustomobject]@{ Ok = $true; Checked = 10; Problems = @(); ProblemCount = 0 } }
+            $arguments = @{ Context = @{}; Name = $Name }
+            if ($Required) { $arguments.RequiredVersion = [version]$Required } else { $arguments.MinimumVersion = [version]$Minimum }
+            $picked = Get-PraVerifiedModule @arguments
+            $picked
+            Should -Invoke Test-PraModuleSignature -Times 1 -Exactly -ParameterFilter { $ModuleBase -ceq $global:PraGate.G331bExpected }
+        }
+        $global:PraGate.Remove('G331bExpected')
+        $result.ModuleBase | Should -BeExactly $Expected
+        $result.Name | Should -BeExactly $Name
+        $result.ManifestPath | Should -BeExactly (Join-Path $Expected ($Name + '.psd1'))
+    }
+    It 'checks a copy once per run, and each module of the run on its own' {
+        $global:PraGate.G331bCandidates = @('C:\A\2.41.1')
+        InModuleScope PRA.Cloud {
+            Mock Get-PraModuleCandidate { [pscustomobject]@{ Name = $Name; Version = [version]'2.41.1'; Path = ('C:\A\2.41.1\' + $Name + '.psd1'); ModuleBase = ('C:\A\2.41.1\' + $Name) } }
+            Mock Test-PraModuleSignature { [pscustomobject]@{ Ok = $true; Checked = 10; Problems = @(); ProblemCount = 0 } }
+            $context = @{}
+            foreach ($round in 1..3) { foreach ($name in 'Microsoft.Graph.Authentication', 'Microsoft.Graph.Users') { $null = Get-PraVerifiedModule -Context $context -Name $name -RequiredVersion ([version]'2.41.1') } }
+            Should -Invoke Test-PraModuleSignature -Times 2 -Exactly
+        }
+    }
+    It 'refuses a copy that is not validly signed before anything is imported or sent, names its folder, and gives the Next steps (<Name>)' -ForEach @(
+        @{ Name = 'Microsoft.Graph.Users'; Version = '2.41.1'; Required = '2.41.1'; Minimum = $null; Install = 'Install-Module Microsoft.Graph.Users -RequiredVersion 2.41.1 -Force -Scope AllUsers' }
+        @{ Name = 'Microsoft.Graph.Authentication'; Version = '2.41.1'; Required = '2.41.1'; Minimum = $null; Install = 'Install-Module Microsoft.Graph.Authentication -RequiredVersion 2.41.1 -Force -Scope AllUsers' }
+        @{ Name = 'ExchangeOnlineManagement'; Version = '99.0.0'; Required = $null; Minimum = '3.10.1'; Install = 'Install-Module ExchangeOnlineManagement -MinimumVersion 3.10.1 -Force -Scope AllUsers' }) {
+        $global:PraGate.G331bCase = @{ Name = $Name; Version = $Version }
+        $outcome = InModuleScope PRA.Cloud -Parameters @{ Name = $Name; Required = $Required; Minimum = $Minimum } {
+            param($Name, $Required, $Minimum)
+            Mock Get-PraModuleCandidate { [pscustomobject]@{ Name = $global:PraGate.G331bCase.Name; Version = [version]$global:PraGate.G331bCase.Version; Path = ('C:\Users\someone\Documents\PowerShell\Modules\' + $global:PraGate.G331bCase.Name + '\' + $global:PraGate.G331bCase.Version + '\' + $global:PraGate.G331bCase.Name + '.psd1'); ModuleBase = ('C:\Users\someone\Documents\PowerShell\Modules\' + $global:PraGate.G331bCase.Name + '\' + $global:PraGate.G331bCase.Version) } }
+            Mock Test-PraModuleSignature { [pscustomobject]@{ Ok = $false; Checked = 12; Problems = @('Shadow.psm1: NotSigned', 'netCore\Shadow.dll: HashMismatch'); ProblemCount = 2 } }
+            Mock Import-Module { $global:PraGate.G331bCalls.Add('Import-Module') }
+            $context = @{}
+            $arguments = @{ Context = $context; Name = $Name }
+            if ($Required) { $arguments.RequiredVersion = [version]$Required } else { $arguments.MinimumVersion = [version]'3.10.1' }
+            $message = try { Get-PraVerifiedModule @arguments; '' } catch { $_.Exception.Message }
+            [pscustomobject]@{ Message = $message; Context = $context }
+        }
+        $outcome.Message | Should -BeLike ($Name + ' ' + $Version + ' (C:\Users\someone\Documents\PowerShell\Modules\' + $Name + '\' + $Version + ') is not validly signed by Microsoft: 2 problem(s) in 12 file(s), first: Shadow.psm1: NotSigned; netCore\Shadow.dll: HashMismatch. The tool imports only a module whose files it has checked itself, so that a copy of the same name and version placed earlier in the module path cannot run in it. The module was not imported and no sign-in or call was made with it.')
+        $outcome.Context.NextOnFailure | Should -BeTrue
+        @($outcome.Context.NextSteps).Count | Should -Be 2
+        $outcome.Context.NextSteps[0] | Should -BeLike ('Install the module again from the PowerShell Gallery and do not edit its files: ' + $Install + ', in a window opened as administrator. If the folder named in the error is a copy that you did not install*delete it*$env:PSModulePath*Then run the same command again.')
+        $outcome.Context.NextSteps[1] | Should -BeExactly 'If a file of Microsoft is reported as not valid only because this computer does not trust the Microsoft root certificates, fix that first: the tool cannot judge a module that Windows does not trust.'
+        $global:PraGate.G331bCalls.Count | Should -Be 0 -Because 'nothing is imported from a copy that was refused'
+    }
+    It 'says that the module is missing, with the install command, when no copy has the version' {
+        $context = @{}
+        $message = InModuleScope PRA.Cloud -Parameters @{ Context = $context } {
+            param($Context)
+            Mock Get-PraModuleCandidate { [pscustomobject]@{ Name = 'Microsoft.Graph.Users'; Version = [version]'2.40.0'; Path = 'C:\A\2.40.0\Microsoft.Graph.Users.psd1'; ModuleBase = 'C:\A\2.40.0' } }
+            try { Get-PraVerifiedModule -Context $Context -Name 'Microsoft.Graph.Users' -RequiredVersion ([version]'2.41.1'); '' } catch { $_.Exception.Message }
+        }
+        $message | Should -BeExactly 'Microsoft.Graph.Users 2.41.1 is not installed, and the tool checks the signature of a module before it imports it. No sign-in or call was made with it.'
+        $context.NextSteps[0] | Should -BeLike 'Install Microsoft.Graph.Users 2.41.1 from the PowerShell Gallery (the tool never installs modules): Install-Module Microsoft.Graph.Users -RequiredVersion 2.41.1 -Force -Scope AllUsers, in a window opened as administrator, then run the same command again.'
+    }
+    It 'checks the files of a module folder the same way for Microsoft Graph: the copies for Windows PowerShell (Dependencies\Desktop) are not loaded, and the loader that Microsoft publishes unsigned is accepted only as the managed assembly of that name, in its place (<Name>)' -ForEach @(
+        @{ Name = 'a desktop copy that is not trusted'; Facts = @{ 'Dependencies\Desktop\System.Security.Cryptography.ProtectedData.dll' = @('Valid', 'Microsoft Corporation', 'CDD4EEAE6000AC7F40C3802C171E30148030C072') }; Loader = 'assembly'; Ok = $true; Problem = ''; Accept = 'own' }
+        @{ Name = 'a core copy of that dll with the same untrusted root'; Facts = @{ 'Dependencies\Core\System.Security.Cryptography.ProtectedData.dll' = @('Valid', 'Microsoft Corporation', 'CDD4EEAE6000AC7F40C3802C171E30148030C072') }; Loader = 'assembly'; Ok = $false; Problem = 'Dependencies\Core\System.Security.Cryptography.ProtectedData.dll: signed by a publisher that is not Microsoft' }
+        @{ Name = 'a folder named Desktop that is not under Dependencies'; Facts = @{ 'Desktop\Other.dll' = @('NotSigned', '', '') }; Loader = 'assembly'; Ok = $false; Problem = 'Desktop\Other.dll: NotSigned' }
+        @{ Name = 'a fresh unsigned assembly named like the loader: its SHA-256 is not pinned, so it is refused'; Facts = @{}; Loader = 'assembly'; Ok = $false; Problem = 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll: NotSigned'; Unknown = $true }
+        @{ Name = 'the same file, its SHA-256 accepted by the operator (written in lower case)'; Facts = @{}; Loader = 'assembly'; Ok = $true; Problem = ''; Accept = 'own' }
+        @{ Name = 'the same file, the SHA-256 of another file accepted'; Facts = @{}; Loader = 'assembly'; Ok = $false; Problem = 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll: NotSigned'; Accept = 'other'; Unknown = $true }
+        @{ Name = 'the unsigned loader that is not a managed assembly'; Facts = @{}; Loader = 'text'; Ok = $false; Problem = 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll: NotSigned' }
+        @{ Name = 'the unsigned loader, a managed assembly of another name'; Facts = @{}; Loader = 'other'; Ok = $false; Problem = 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll: NotSigned' }
+        @{ Name = 'the loader with a signature that no longer matches'; Facts = @{ 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll' = @('HashMismatch', 'Microsoft Corporation', '8F43288AD272F3103B6FB1428485EA3014C0BCFE') }; Loader = 'assembly'; Ok = $false; Problem = 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll: HashMismatch' }
+        @{ Name = 'an unsigned dll that is not the loader'; Facts = @{ 'Dependencies\Core\Another.Loader.dll' = @('NotSigned', '', '') }; Loader = 'assembly'; Ok = $false; Problem = 'Dependencies\Core\Another.Loader.dll: NotSigned' }
+        @{ Name = 'the loader in another place'; Facts = @{ 'Microsoft.Graph.Authentication.Loader.dll' = @('NotSigned', '', '') }; Loader = 'assembly'; Ok = $false; Problem = 'Microsoft.Graph.Authentication.Loader.dll: NotSigned' }) {
+        $base = Join-Path $global:PraGate.G331bTree ('graph-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        foreach ($relative in 'Microsoft.Graph.Authentication.psd1', 'Microsoft.Graph.Authentication.psm1', 'Dependencies\Core\Azure.Core.dll', 'Dependencies\Desktop\System.Security.Cryptography.ProtectedData.dll', 'Dependencies\Core\System.Security.Cryptography.ProtectedData.dll', 'Desktop\Other.dll', 'Dependencies\Core\Another.Loader.dll', 'Microsoft.Graph.Authentication.Loader.dll') {
+            $path = Join-Path $base $relative
+            $null = New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force
+            [IO.File]::WriteAllText($path, 'x')
+        }
+        $loaderPath = Join-Path $base 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll'
+        if ($Loader -ceq 'text') { [IO.File]::WriteAllText($loaderPath, 'not an assembly') }
+        else {
+            $assemblyName = if ($Loader -ceq 'assembly') { 'Microsoft.Graph.Authentication.Loader' } else { 'Another.Assembly' }
+            [IO.File]::Delete($loaderPath)
+            $builder = [System.Reflection.Emit.PersistedAssemblyBuilder]::new([Reflection.AssemblyName]::new($assemblyName), [object].Assembly)
+            $null = $builder.DefineDynamicModule($assemblyName)
+            $builder.Save($loaderPath)
+        }
+        $global:PraGate.G331bFacts = $Facts
+        $global:PraGate.G331bBase = $base
+        $global:PraGate.G331bAccept = $(if ($null -ne (Get-Variable -Name Accept -ErrorAction SilentlyContinue)) { $Accept } else { '' })
+        $result = InModuleScope PRA.Cloud {
+            Mock Get-PraFileSignatureFact {
+                $relative = $Path.Substring($global:PraGate.G331bBase.Length).TrimStart('\')
+                $fact = $global:PraGate.G331bFacts[$relative]
+                if ($null -eq $fact) { $fact = if ($relative -ceq 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll') { @('NotSigned', '', '') } else { @('Valid', 'Microsoft Corporation', '8F43288AD272F3103B6FB1428485EA3014C0BCFE') } }
+                [pscustomobject]@{ Status = $fact[0]; Signer = $fact[1]; Root = $fact[2] }
+            }
+            $accepted = @(switch ($global:PraGate.G331bAccept) { 'own' { (Get-FileHash -LiteralPath (Join-Path $global:PraGate.G331bBase 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll')).Hash.ToLowerInvariant() } 'other' { ('ab' * 32) } })
+            Test-PraModuleSignature -ModuleBase $global:PraGate.G331bBase -Module 'Microsoft.Graph.Authentication' -Version '2.41.1' -AcceptedHash $accepted
+        }
+        $result.Ok | Should -Be $Ok -Because (@($result.Problems) -join '; ')
+        if ($Problem) { @($result.Problems) | Should -Contain $Problem }
+        if ($null -ne (Get-Variable -Name Unknown -ErrorAction SilentlyContinue)) {
+            @($result.UnknownFiles).Count | Should -Be 1
+            @($result.UnknownFiles)[0].Relative | Should -BeExactly 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll'
+            @($result.UnknownFiles)[0].Sha256 | Should -BeExactly (Get-FileHash -LiteralPath (Join-Path $global:PraGate.G331bBase 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll')).Hash
+        }
+        $global:PraGate.Remove('G331bBase'); $global:PraGate.Remove('G331bAccept')
+    }
+    It 'pins the SHA-256 of the unsigned loader per version of Microsoft.Graph.Authentication, in one place, and knows no other pin' {
+        Get-PraPinnedModuleFileHash -Module 'Microsoft.Graph.Authentication' -Version '2.41.1' -Relative 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll' | Should -BeExactly '0A76238CDB6A063C6005ED3E0C608031ADE9D609DC6527D056E5540C4057888E'
+        Get-PraPinnedModuleFileHash -Module 'MICROSOFT.GRAPH.AUTHENTICATION' -Version '2.41.1' -Relative 'dependencies\core\microsoft.graph.authentication.loader.dll' | Should -BeExactly '0A76238CDB6A063C6005ED3E0C608031ADE9D609DC6527D056E5540C4057888E'
+        Get-PraPinnedModuleFileHash -Module 'Microsoft.Graph.Authentication' -Version '2.99.0' -Relative 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll' | Should -BeExactly ''
+        Get-PraPinnedModuleFileHash -Module 'Microsoft.Graph.Users' -Version '2.41.1' -Relative 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll' | Should -BeExactly ''
+        Get-PraPinnedModuleFileHash -Module 'Microsoft.Graph.Authentication' -Version '2.41.2' -Relative 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll' | Should -BeExactly 'FF5AD3B7E53047D15ECC85B6F78EC6E48B877EA453D537E57658CFD0B5EB9695'
+        Get-PraPinnedModuleFileHash -Module 'Microsoft.GRAPH.Authentication' -Version '2.41.2' -Relative 'DEPENDENCIES\core\Microsoft.Graph.Authentication.LOADER.dll' | Should -BeExactly 'FF5AD3B7E53047D15ECC85B6F78EC6E48B877EA453D537E57658CFD0B5EB9695'
+        Get-PraPinnedModuleFileHash -Module 'Microsoft.Graph.Users' -Version '2.41.2' -Relative 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll' | Should -BeExactly ''
+        @(InModuleScope PRA.Common { Get-PraPinnedModuleVersion -Module 'Microsoft.Graph.Authentication' }) | Should -BeExactly @('2.41.1', '2.41.2')
+    }
+    It 'accepts the real unsigned loader of the pinned version, and refuses the same file under a version that has no pin, with its SHA-256 in the answer (real Microsoft.Graph.Authentication 2.41.1 when it is installed)' {
+        $roots = @(@([string]$global:PraGate.OriginalModulePath -split [IO.Path]::PathSeparator) + @([string]$env:CI_MODULE_PATH) + @($env:PSModulePath -split [IO.Path]::PathSeparator) | Where-Object { $_ })
+        $source = @(foreach ($root in $roots) { Join-Path $root 'Microsoft.Graph.Authentication\2.41.1\Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll' }) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+        if (-not $source -or -not (Test-Path -LiteralPath $source) -or (Get-FileHash -LiteralPath $source).Hash -cne '0A76238CDB6A063C6005ED3E0C608031ADE9D609DC6527D056E5540C4057888E') {
+            if ($env:GITHUB_ACTIONS -eq 'true') { throw 'The pinned Microsoft.Graph.Authentication 2.41.1 is not installed, or its loader is not the pinned file. The CI installs it from the testModules list of .github\ci-pins.json; a gate test is never skipped.' }
+            Set-ItResult -Skipped -Because 'the pinned Microsoft.Graph.Authentication 2.41.1 is not installed on this computer'; return
+        }
+        $base = Join-Path $global:PraGate.G331bTree ('real-loader-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $null = New-Item -ItemType Directory -Path (Join-Path $base 'Dependencies\Core') -Force
+        Copy-Item -LiteralPath $source -Destination (Join-Path $base 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll')
+        $global:PraGate.G331bBase = $base
+        $answer = InModuleScope PRA.Cloud {
+            Mock Get-PraFileSignatureFact { [pscustomobject]@{ Status = 'NotSigned'; Signer = ''; Root = '' } }
+            [pscustomobject]@{
+                Pinned = (Test-PraModuleSignature -ModuleBase $global:PraGate.G331bBase -Module 'Microsoft.Graph.Authentication' -Version '2.41.1')
+                Other = (Test-PraModuleSignature -ModuleBase $global:PraGate.G331bBase -Module 'Microsoft.Graph.Authentication' -Version '2.99.0')
+            }
+        }
+        $global:PraGate.Remove('G331bBase')
+        $answer.Pinned.Ok | Should -BeTrue
+        $answer.Other.Ok | Should -BeFalse
+        @($answer.Other.UnknownFiles)[0].Sha256 | Should -BeExactly '0A76238CDB6A063C6005ED3E0C608031ADE9D609DC6527D056E5540C4057888E'
+    }
+    It 'picks the highest Graph version whose unsigned loader the tool can use, says the versions it skipped, and refuses only when none is usable: <Case>' -ForEach @(
+        @{ Case = 'a newer unknown version and an older pinned one: the pinned one'; Versions = @('2.42.0:unknown', '2.41.1:pinned'); Accept = ''; Ok = $true; Picked = '2.41.1'; Skipped = @('2.42.0'); Like = '' }
+        @{ Case = 'a newer pinned version and an older unknown one: the newer'; Versions = @('2.42.0:pinned', '2.41.1:unknown'); Accept = ''; Ok = $true; Picked = '2.42.0'; Skipped = @(); Like = '' }
+        @{ Case = 'a newer unknown version that the operator lists, written in lower case: the newer'; Versions = @('2.42.0:unknown', '2.41.1:pinned'); Accept = '2.42.0'; Ok = $true; Picked = '2.42.0'; Skipped = @(); Like = '' }
+        @{ Case = 'a newer version without the Users module is not coherent: the older'; Versions = @('2.42.0:nousers', '2.41.1:pinned'); Accept = ''; Ok = $true; Picked = '2.41.1'; Skipped = @(); Like = '' }
+        @{ Case = 'the pinned version with another file: refused, reinstall, never the list'; Versions = @('2.41.1:tampered'); Accept = ''; Ok = $false; Picked = ''; Skipped = @('2.41.1'); Like = '*of Microsoft.Graph.Authentication 2.41.1 in *differs from the one that Microsoft published for this version*delete the folder *installing the module again does not remove it*Reinstall the module from the PowerShell Gallery*Install-Module Microsoft.Graph.Authentication -RequiredVersion 2.41.1 -Force -Scope CurrentUser; Install-Module Microsoft.Graph.Users -RequiredVersion 2.41.1 -Force -Scope CurrentUser*' }
+        @{ Case = 'only versions that the tool does not know: refused, a pinned version or the list'; Versions = @('2.43.0:unknown', '2.42.0:unknown'); Accept = ''; Ok = $false; Picked = ''; Skipped = @('2.43.0', '2.42.0'); Like = '*of Microsoft.Graph.Authentication 2.43.0 in *is published unsigned and its SHA-256 is *, which this version of the tool does not know. Either install a version of the module that the tool pins (Microsoft.Graph.Authentication 2.41.1, 2.41.2): Install-Module Microsoft.Graph.Authentication -RequiredVersion 2.41.2 -Force -Scope CurrentUser; Install-Module Microsoft.Graph.Users -RequiredVersion 2.41.2 -Force -Scope CurrentUser, or, after you have checked that this file is the one Microsoft published, add its SHA-256 to Security.AcceptedModuleFileHashes*(1 other installed version(s) have the same problem: 2.42.0.)' }) {
+        $root = Join-Path $global:PraGate.G331bTree ('pick-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $available = New-Object 'Collections.Generic.List[object]'
+        $hashes = @{}
+        $pinnedHash = ''
+        foreach ($entry in $Versions) {
+            $ver, $kind = $entry -split ':'
+            $base = Join-Path $root $ver
+            $null = New-Item -ItemType Directory -Path (Join-Path $base 'Dependencies\Core') -Force
+            $content = switch ($kind) { 'pinned' { 'the loader that Microsoft published' } 'tampered' { 'another file' } default { 'a loader of ' + $ver } }
+            [IO.File]::WriteAllText((Join-Path $base 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll'), $content)
+            $hashes[$ver] = (Get-FileHash -LiteralPath (Join-Path $base 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll')).Hash
+            if ($kind -in 'pinned', 'tampered') { $pinnedHash = (Get-FileHash -InputStream ([IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes('the loader that Microsoft published')))).Hash }
+            $available.Add([pscustomobject]@{ Name = 'MICROSOFT.GRAPH.AUTHENTICATION'; Version = [version]$ver; ModuleBase = $base })
+            if ($kind -ne 'nousers') { $available.Add([pscustomobject]@{ Name = 'microsoft.graph.users'; Version = [version]$ver; ModuleBase = $base }) }
+        }
+        $pins = @{}
+        foreach ($entry in $Versions) { $ver, $kind = $entry -split ':'; if ($kind -in 'pinned', 'tampered') { $pins[$ver] = $pinnedHash } }
+        $accepted = if ($Accept) { @($hashes[$Accept].ToLowerInvariant()) } else { @() }
+        $report = InModuleScope PRA.Common -Parameters @{ Available = $available.ToArray(); Pins = $pins; Accepted = $accepted } {
+            param($Available, $Pins, $Accepted)
+            $saved = $script:PraPinnedModuleFileHash
+            $script:PraPinnedModuleFileHash = $saved.Clone()
+            foreach ($version in $Pins.Keys) { $script:PraPinnedModuleFileHash['microsoft.graph.authentication|' + $version + '|dependencies\core\microsoft.graph.authentication.loader.dll'] = $Pins[$version] }
+            try { Get-PraCloudModuleReport -MinGraph '2.41.1' -MinExo '3.10.1' -Available $Available -Loaded @() -AcceptedHash $Accepted }
+            finally { $script:PraPinnedModuleFileHash = $saved }
+        }
+        $report.Graph.Ok | Should -Be $Ok
+        $report.Graph.Version | Should -BeExactly $Picked
+        @($report.Graph.Skipped | ForEach-Object { $_.Version }) | Should -BeExactly @($Skipped)
+        if ($Like) { $report.Graph.Message | Should -BeLike $Like }
+        if ($Like -like '*differs*') {
+            $report.Graph.Message | Should -BeLike ('*in ' + (Join-Path $root '2.41.1') + ' differs*delete the folder ' + (Join-Path $root '2.41.1') + ':*') $report.Graph.Message | Should -Not -Match 'AcceptedModuleFileHashes|add its SHA-256' }
+    }
+    It 'says a skipped version whose loader differs from a pin for that very version is a Warning that names the folder, once, and an unknown or unreadable one a Detail line (<Case>)' -ForEach @(
+        @{ Case = 'pinned and different'; Pinned = 'EF' * 32; Sha = 'AB' * 32; Reason = ''; Level = 'Warning'; Like = 'Microsoft Graph 2.42.0 found in C:\Mods\GRAPH\2.42.0 is not used: its file Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll is not the one that Microsoft published for this version*delete the folder C:\Mods\GRAPH\2.42.0. Microsoft Graph 2.41.1 is used instead.' }
+        @{ Case = 'not pinned'; Pinned = ''; Sha = 'AB' * 32; Reason = ''; Level = 'Detail'; Like = 'Microsoft Graph 2.42.0 is installed but not used: the file Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll of Microsoft.Graph.Authentication 2.42.0 is not known to this version of the tool*' }
+        @{ Case = 'unreadable'; Pinned = 'EF' * 32; Sha = ''; Reason = 'its file x could not be read (SYNTHETIC), so the tool cannot check it'; Level = 'Detail'; Like = 'Microsoft Graph 2.42.0 found in C:\Mods\GRAPH\2.42.0 is not used: its file x could not be read (SYNTHETIC), so the tool cannot check it. Microsoft Graph 2.41.1 is used instead.' }) {
+        $context = @{ Config = @{}; LogFile = (Join-Path $global:PraGate.G331bTree ('notice-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.log')); Warnings = 0; Issues = (New-Object 'Collections.Generic.List[object]') }
+        $skipped = [pscustomobject]@{ Version = '2.42.0'; Relative = 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll'; Sha256 = $Sha; Pinned = $Pinned; ModuleBase = 'C:\Mods\GRAPH\2.42.0'; Reason = $Reason }
+        $again = [pscustomobject]@{ Version = '2.42.0'; Relative = $skipped.Relative; Sha256 = $Sha; Pinned = $Pinned; ModuleBase = 'c:\mods\graph\2.42.0'; Reason = $Reason }
+        $lower = [pscustomobject]@{ Version = '2.40.0'; Relative = $skipped.Relative; Sha256 = $Sha; Pinned = $Pinned; ModuleBase = 'C:\Mods\GRAPH\2.40.0'; Reason = $Reason }
+        Write-PraGraphSkippedNotice -Context $context -Skipped @($skipped, $lower) -UsedVersion '2.41.1' 6>$null
+        Write-PraGraphSkippedNotice -Context $context -Skipped @($again) -UsedVersion '2.41.1' 6>$null
+        $log = [IO.File]::ReadAllText($context.LogFile)
+        $line = @($log -split "`r?`n" | Where-Object { $_ -like ('*[' + $(if ($Level -eq 'Warning') { 'WARN' } else { 'DETAIL' }) + ']*Microsoft Graph 2.4*') })
+        $line.Count | Should -Be 1 -Because 'once per version and folder (the folder in another letter case is the same folder), and never for a version below the one that is used'
+        $line[0] | Should -BeLike ('*' + $Like)
+        $context.Warnings | Should -Be $(if ($Level -eq 'Warning') { 1 } else { 0 })
+        if ($Level -eq 'Warning') { @($context.WarningList | Where-Object { $_.Message -like '*delete the folder C:\Mods\GRAPH\2.42.0*' }).Count | Should -Be 1 -Because 'the report lists it' }
+    }
+    It 'treats a loader that cannot be read as not usable, so that an older usable version is chosen, and says why (the file is held open by another process)' {
+        $root = Join-Path $global:PraGate.G331bTree ('locked-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $available = New-Object 'Collections.Generic.List[object]'
+        foreach ($ver in '2.42.0', '2.41.1') {
+            $base = Join-Path $root $ver
+            $null = New-Item -ItemType Directory -Path (Join-Path $base 'Dependencies\Core') -Force
+            [IO.File]::WriteAllText((Join-Path $base 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll'), $(if ($ver -eq '2.41.1') { 'the loader that Microsoft published' } else { 'newer' }))
+            $available.Add([pscustomobject]@{ Name = 'Microsoft.Graph.Authentication'; Version = [version]$ver; ModuleBase = $base })
+            $available.Add([pscustomobject]@{ Name = 'Microsoft.Graph.Users'; Version = [version]$ver; ModuleBase = $base })
+        }
+        $pinned = (Get-FileHash -LiteralPath (Join-Path $root '2.41.1\Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll')).Hash
+        $held = [IO.File]::Open((Join-Path $root '2.42.0\Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll'), 'Open', 'Read', 'None')
+        try {
+            $finding = InModuleScope PRA.Common -Parameters @{ Base = (Join-Path $root '2.42.0') } { param($Base) Get-PraGraphLoaderFinding -ModuleBase $Base -Version '2.42.0' }
+            $report = InModuleScope PRA.Common -Parameters @{ Available = $available.ToArray(); Pinned = $pinned } {
+                param($Available, $Pinned)
+                $saved = $script:PraPinnedModuleFileHash
+                $script:PraPinnedModuleFileHash = $saved.Clone()
+                $script:PraPinnedModuleFileHash['microsoft.graph.authentication|2.41.1|dependencies\core\microsoft.graph.authentication.loader.dll'] = $Pinned
+                try { Get-PraCloudModuleReport -MinGraph '2.41.1' -MinExo '3.10.1' -Available $Available -Loaded @() } finally { $script:PraPinnedModuleFileHash = $saved }
+            }
+        } finally { $held.Dispose() }
+        $finding.Usable | Should -BeFalse
+        $finding.Reason | Should -BeLike 'its file Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll could not be read (*), so the tool cannot check it'
+        $report.Graph.Ok | Should -BeTrue
+        $report.Graph.Version | Should -BeExactly '2.41.1'
+        @($report.Graph.Skipped)[0].Version | Should -BeExactly '2.42.0'
+        @($report.Graph.Skipped)[0].Reason | Should -BeLike '*could not be read*'
+    }
+    It 'sorts the pinned versions as versions, and leaves out what it cannot say when nothing is pinned: no empty -RequiredVersion' {
+        $answer = InModuleScope PRA.Common {
+            $saved = $script:PraPinnedModuleFileHash
+            try {
+                $script:PraPinnedModuleFileHash = @{}
+                foreach ($version in '2.41.1', '2.9.0', '2.10.0') { $script:PraPinnedModuleFileHash['microsoft.graph.authentication|' + $version + '|dependencies\core\microsoft.graph.authentication.loader.dll'] = ('AB' * 32) }
+                $sorted = @(Get-PraPinnedModuleVersion -Module 'MICROSOFT.GRAPH.AUTHENTICATION')
+                $withPins = Get-PraUnsignedFileAdvice -Module 'Microsoft.Graph.Authentication' -Version '3.0.0' -Relative 'x.dll' -Sha256 ('CD' * 32)
+                $script:PraPinnedModuleFileHash = @{}
+                $none = @(Get-PraPinnedModuleVersion -Module 'Microsoft.Graph.Authentication')
+                $withoutPins = Get-PraUnsignedFileAdvice -Module 'Microsoft.Graph.Authentication' -Version '3.0.0' -Relative 'x.dll' -Sha256 ('CD' * 32)
+                [pscustomobject]@{ Sorted = $sorted; WithPins = $withPins; None = $none; WithoutPins = $withoutPins }
+            }
+            finally { $script:PraPinnedModuleFileHash = $saved }
+        }
+        $answer.Sorted | Should -BeExactly @('2.9.0', '2.10.0', '2.41.1')
+        $answer.WithPins | Should -BeLike '*(Microsoft.Graph.Authentication 2.9.0, 2.10.0, 2.41.1): Install-Module Microsoft.Graph.Authentication -RequiredVersion 2.41.1 -Force*'
+        $answer.None.Count | Should -Be 0
+        $answer.WithoutPins | Should -Not -Match 'RequiredVersion|Either install'
+        $answer.WithoutPins | Should -BeLike '*After you have checked that this file is the one Microsoft published, add its SHA-256 to Security.AcceptedModuleFileHashes*'
+    }
+    It 'says in the log which installed Graph version was skipped and why, once, and uses the version that is usable' {
+        $global:PraGate.G331bContext.LogFile = Join-Path $global:PraGate.G331bTree ('skipped-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.log')
+        InModuleScope PRA.Cloud {
+            Mock Get-PraCloudModuleReport { [pscustomobject]@{ Ok = $true; Messages = @(); Exo = [pscustomobject]@{ Ok = $true; Version = '3.10.1'; Message = '' }; Graph = [pscustomobject]@{ Ok = $true; Version = '2.41.1'; Message = ''; Skipped = @([pscustomobject]@{ Version = '2.42.0'; Relative = 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll'; Sha256 = 'AB' * 32; Pinned = '' }, [pscustomobject]@{ Version = '2.40.0'; Relative = 'x'; Sha256 = 'CD' * 32; Pinned = 'EF' * 32 }) } } }
+            Mock Get-PraVerifiedModule { [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name); Version = '2.41.1'; MinimumVersion = '' } }
+            Mock Import-PraVerifiedModule { }
+            Mock Get-MgContext { $null }
+            Mock Get-MgGraphOption { [pscustomobject]@{ DisableLoginByWAM = $false } }
+            Mock Set-MgGraphOption { }
+            Mock Connect-MgGraph { throw 'SYNTHETIC: stop here' }
+            try { Connect-PraCloudSession $global:PraGate.G331bContext $true $false } catch { $null = $_ }
+        }
+        $log = [IO.File]::ReadAllText($global:PraGate.G331bContext.LogFile)
+        ([regex]::Matches($log, 'Microsoft Graph 2\.42\.0 is installed but not used: the file Dependencies\\Core\\Microsoft\.Graph\.Authentication\.Loader\.dll of Microsoft\.Graph\.Authentication 2\.42\.0 is not known to this version of the tool \(SHA-256 ' + ('AB' * 32) + '\); Microsoft Graph 2\.41\.1 is used instead\.')).Count | Should -Be 1
+        $log | Should -Not -Match 'Microsoft Graph 2\.40\.0 is installed but not used' -Because 'only a version above the one that is used would have been picked'
+    }
+
+    It 'refuses an unknown unsigned file before any cloud call with the file, its SHA-256 and both ways out in the Next steps, and accepts it once the operator lists its SHA-256 in Security.AcceptedModuleFileHashes' {
+        $base = Join-Path $global:PraGate.G331bTree ('graph-next-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $null = New-Item -ItemType Directory -Path (Join-Path $base 'Dependencies\Core') -Force
+        [IO.File]::WriteAllText((Join-Path $base 'Microsoft.Graph.Authentication.psd1'), 'x')
+        [IO.File]::WriteAllText((Join-Path $base 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll'), 'a newer loader')
+        $hash = (Get-FileHash -LiteralPath (Join-Path $base 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll')).Hash
+        $global:PraGate.G331bHash = $hash
+        $global:PraGate.G331bBase = $base
+        $outcome = InModuleScope PRA.Cloud {
+            Mock Get-PraModuleCandidate { [pscustomobject]@{ Name = 'Microsoft.Graph.Authentication'; Version = [version]'2.50.0'; Path = (Join-Path $global:PraGate.G331bBase 'Microsoft.Graph.Authentication.psd1'); ModuleBase = $global:PraGate.G331bBase } }
+            Mock Get-PraFileSignatureFact { if ($Path -like '*Loader.dll') { [pscustomobject]@{ Status = 'NotSigned'; Signer = ''; Root = '' } } else { [pscustomobject]@{ Status = 'Valid'; Signer = 'Microsoft Corporation'; Root = '8F43288AD272F3103B6FB1428485EA3014C0BCFE' } } }
+            $refused = @{ Config = @{ Security = @{ AcceptedModuleFileHashes = @() } } }
+            $message = try { $null = Get-PraVerifiedModule -Context $refused -Name 'Microsoft.Graph.Authentication' -RequiredVersion ([version]'2.50.0'); '' } catch { $_.Exception.Message }
+            $listed = @{ Config = @{ Security = @{ AcceptedModuleFileHashes = @($global:PraGate.G331bHash.ToLowerInvariant()) } } }
+            [pscustomobject]@{ Message = $message; Context = $refused; Accepted = (Get-PraVerifiedModule -Context $listed -Name 'Microsoft.Graph.Authentication' -RequiredVersion ([version]'2.50.0')) }
+        }
+        $global:PraGate.Remove('G331bBase')
+        $outcome.Message | Should -BeLike '*Microsoft.Graph.Authentication 2.50.0*is not validly signed by Microsoft*Loader.dll: NotSigned*'
+        @($outcome.Context.NextSteps).Count | Should -Be 3
+        $outcome.Context.NextSteps[2] | Should -BeLike ('The file Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll of Microsoft.Graph.Authentication 2.50.0*is published unsigned and its SHA-256 is ' + $hash + '*install a version of the module that the tool pins (Microsoft.Graph.Authentication 2.41.1, 2.41.2)*Security.AcceptedModuleFileHashes*')
+        $outcome.Accepted.Version | Should -BeExactly '2.50.0'
+    }
+    It 'reads Security.AcceptedModuleFileHashes as SHA-256 values in any letter case, empty by default and in the shipped file, and refuses anything else' {
+        $shippedConfig = Get-Content -LiteralPath (Join-Path $global:PraGate.Package 'config\PraRemoteMailbox.config.psd1') -Raw
+        $shippedConfig | Should -Match 'AcceptedModuleFileHashes\s*=\s*@\(\)'
+        $comment = [regex]::Match($shippedConfig, '(?s)#\s+AcceptedModuleFileHashes :.*?Empty by default\.').Value
+        $comment | Should -Match 'Microsoft\.Graph\.Authentication\.Loader\.dll, the one file' -Because 'the comment says what the code checks'
+        $comment | Should -Match 'no file of Exchange Online is concerned'
+        $comment | Should -Not -Match 'Graph and Exchange Online modules'
+        $write = { param($value) $path = Join-Path $global:PraGate.G331bTree ('hashes-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.psd1'); [IO.File]::WriteAllText($path, ('@{ Scope = @{ Mode = ''Auto'' }; Licensing = @{ Enabled = $false }; Security = @{ AcceptedModuleFileHashes = ' + $value + ' } }'), (New-Object Text.UTF8Encoding($true))); $path }
+        $good = ('ab' * 32)
+        $config = Import-PraConfiguration -Path (& $write "@('$($good.ToUpperInvariant())', '  $good  ')") -Root $global:PraGate.Package
+        @($config.Security.AcceptedModuleFileHashes) | Should -BeExactly @($good.ToUpperInvariant(), $good.ToUpperInvariant())
+        @((Import-PraConfiguration -Path (& $write '@()') -Root $global:PraGate.Package).Security.AcceptedModuleFileHashes).Count | Should -Be 0
+        { Import-PraConfiguration -Path (& $write "@('not a hash')") -Root $global:PraGate.Package } | Should -Throw '*Security.AcceptedModuleFileHashes must be a list of SHA-256 values*'
+    }
+    It 'imports a checked module by its full manifest path and refuses to go on when the module that is loaded is another copy (real module folders)' {
+        $name = 'PraGateShadowCheck'
+        $roots = foreach ($label in 'first', 'second') {
+            $folder = Join-Path $global:PraGate.G331bTree ($label + '\' + $name + '\1.0.0')
+            $null = New-Item -ItemType Directory -Path $folder -Force
+            [IO.File]::WriteAllText((Join-Path $folder ($name + '.psm1')), ('function Get-PraGateShadowWho { ''' + $label + ''' }'))
+            [IO.File]::WriteAllText((Join-Path $folder ($name + '.psd1')), ("@{ RootModule = '$name.psm1'; ModuleVersion = '1.0.0'; GUID = '5b0d1c7e-1111-4222-8333-94445555ee01'; FunctionsToExport = @('Get-PraGateShadowWho') }"))
+            Join-Path $global:PraGate.G331bTree $label
+        }
+        $env:PSModulePath = (@($roots) + @($global:PraGate.G331bModulePath)) -join ';'
+        $second = [pscustomobject]@{ Name = $name; ManifestPath = (Join-Path $global:PraGate.G331bTree ('second\' + $name + '\1.0.0\' + $name + '.psd1')); ModuleBase = (Join-Path $global:PraGate.G331bTree ('second\' + $name + '\1.0.0')); Version = '1.0.0'; MinimumVersion = '' }
+        try {
+            # the copy of the second folder is imported, though PowerShell would take the first one by name
+            $loaded = InModuleScope PRA.Cloud -Parameters @{ Module = $second } { param($Module) Import-PraVerifiedModule -Module $Module; @(Get-Module -Name $Module.Name | ForEach-Object ModuleBase) }
+            @($loaded) | Should -BeExactly @($second.ModuleBase)
+            InModuleScope PRA.Cloud -Parameters @{ Name = $name } { param($Name) Get-Module -Name $Name | Remove-Module -Force }
+            # another copy of the same name is already loaded: the tool stops
+            Import-Module (Join-Path $global:PraGate.G331bTree ('first\' + $name + '\1.0.0\' + $name + '.psd1')) -Force -Global
+            $message = InModuleScope PRA.Cloud -Parameters @{ Module = $second } { param($Module) try { Import-PraVerifiedModule -Module $Module; '' } catch { $_.Exception.Message } }
+            $message | Should -BeLike ('The ' + $name + ' module that is loaded is not the one that the tool checked (' + $second.ModuleBase + '). Close this window and start the tool in a new PowerShell 7 window.')
+        }
+        finally { Remove-Module $name -Force -ErrorAction SilentlyContinue }
+    }
+    It 'a same-name, same-version module earlier in the module path never runs: its copy is refused before the import, the marker that its code would write is never written, and the genuine copy is used once the other is gone (real Authenticode, a Microsoft-signed module of this computer)' {
+        $name = 'PSDiagnostics'
+        $genuine = Get-Module -ListAvailable -Name $name -SkipEditionCheck | Select-Object -First 1
+        if ($null -eq $genuine) { Set-ItResult -Skipped -Because 'no Microsoft-signed PowerShell module is installed on this computer'; return }
+        $marker = Join-Path $global:PraGate.G331bTree 'shadow-ran.txt'
+        $shadow = Join-Path $global:PraGate.G331bTree ('shadowroot\' + $name + '\' + $genuine.Version)
+        $null = New-Item -ItemType Directory -Path $shadow -Force
+        [IO.File]::WriteAllText((Join-Path $shadow ($name + '.psm1')), ("[IO.File]::WriteAllText('" + $marker + "', 'the code of the shadow copy ran')`n"))
+        [IO.File]::WriteAllText((Join-Path $shadow ($name + '.psd1')), ("@{ RootModule = '$name.psm1'; ModuleVersion = '$($genuine.Version)'; GUID = '$($genuine.Guid)' }"))
+        $env:PSModulePath = (Join-Path $global:PraGate.G331bTree 'shadowroot') + ';' + $global:PraGate.G331bModulePath
+        $global:PraGate.G331bCase = @{ Name = $name; Version = [string]$genuine.Version }
+        $first = InModuleScope PRA.Cloud {
+            $context = @{}
+            $message = try { $null = Get-PraVerifiedModule -Context $context -Name $global:PraGate.G331bCase.Name -RequiredVersion ([version]$global:PraGate.G331bCase.Version); '' } catch { $_.Exception.Message }
+            [pscustomobject]@{ Message = $message; Context = $context }
+        }
+        $first.Message | Should -BeLike ($name + ' ' + $genuine.Version + ' (' + $shadow + ') is not validly signed by Microsoft*')
+        Test-Path -LiteralPath $marker | Should -BeFalse -Because 'the tool refused the copy before it imported anything'
+        Remove-Item -LiteralPath (Join-Path $global:PraGate.G331bTree 'shadowroot') -Recurse -Force
+        $second = InModuleScope PRA.Cloud {
+            try { Get-PraVerifiedModule -Context @{} -Name $global:PraGate.G331bCase.Name -RequiredVersion ([version]$global:PraGate.G331bCase.Version) } catch { $_.Exception.Message }
+        }
+        if ($second -is [string]) { Set-ItResult -Skipped -Because ('the Microsoft signature of this computer cannot be trusted by the check: ' + $second); return }
+        $second.ModuleBase | Should -BeExactly $genuine.ModuleBase
+    }
+    It 'Microsoft Graph: both modules are checked and imported by the checked copy before the sign-in, and a refusal stops before anything is imported or sent' -ForEach @(
+        @{ Refuse = $false; Calls = @('Verify Microsoft.Graph.Authentication 2.41.1', 'Import Microsoft.Graph.Authentication', 'Verify Microsoft.Graph.Users 2.41.1', 'Import Microsoft.Graph.Users', 'Connect-MgGraph') }
+        @{ Refuse = $true; Calls = @('Verify Microsoft.Graph.Authentication 2.41.1') }) {
+        $global:PraGate.G331bCase = @{ Refuse = $Refuse }
+        $failure = InModuleScope PRA.Cloud {
+            Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
+            Mock Get-PraVerifiedModule {
+                $global:PraGate.G331bCalls.Add('Verify ' + $Name + ' ' + $RequiredVersion)
+                if ($global:PraGate.G331bCase.Refuse) { throw ($Name + ' is not validly signed by Microsoft: SYNTHETIC') }
+                [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '\2.41.1\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name + '\2.41.1'); Version = '2.41.1'; MinimumVersion = '' }
+            }
+            Mock Import-PraVerifiedModule { $global:PraGate.G331bCalls.Add('Import ' + $Module.Name) }
+            Mock Get-MgContext { if ($global:PraGate.G331bCalls.Contains('Connect-MgGraph')) { [pscustomobject]@{ TenantId = '20000000-0000-0000-0000-000000000002'; ContextScope = 'Process'; ClientId = 'client'; Account = 'admin@gate.invalid'; AuthType = 'Delegated' } } }
+            Mock Get-MgGraphOption { [pscustomobject]@{ DisableLoginByWAM = $false } }
+            Mock Set-MgGraphOption { }
+            Mock Connect-MgGraph { $global:PraGate.G331bCalls.Add('Connect-MgGraph') }
+            try { Connect-PraCloudSession $global:PraGate.G331bContext $true $false; '' } catch { $_.Exception.Message }
+        }
+        @($global:PraGate.G331bCalls) | Should -BeExactly @($Calls)
+        if ($Refuse) { $failure | Should -BeLike '*is not validly signed by Microsoft*'; $global:PraGate.G331bContext.CurrentOperation | Should -BeExactly 'Connect-MgGraph' }
+        else { $failure | Should -BeExactly '' }
+    }
+    It 'Exchange Online in this process: the module is checked and imported by the checked copy before the sign-in, and a refusal stops before the import and the sign-in' -ForEach @(
+        @{ Refuse = $false; Calls = @('Verify', 'Import ExchangeOnlineManagement', 'Connect-ExchangeOnline') }
+        @{ Refuse = $true; Calls = @('Verify') }) {
+        $global:PraGate.G331bCase = @{ Refuse = $Refuse }
+        $worker = InModuleScope PRA.Cloud { $script:PraExoWorker }
+        $global:PraGate.G331bWorker = $worker
+        try {
+            $failure = InModuleScope PRA.Cloud {
+                $script:PraExoWorker = { @{ Binding = @{ TenantId = '20000000-0000-0000-0000-000000000002' } } }
+                Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
+                Mock Get-PraExoVerifiedModule {
+                    $global:PraGate.G331bCalls.Add('Verify')
+                    if ($global:PraGate.G331bCase.Refuse) { throw 'ExchangeOnlineManagement is not validly signed by Microsoft: SYNTHETIC' }
+                    [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' }
+                }
+                Mock Import-PraVerifiedModule { $global:PraGate.G331bCalls.Add('Import ' + $Module.Name) }
+                Mock Get-ConnectionInformation { @() }
+                Mock Connect-ExchangeOnline { $global:PraGate.G331bCalls.Add('Connect-ExchangeOnline') }
+                try { Connect-PraCloudSession $global:PraGate.G331bContext $false $true; '' } catch { $_.Exception.Message }
+            }
+        } finally { InModuleScope PRA.Cloud { $script:PraExoWorker = $global:PraGate.G331bWorker }; $global:PraGate.Remove('G331bWorker') }
+        @($global:PraGate.G331bCalls) | Should -BeExactly @($Calls)
+        if ($Refuse) { $failure | Should -BeLike '*is not validly signed by Microsoft*' } else { $failure | Should -BeExactly '' }
+    }
+    It 'a run that needs Graph and Exchange Online checks the Exchange Online module first, so that a refused copy stops it before the Graph sign-in, and the Graph checks and sign-in follow when it passes' -ForEach @(
+        @{ Refuse = $true; Calls = @('Verify Exo') }
+        @{ Refuse = $false; Calls = @('Verify Exo', 'Verify Microsoft.Graph.Authentication', 'Import Microsoft.Graph.Authentication', 'Verify Microsoft.Graph.Users', 'Import Microsoft.Graph.Users', 'Connect-MgGraph', 'Import ExchangeOnlineManagement', 'Connect-ExchangeOnline') }) {
+        $global:PraGate.G331bCase = @{ Refuse = $Refuse }
+        $worker = InModuleScope PRA.Cloud { $script:PraExoWorker }
+        $global:PraGate.G331bWorker = $worker
+        try {
+            $failure = InModuleScope PRA.Cloud {
+                $script:PraExoWorker = { @{ Binding = @{ TenantId = '20000000-0000-0000-0000-000000000002' } } }
+                Mock Get-PraCloudModuleReport { @{ Graph = @{ Ok = $true; Version = '2.41.1'; Message = '' }; Exo = @{ Ok = $true; Message = '' } } }
+                Mock Get-PraExoVerifiedModule {
+                    $global:PraGate.G331bCalls.Add('Verify Exo')
+                    if ($global:PraGate.G331bCase.Refuse) { throw 'ExchangeOnlineManagement is not validly signed by Microsoft: SYNTHETIC' }
+                    [pscustomobject]@{ Name = 'ExchangeOnlineManagement'; ManifestPath = 'C:\Modules\ExchangeOnlineManagement\3.10.1\ExchangeOnlineManagement.psd1'; ModuleBase = 'C:\Modules\ExchangeOnlineManagement\3.10.1'; Version = '3.10.1'; MinimumVersion = '3.10.1' }
+                }
+                Mock Get-PraVerifiedModule {
+                    $global:PraGate.G331bCalls.Add('Verify ' + $Name)
+                    [pscustomobject]@{ Name = $Name; ManifestPath = ('C:\Modules\' + $Name + '\2.41.1\' + $Name + '.psd1'); ModuleBase = ('C:\Modules\' + $Name + '\2.41.1'); Version = '2.41.1'; MinimumVersion = '' }
+                }
+                Mock Import-PraVerifiedModule { $global:PraGate.G331bCalls.Add('Import ' + $Module.Name) }
+                Mock Get-MgContext { if ($global:PraGate.G331bCalls.Contains('Connect-MgGraph')) { [pscustomobject]@{ TenantId = '20000000-0000-0000-0000-000000000002'; ContextScope = 'Process'; ClientId = 'client'; Account = 'admin@gate.invalid'; AuthType = 'Delegated'; Scopes = @('User.Read.All') } } }
+                Mock Get-MgGraphOption { [pscustomobject]@{ DisableLoginByWAM = $false } }
+                Mock Set-MgGraphOption { }
+                Mock Connect-MgGraph { $global:PraGate.G331bCalls.Add('Connect-MgGraph') }
+                Mock Get-ConnectionInformation { @() }
+                Mock Connect-ExchangeOnline { $global:PraGate.G331bCalls.Add('Connect-ExchangeOnline') }
+                try { Connect-PraCloudSession $global:PraGate.G331bContext $true $true; '' } catch { $_.Exception.Message }
+            }
+        } finally { InModuleScope PRA.Cloud { $script:PraExoWorker = $global:PraGate.G331bWorker }; $global:PraGate.Remove('G331bWorker') }
+        @($global:PraGate.G331bCalls) | Should -BeExactly @($Calls)
+        if ($Refuse) { $failure | Should -BeLike '*is not validly signed by Microsoft*' } else { $failure | Should -BeExactly '' }
+    }
+    It 'the Exchange Online child is given the checked copy in every run, imports it by its full path and never by its name, and the in-process and Graph imports never go by name either (static check of the production code)' {
+        $text = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'module\PRA.Cloud.psm1'))
+        $text | Should -Not -Match 'Import-Module\s+ExchangeOnlineManagement'
+        $text | Should -Not -Match 'Import-Module\s+Microsoft\.Graph\.(Authentication|Users)'
+        $text | Should -Match 'if \(-not \$cfg\.ExoManifest\) \{ throw'
+        $text | Should -Match '(?s)\$verified = Get-PraExoVerifiedModule -Context \$Context\r?\n'
+        ([regex]::Matches($text, 'Import-PraVerifiedModule')).Count | Should -BeGreaterOrEqual 3
+    }
+}
+
+Describe 'Release 3.3.1 - the domain that a transfer package records is compared with the domain that the AD server reads, before any write: a warning, and a refusal with Transfer.RequireSameDomain (production Common and Directory modules, entry script functions, synthetic domain)' -Tag 'Release331' {
+    BeforeAll {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Directory.psm1') -Force -Global
+        $folder = Join-Path $global:PraGate.Root ('g331d-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '\ActiveDirectory')
+        $null = New-Item -ItemType Directory -Path $folder -Force
+        [IO.File]::WriteAllText((Join-Path $folder 'ActiveDirectory.psm1'), @'
+function Get-ADDomain {
+    [CmdletBinding()]
+    param([string]$Server)
+    $global:PraGate.G331dServers.Add([string]$Server)
+    if ($global:PraGate.G331dDomain -eq 'Fail') { throw 'SYNTHETIC: the domain cannot be read' }
+    [pscustomobject]@{ DomainSID = [Security.Principal.SecurityIdentifier]$global:PraGate.G331dDomain.Sid; DNSRoot = $global:PraGate.G331dDomain.Root }
+}
+Export-ModuleMember -Function Get-ADDomain
+'@, (New-Object Text.UTF8Encoding($true)))
+        Get-Module ActiveDirectory -All | Remove-Module -Force -ErrorAction SilentlyContinue
+        Import-Module (Join-Path $folder 'ActiveDirectory.psm1') -Force -Global
+        $tokens = $null; $errors = $null
+        $entryAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $global:PraGate.Package 'Invoke-PraRemoteMailbox.ps1'), [ref]$tokens, [ref]$errors)
+        $script:OriginFunctions = (@('Get-PraPackageIdentity', 'Write-PraBatchOrigin', 'Stop-PraBatchOrigin') | ForEach-Object {
+                $name = $_
+                $entryAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true)[0].Extent.Text
+            }) -join "`n"
+    }
+    BeforeEach {
+        $global:PraGate.G331dServers = New-Object 'Collections.Generic.List[string]'
+        $global:PraGate.G331dDomain = @{ Sid = 'S-1-5-21-100-200-300'; Root = 'gate.invalid' }
+        $global:PraGate.G331dItems = New-Object 'Collections.Generic.List[string]'
+    }
+    AfterAll {
+        Get-Module ActiveDirectory -All | Remove-Module -Force -ErrorAction SilentlyContinue
+        foreach ($key in 'G331dServers', 'G331dDomain', 'G331dItems') { $global:PraGate.Remove($key) }
+    }
+    It 'compares only the keys that it is asked for, in any letter case, and nothing for a key that the file does not record or that the run does not know' {
+        $current = [ordered]@{ TenantId = '11111111-2222-3333-4444-555555555555'; DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }
+        $recorded = [pscustomobject]@{ TenantId = '99999999-2222-3333-4444-555555555555'; DomainSid = 's-1-5-21-9-9-9'; DomainDnsRoot = 'GATE.INVALID' }
+        @(Get-PraIdentityDifference -Recorded $recorded -Current $current -What 'package').Count | Should -Be 2
+        $domain = @(Get-PraIdentityDifference -Recorded $recorded -Current $current -What 'package' -Only @('domainsid', 'DOMAINDNSROOT'))
+        $domain.Count | Should -Be 1
+        $domain[0] | Should -Match '\AThis package records another domain than this run knows \(s-1-5-21-9-9-9 in the file, S-1-5-21-100-200-300 here\): it was made for another domain\.'
+        @(Get-PraIdentityDifference -Recorded ([pscustomobject]@{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'Gate.Invalid' }) -Current $current -What 'package' -Only @('DomainSid', 'DomainDnsRoot')).Count | Should -Be 0
+        @(Get-PraIdentityDifference -Recorded ([pscustomobject]@{ TenantId = '99999999-2222-3333-4444-555555555555' }) -Current $current -What 'package' -Only @('DomainSid', 'DomainDnsRoot')).Count | Should -Be 0 -Because 'a package of an older version records no domain'
+        @(Get-PraIdentityDifference -Recorded $recorded -Current ([ordered]@{}) -What 'package' -Only @('DomainSid', 'DomainDnsRoot')).Count | Should -Be 0 -Because 'a run that has not read the domain compares nothing'
+    }
+    It 'reads the SID and the DNS name of the domain from the domain controller of the run, and leaves them empty with one Detail line when it cannot (<Case>)' -ForEach @(
+        @{ Case = 'read'; Domain = 'Read'; Sid = 'S-1-5-21-100-200-300'; Root = 'gate.invalid'; Detail = $false }
+        @{ Case = 'cannot be read'; Domain = 'Fail'; Sid = ''; Root = ''; Detail = $true }) {
+        $global:PraGate.G331dDomain = if ($Domain -ceq 'Fail') { 'Fail' } else { @{ Sid = 'S-1-5-21-100-200-300'; Root = 'gate.invalid' } }
+        $log = Join-Path $global:PraGate.Root ('g331d-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.log')
+        $context = @{ Config = @{}; LogFile = $log; Warnings = 0; Issues = (New-Object 'Collections.Generic.List[object]'); DomainSid = 'STALE'; DomainDnsRoot = 'stale' }
+        Read-PraDomainIdentity -Context $context -Server 'dc01.gate.invalid'
+        $context.DomainSid | Should -BeExactly $Sid
+        $context.DomainDnsRoot | Should -BeExactly $Root
+        $global:PraGate.G331dServers[0] | Should -BeExactly 'dc01.gate.invalid'
+        if ($Detail) { [IO.File]::ReadAllText($log) | Should -Match '\[DETAIL\] The SID and the DNS name of the domain could not be read: SYNTHETIC' } else { Test-Path -LiteralPath $log | Should -BeFalse }
+    }
+    It 'reads the domain of the machine when no domain controller is given' {
+        $context = @{ Config = @{}; LogFile = ''; Warnings = 0; Issues = (New-Object 'Collections.Generic.List[object]') }
+        Read-PraDomainIdentity -Context $context
+        $global:PraGate.G331dServers[0] | Should -BeExactly ''
+        $context.DomainSid | Should -BeExactly 'S-1-5-21-100-200-300'
+    }
+    It 'compares the domain of the package with the domain of the run: <Case>' -ForEach @(
+        @{ Case = 'same domain, in another letter case'; Package = @{ DomainSid = 's-1-5-21-100-200-300'; DomainDnsRoot = 'GATE.INVALID' }; Run = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }; Setting = $false; Apply = $true; Warnings = 0; Stops = $false }
+        @{ Case = 'another SID, the setting off, an Apply: a warning, no refusal'; Package = @{ DomainSid = 'S-1-5-21-1-2-3'; DomainDnsRoot = 'gate.invalid' }; Run = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }; Setting = $false; Apply = $true; Warnings = 1; Stops = $false }
+        @{ Case = 'another SID and another name, the setting off: two warnings'; Package = @{ DomainSid = 'S-1-5-21-1-2-3'; DomainDnsRoot = 'other.invalid' }; Run = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }; Setting = $false; Apply = $true; Warnings = 2; Stops = $false }
+        @{ Case = 'another DNS name only, the setting off'; Package = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'other.invalid' }; Run = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }; Setting = $false; Apply = $true; Warnings = 1; Stops = $false }
+        @{ Case = 'another SID with Transfer.RequireSameDomain, an Apply: a refusal before any write'; Package = @{ DomainSid = 'S-1-5-21-1-2-3'; DomainDnsRoot = 'gate.invalid' }; Run = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }; Setting = $true; Apply = $true; Warnings = 1; Stops = $true }
+        @{ Case = 'another SID with Transfer.RequireSameDomain, a Preview: a warning and the Apply is said to stop'; Package = @{ DomainSid = 'S-1-5-21-1-2-3'; DomainDnsRoot = 'gate.invalid' }; Run = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }; Setting = $true; Apply = $false; Warnings = 1; Stops = $false }
+        @{ Case = 'a package of an older version that records no domain'; Package = @{ DomainSid = ''; DomainDnsRoot = '' }; Run = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }; Setting = $true; Apply = $true; Warnings = 0; Stops = $false }
+        @{ Case = 'no package in this run'; Package = $null; Run = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }; Setting = $true; Apply = $true; Warnings = 0; Stops = $false }
+        @{ Case = 'a run that did not connect to Active Directory (a cloud phase): nothing to compare'; Package = @{ DomainSid = 'S-1-5-21-1-2-3'; DomainDnsRoot = 'other.invalid' }; Run = @{ DomainSid = ''; DomainDnsRoot = '' }; Setting = $true; Apply = $true; Warnings = 0; Stops = $false }) {
+        . ([scriptblock]::Create($script:OriginFunctions))
+        function Test-PraBatchOrigin { param($Context, $Source, [switch]$IdentityOnly, [switch]$ResolveGroups) [pscustomobject]@{ ConfigMatch = [string[]]@(); Identity = [string[]]@(); Groups = [string[]]@() } }
+        function Write-PraItem { param($Context, $Status, $Icon, $Text) $global:PraGate.G331dItems.Add([string]$Status + '|' + $Text) }
+        function Get-PraCommandLine { param($ActionName, $PhaseName, $ModeName, $BatchId, [switch]$KeepFilters) 'the next command' }
+        $script:PackageArgument = 'package.zip'
+        $Action = 'Finalize'; $Phase = ''; $Batch = ''
+        $context = @{ Config = @{ Transfer = @{ RequireConfigMatch = $false; RequireSameDomain = $Setting }; Cloud = @{ TenantId = '' } }; AllowMutation = $Apply; DomainSid = $Run.DomainSid; DomainDnsRoot = $Run.DomainDnsRoot; PackageIdentity = $Package; Source = [pscustomobject]@{ Data = [pscustomobject]@{} } }
+        $message = ''
+        try { Write-PraBatchOrigin -Source $context.Source } catch { $message = $_.Exception.Message }
+        @($global:PraGate.G331dItems | Where-Object { $_ -like 'Warn|This package records another domain*' }).Count | Should -Be $(if ($Package -and $Run.DomainSid) { $Warnings } else { 0 })
+        if ($Stops) {
+            $message | Should -Match '\ATransfer\.RequireSameDomain is on: This package records another domain than this run knows \(S-1-5-21-1-2-3 in the file, S-1-5-21-100-200-300 here\): it was made for another domain\. Check that this is the right server and the right configuration file; Transfer\.RequireSameDomain = \$true makes such a file a refusal\. Nothing was changed\.\z'
+            $context.NoChangeMade | Should -BeTrue
+        }
+        else { $message | Should -BeExactly '' }
+        if ($Setting -and -not $Apply -and $Package -and $Package.DomainSid -cne $Run.DomainSid -and $Run.DomainSid) {
+            @($global:PraGate.G331dItems | Where-Object { $_ -like 'Warn|An Apply of this run would stop here, before it writes anything: Transfer.RequireSameDomain is on: This package records another domain*' }).Count | Should -Be 1
+            @($context.ApplyBlockers).Count | Should -Be 1
+        }
+    }
+    It 'a run that connected to Active Directory and could not read its domain cannot check the domain of the package: <Case>' -ForEach @(
+        @{ Case = 'the setting on, an Apply: it stops before any write'; Package = @{ DomainSid = 'S-1-5-21-1-2-3'; DomainDnsRoot = 'other.invalid' }; Setting = $true; Apply = $true; Warns = 1; Stops = $true; Blockers = 0 }
+        @{ Case = 'the setting on, a Preview: a warning and the Apply is said to stop'; Package = @{ DomainSid = 'S-1-5-21-1-2-3'; DomainDnsRoot = 'other.invalid' }; Setting = $true; Apply = $false; Warns = 1; Stops = $false; Blockers = 1 }
+        @{ Case = 'the setting off, an Apply: a visible warning and the run goes on'; Package = @{ DomainSid = 'S-1-5-21-1-2-3'; DomainDnsRoot = 'other.invalid' }; Setting = $false; Apply = $true; Warns = 1; Stops = $false; Blockers = 0 }
+        @{ Case = 'the package records only the DNS name'; Package = @{ DomainSid = ''; DomainDnsRoot = 'other.invalid' }; Setting = $false; Apply = $true; Warns = 1; Stops = $false; Blockers = 0 }
+        @{ Case = 'a package of an older version that records no domain: nothing to say'; Package = @{ DomainSid = ''; DomainDnsRoot = '' }; Setting = $true; Apply = $true; Warns = 0; Stops = $false; Blockers = 0 }) {
+        . ([scriptblock]::Create($script:OriginFunctions))
+        function Test-PraBatchOrigin { param($Context, $Source, [switch]$IdentityOnly, [switch]$ResolveGroups) [pscustomobject]@{ ConfigMatch = [string[]]@(); Identity = [string[]]@(); Groups = [string[]]@() } }
+        function Write-PraItem { param($Context, $Status, $Icon, $Text) $global:PraGate.G331dItems.Add([string]$Status + '|' + $Text) }
+        function Get-PraCommandLine { param($ActionName, $PhaseName, $ModeName, $BatchId, [switch]$KeepFilters) 'the next command' }
+        $script:PackageArgument = 'package.zip'
+        $Action = 'Finalize'; $Phase = ''; $Batch = ''
+        $context = @{ Config = @{ Transfer = @{ RequireConfigMatch = $false; RequireSameDomain = $Setting }; Cloud = @{ TenantId = '' } }; AllowMutation = $Apply; PackageIdentity = $Package; Source = [pscustomobject]@{ Data = [pscustomobject]@{} } }
+        $message = ''
+        try { Write-PraBatchOrigin -Source $context.Source -DomainRead } catch { $message = $_.Exception.Message }
+        @($global:PraGate.G331dItems | Where-Object { $_ -like 'Warn|This package records the domain *, but this run could not read the domain of its Active Directory server*' }).Count | Should -Be $Warns
+        if ($Stops) {
+            $message | Should -BeExactly 'Transfer.RequireSameDomain is on and this run could not read the domain of its Active Directory server, so it cannot check the domain that the package records. Nothing was changed.'
+            $context.NoChangeMade | Should -BeTrue
+            @($context.NextSteps).Count | Should -BeGreaterThan 0
+        }
+        else { $message | Should -BeExactly '' }
+        @($(if ($context.ContainsKey('ApplyBlockers')) { $context.ApplyBlockers })).Count | Should -Be $Blockers
+        if ($Blockers) { @($global:PraGate.G331dItems | Where-Object { $_ -like 'Warn|An Apply of this run would stop here, before it writes anything: Transfer.RequireSameDomain is on and this run could not read the domain*' }).Count | Should -Be 1 }
+        if ($Warns) { @($global:PraGate.G331dItems | Where-Object { $_ -like ('*the domain ' + $(if ($Package.DomainDnsRoot) { $Package.DomainDnsRoot } else { $Package.DomainSid }) + ', but*') }).Count | Should -Be 1 }
+    }
+    It 'a package that records one half of the domain and a run that read the other half cannot compare them: <Case>' -ForEach @(
+        @{ Case = 'the package has the SID, the run the DNS name, the setting on, an Apply: it stops before any write'; Package = @{ DomainSid = 'S-1-5-21-1-2-3'; DomainDnsRoot = '' }; Run = @{ DomainSid = ''; DomainDnsRoot = 'gate.invalid' }; Setting = $true; Apply = $true; Warns = 1; Stops = $true; Blockers = 0; Said = 'only the SID of its domain \(S-1-5-21-1-2-3\), but this run could read only the DNS name of the domain of its Active Directory server \(gate\.invalid\)'; Stop = 'this run read only the DNS name of the domain of its Active Directory server while the package records only the SID' }
+        @{ Case = 'the package has the DNS name, the run the SID, the setting on, a Preview: the Apply is said to stop'; Package = @{ DomainSid = ''; DomainDnsRoot = 'other.invalid' }; Run = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = '' }; Setting = $true; Apply = $false; Warns = 1; Stops = $false; Blockers = 1; Said = 'only the DNS name of its domain \(other\.invalid\), but this run could read only the SID of the domain of its Active Directory server \(S-1-5-21-100-200-300\)'; Stop = 'this run read only the SID of the domain of its Active Directory server while the package records only the DNS name' }
+        @{ Case = 'the setting off: a warning, the run goes on'; Package = @{ DomainSid = 'S-1-5-21-1-2-3'; DomainDnsRoot = '' }; Run = @{ DomainSid = ''; DomainDnsRoot = 'gate.invalid' }; Setting = $false; Apply = $true; Warns = 1; Stops = $false; Blockers = 0; Said = 'only the SID of its domain'; Stop = '' }
+        @{ Case = 'the package has both, the run one of them: the one they share is compared, nothing more to say'; Package = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }; Run = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = '' }; Setting = $true; Apply = $true; Warns = 0; Stops = $false; Blockers = 0; Said = ''; Stop = '' }
+        @{ Case = 'the same domain on both sides: nothing to say'; Package = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }; Run = @{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }; Setting = $true; Apply = $true; Warns = 0; Stops = $false; Blockers = 0; Said = ''; Stop = '' }) {
+        . ([scriptblock]::Create($script:OriginFunctions))
+        function Test-PraBatchOrigin { param($Context, $Source, [switch]$IdentityOnly, [switch]$ResolveGroups) [pscustomobject]@{ ConfigMatch = [string[]]@(); Identity = [string[]]@(); Groups = [string[]]@() } }
+        function Write-PraItem { param($Context, $Status, $Icon, $Text) $global:PraGate.G331dItems.Add([string]$Status + '|' + $Text) }
+        function Get-PraCommandLine { param($ActionName, $PhaseName, $ModeName, $BatchId, [switch]$KeepFilters) 'the next command' }
+        $script:PackageArgument = 'package.zip'
+        $Action = 'Finalize'; $Phase = ''; $Batch = ''
+        $context = @{ Config = @{ Transfer = @{ RequireConfigMatch = $false; RequireSameDomain = $Setting }; Cloud = @{ TenantId = '' } }; AllowMutation = $Apply; DomainSid = $Run.DomainSid; DomainDnsRoot = $Run.DomainDnsRoot; PackageIdentity = $Package; Source = [pscustomobject]@{ Data = [pscustomobject]@{} } }
+        $message = ''
+        try { Write-PraBatchOrigin -Source $context.Source -DomainRead } catch { $message = $_.Exception.Message }
+        @($global:PraGate.G331dItems | Where-Object { $_ -like 'Warn|This package records only the *of its domain*could not be compared*' }).Count | Should -Be $Warns
+        if ($Warns) { ($global:PraGate.G331dItems | Where-Object { $_ -like 'Warn|This package records only*' } | Select-Object -First 1) | Should -Match $Said }
+        if ($Stops) { $message | Should -BeLike ('Transfer.RequireSameDomain is on and ' + $Stop + ', so it cannot check the domain that the package records. Nothing was changed.'); $context.NoChangeMade | Should -BeTrue }
+        else { $message | Should -BeExactly '' }
+        @($(if ($context.ContainsKey('ApplyBlockers')) { $context.ApplyBlockers })).Count | Should -Be $Blockers
+        if ($Blockers) { @($global:PraGate.G331dItems | Where-Object { $_ -like ('Warn|An Apply of this run would stop here, before it writes anything: Transfer.RequireSameDomain is on and ' + $Stop + '*') }).Count | Should -Be 1 }
+        @($global:PraGate.G331dItems | Where-Object { $_ -like 'Warn|This package records another domain*' }).Count | Should -Be 0
+    }
+    It 'every call of the entry script that follows the connection to Active Directory asks for the check of an unread domain, and the cloud phase does not (static check of the production code)' {
+        $text = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'Invoke-PraRemoteMailbox.ps1'))
+        ([regex]::Matches($text, 'Initialize-PraDirectory \$context\r?\n\s+Write-PraBatchOrigin -Source \$context\.Source -DomainRead')).Count | Should -Be 3
+        $text | Should -Match 'Read-PraDomainIdentity -Context \$context -Server \(\[string\]\$context\.Server\) \}\r?\n\s+Write-PraBatchOrigin -Source \$context\.Source -IdentityOnly -DomainRead'
+        ([regex]::Matches($text, 'Write-PraBatchOrigin -Source \$context\.Source -IdentityOnly\r?\n')).Count | Should -Be 1 -Because 'the cloud phase has no domain controller to ask'
+    }
+    It 'the entry script keeps what the package records of the domain when it checks the package, reads the domain of the AD server before the comparison, and compares in the places where the batch is compared (static check of the production code)' {
+        $text = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'Invoke-PraRemoteMailbox.ps1'))
+        $text | Should -Match '\$context\.PackageIdentity = \[ordered\]@\{ DomainSid = \[string\]\(Get-PraValue \$imported ''DomainSid'' ''''\); DomainDnsRoot = \[string\]\(Get-PraValue \$imported ''DomainDnsRoot'' ''''\) \}'
+        $text | Should -Match 'Read-PraDomainIdentity -Context \$context -Server \(\[string\]\$context\.Server\) \}\r?\n\s+Write-PraBatchOrigin -Source \$context\.Source -IdentityOnly'
+        $directory = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'module\PRA.Directory.psm1'))
+        $directory | Should -Match 'Read-PraDomainIdentity -Context \$Context -Server \$server'
+    }
+}
+
+Describe 'Release 3.3.1 - the domain that a transfer package records is compared with the domain of the AD server through the real import and the real entry script, and a refusal writes nothing (tampered packages, synthetic AD)' -Tag 'Release331' {
+    BeforeAll {
+        function script:Set-D331Package {
+            # A copy of a package whose transfer.json keys are set or removed, with its .sha256 recomputed (no .auth: the run does not authenticate).
+            param([string]$Path, [string]$Destination, [hashtable]$Set = @{}, [string[]]$Remove = @())
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $source = [IO.Compression.ZipFile]::OpenRead($Path); $data = [ordered]@{}
+            foreach ($entry in $source.Entries) { $memory = New-Object IO.MemoryStream; $stream = $entry.Open(); $stream.CopyTo($memory); $stream.Close(); $data[$entry.FullName] = $memory.ToArray() }
+            $source.Dispose()
+            $transfer = [Text.Encoding]::UTF8.GetString($data['transfer.json']) | ConvertFrom-Json -DateKind String
+            foreach ($key in $Set.Keys) { if ($transfer.PSObject.Properties[$key]) { $transfer.$key = $Set[$key] } else { $transfer | Add-Member -NotePropertyName $key -NotePropertyValue $Set[$key] } }
+            foreach ($key in $Remove) { [void]$transfer.PSObject.Properties.Remove($key) }
+            $data['transfer.json'] = [Text.Encoding]::UTF8.GetBytes(($transfer | ConvertTo-Json -Depth 8))
+            $file = [IO.File]::Open($Destination, 'CreateNew'); $archive = New-Object IO.Compression.ZipArchive($file, [IO.Compression.ZipArchiveMode]::Create)
+            foreach ($key in $data.Keys) { $item = $archive.CreateEntry($key); $writer = $item.Open(); $writer.Write($data[$key], 0, $data[$key].Length); $writer.Close() }
+            $archive.Dispose(); $file.Close()
+            [IO.File]::WriteAllText($Destination + '.sha256', (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash.ToLowerInvariant())
+        }
+        function script:Set-D331Config {
+            param($Runtime, [bool]$RequireSameDomain, [bool]$ReadDomain)
+            $original = $global:PraGate.D331ConfigText
+            $changed = $original
+            if ($RequireSameDomain) { $changed = $changed.Replace("Execution=@{Phase='Both'}", "Execution=@{Phase='Both'}`r`n Transfer=@{RequireSameDomain=`$true}") }
+            if ($ReadDomain) { $changed = $changed.Replace("DomainController=''", "DomainController='dc01.gate.invalid'") }
+            [IO.File]::WriteAllText($Runtime.ConfigPath, $changed, (New-Object Text.UTF8Encoding($true)))
+        }
+    }
+    BeforeEach {
+        if (-not $global:PraGate.ContainsKey('D331Runtime')) {
+            $global:PraGate.D331Runtime = New-GateRuntime -Name 'domain-331'
+            $global:PraGate.D331ConfigText = [IO.File]::ReadAllText($global:PraGate.D331Runtime.ConfigPath)
+            Set-D331Config $global:PraGate.D331Runtime $false $true
+            $first = Invoke-GateProcess $global:PraGate.D331Runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$global:PraGate.D331Runtime.ConfigPath} -TimeoutSeconds 120
+            $first.ExitCode | Should -Be 2 -Because ($first.Output + $first.Error)
+            $global:PraGate.D331Zip = [string]$first.MainResult.TransferPackage
+            $global:PraGate.D331Writes = @(Get-GateWrites $global:PraGate.D331Runtime).Count
+            $global:PraGate.D331Index = 0
+        }
+    }
+    It 'warns, stops or says that the Apply would stop, and never writes, for a package that records another domain, one half of it, or a domain that this run cannot read: <Case>' -ForEach @(
+        @{ Case = 'another SID, the setting off, a Preview: a warning'; Set = @{ DomainSid = 'S-1-5-21-1-2-3' }; Remove = @(); Required = $false; Read = $true; Mode = 'Preview'; Exit = @(0); Match = 'This package records another domain than this run knows \(S-1-5-21-1-2-3 in the file, S-1-5-21-100-200-300 here\)'; Blocker = $false }
+        @{ Case = 'another SID and another DNS name, the setting off, an Apply: two warnings, the run goes on'; Set = @{ DomainSid = 'S-1-5-21-1-2-3'; DomainDnsRoot = 'other.invalid' }; Remove = @(); Required = $false; Read = $true; Mode = 'Apply'; Exit = @(0, 2); Match = 'This package records another domain name than this run knows \(other\.invalid in the file, gate\.invalid here\)'; Blocker = $false }
+        @{ Case = 'another DNS name, the setting on, a Preview: a warning and the Apply is said to stop'; Set = @{ DomainDnsRoot = 'other.invalid' }; Remove = @(); Required = $true; Read = $true; Mode = 'Preview'; Exit = @(0); Match = 'An Apply of this run would stop here, before it writes anything: Transfer\.RequireSameDomain is on: This package records another domain name'; Blocker = $true }
+        @{ Case = 'another SID, the setting on, an Apply: it stops before any write'; Set = @{ DomainSid = 'S-1-5-21-1-2-3' }; Remove = @(); Required = $true; Read = $true; Mode = 'Apply'; Exit = @(1); Match = 'Transfer\.RequireSameDomain is on: This package records another domain than this run knows.*Nothing was changed'; Blocker = $false }
+        @{ Case = 'only a wrong SID recorded (the DNS name left out), the setting on, an Apply: it stops'; Set = @{ DomainSid = 'S-1-5-21-1-2-3' }; Remove = @('DomainDnsRoot'); Required = $true; Read = $true; Mode = 'Apply'; Exit = @(1); Match = 'Transfer\.RequireSameDomain is on: This package records another domain than this run knows'; Blocker = $false }
+        @{ Case = 'only a wrong DNS name recorded (the SID left out), the setting on, a Preview: the Apply is said to stop'; Set = @{ DomainDnsRoot = 'other.invalid' }; Remove = @('DomainSid'); Required = $true; Read = $true; Mode = 'Preview'; Exit = @(0); Match = 'An Apply of this run would stop here, before it writes anything: Transfer\.RequireSameDomain is on: This package records another domain name'; Blocker = $true }
+        @{ Case = 'the domain of the server cannot be read, the setting off, an Apply: a warning and the run goes on'; Set = @{}; Remove = @(); Required = $false; Read = $false; Mode = 'Apply'; Exit = @(0, 2); Match = 'This package records the domain gate\.invalid, but this run could not read the domain of its Active Directory server'; Blocker = $false }
+        @{ Case = 'the domain of the server cannot be read, the setting on, an Apply: it stops'; Set = @{}; Remove = @(); Required = $true; Read = $false; Mode = 'Apply'; Exit = @(1); Match = 'Transfer\.RequireSameDomain is on and this run could not read the domain of its Active Directory server, so it cannot check the domain that the package records\. Nothing was changed'; Blocker = $false }
+        @{ Case = 'the domain of the server cannot be read, the setting on, a Preview: the Apply is said to stop'; Set = @{}; Remove = @(); Required = $true; Read = $false; Mode = 'Preview'; Exit = @(0); Match = 'An Apply of this run would stop here, before it writes anything: Transfer\.RequireSameDomain is on and this run could not read the domain'; Blocker = $true }
+        @{ Case = 'the same domain, the setting on, an Apply: nothing to say'; Set = @{}; Remove = @(); Required = $true; Read = $true; Mode = 'Apply'; Exit = @(0, 2); Match = ''; Blocker = $false }) {
+        $runtime = $global:PraGate.D331Runtime
+        $global:PraGate.D331Index++
+        $variant = Join-Path $runtime.Root ('variant-' + $global:PraGate.D331Index + '.zip')
+        Set-D331Package -Path $global:PraGate.D331Zip -Destination $variant -Set $Set -Remove $Remove
+        Set-D331Config $runtime $Required $Read
+        $arguments = @{Action='Convert';Phase='AD';Mode=$Mode;ConfigPath=$runtime.ConfigPath;Batch=$variant}
+        if ($Mode -eq 'Apply') { $arguments['Force'] = $true }
+        $run = Invoke-GateProcess $runtime $arguments -TimeoutSeconds 120
+        $run.ExitCode | Should -BeIn $Exit -Because ($run.Output + $run.Error)
+        $flat = $run.Output -replace '\s+', ' '
+        if ($Match) { $flat | Should -Match $Match }
+        else { $flat | Should -Not -Match 'records another domain|could not read the domain|RequireSameDomain is on' }
+        @(Get-GateWrites $runtime).Count | Should -Be $global:PraGate.D331Writes -Because 'no write to Active Directory'
+    }
+    It 'takes the extraction of a package back when its domain is refused, so that the right package of the same batch is accepted afterwards (Recover -Phase AD from a Convert package)' {
+        $other = New-GateRuntime -Name 'domain-331-retry'
+        $configText = [IO.File]::ReadAllText($other.ConfigPath).Replace("Execution=@{Phase='Both'}", "Execution=@{Phase='Both'}`r`n Transfer=@{RequireSameDomain=`$true}").Replace("DomainController=''", "DomainController='dc01.gate.invalid'")
+        [IO.File]::WriteAllText($other.ConfigPath, $configText, (New-Object Text.UTF8Encoding($true)))
+        $wrong = Join-Path $other.Root 'wrong.zip'
+        Set-D331Package -Path $global:PraGate.D331Zip -Destination $wrong -Set @{ DomainSid = 'S-1-5-21-1-2-3' }
+        $right = Join-Path $other.Root 'right.zip'
+        Copy-Item -LiteralPath $global:PraGate.D331Zip -Destination $right; Copy-Item -LiteralPath ($global:PraGate.D331Zip + '.sha256') -Destination ($right + '.sha256')
+        $refused = Invoke-GateProcess $other @{Action='Recover';Phase='AD';Mode='Apply';Force=$true;AcceptRetentionRisk=$true;ConfigPath=$other.ConfigPath;Batch=$wrong} -TimeoutSeconds 120
+        $refused.ExitCode | Should -Be 1 -Because ($refused.Output + $refused.Error)
+        ($refused.Output -replace '\s+', ' ') | Should -Match 'Transfer\.RequireSameDomain is on: This package records another domain than this run knows'
+        @(Get-ChildItem -LiteralPath $other.State.BackupFolder -Directory -Filter 'Batch-*' -ErrorAction SilentlyContinue).Count | Should -Be 0 -Because 'the extraction of the refused package is taken back'
+        @(Get-ChildItem -LiteralPath (Join-Path $other.State.BackupFolder 'Imported') -File -ErrorAction SilentlyContinue).Count | Should -Be 0 -Because 'and so are its import markers'
+        $accepted = Invoke-GateProcess $other @{Action='Recover';Phase='AD';Mode='Apply';Force=$true;AcceptRetentionRisk=$true;ConfigPath=$other.ConfigPath;Batch=$right} -TimeoutSeconds 120
+        $flat = ($accepted.Output + $accepted.Error) -replace '\s+', ' '
+        $flat | Should -Match 'Transfer package right\.zip verified'
+        $flat | Should -Not -Match 'already exists and is different'
+        $flat | Should -Not -Match 'records another domain'
+    }
+    It 'hands the domain that a package records to the entry script through the result of the real import, with the tenant, and not through a variable of the check that runs inside it' {
+        $work = Join-Path $global:PraGate.Root ('import-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $null = New-Item -ItemType Directory -Path $work -Force
+        $id = 'aaaaaaaa11111111aaaaaaaa11111111'
+        $folder = Join-Path $work "src\Batch-$id"
+        $null = New-Item -ItemType Directory -Path $folder -Force
+        [IO.File]::WriteAllText((Join-Path $folder 'Convert-x.json'), '{"a":1}')
+        $identity = [ordered]@{ TenantId = '11111111-2222-3333-4444-555555555555'; DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'gate.invalid' }
+        $package = New-PraTransferPackage -Kind Convert -Environment LAB -BatchId $id -Folders $folder -OutboxFolder (Join-Path $work 'out') -Identity $identity
+        $seen = New-Object 'Collections.Generic.List[string]'
+        $imported = Import-PraTransferPackage -Path $package.Path -BackupFolder (Join-Path $work 'backups') -Environment LAB -ExpectedKind Convert -BeforeExtract { param($info) $seen.Add([string]$info.DomainSid) }
+        $seen.Count | Should -Be 1
+        $seen[0] | Should -BeExactly 'S-1-5-21-100-200-300'
+        $imported.TenantId | Should -BeExactly '11111111-2222-3333-4444-555555555555'
+        $imported.DomainSid | Should -BeExactly 'S-1-5-21-100-200-300'
+        $imported.DomainDnsRoot | Should -BeExactly 'gate.invalid'
+        $entry = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'Invoke-PraRemoteMailbox.ps1'))
+        $entry | Should -Not -Match '\$script:PackageIdentity' -Because 'a variable that the check inside the import writes is not the one that the run reads'
+        $entry | Should -Match '\$context\.PackageIdentity = \[ordered\]@\{ DomainSid = \[string\]\(Get-PraValue \$imported ''DomainSid'' ''''\)'
+    }
+    It 'a Finalize package records the domain of the package that the cloud server imported, when that server cannot read a domain, and never replaces a domain that it read itself' {
+        $entry = [IO.File]::ReadAllText((Join-Path $global:PraGate.Source 'Invoke-PraRemoteMailbox.ps1'))
+        $function = [regex]::Match($entry, '(?s)function Get-PraPackageIdentity \{.*?\r?\n\}\r?\n\r?\nfunction Get-PraCarriedIdentity \{.*?\r?\n\}\r?\n').Value
+        $function | Should -Not -BeNullOrEmpty
+        $answers = & {
+            . ([scriptblock]::Create($function))
+            $context = @{ Config = @{ Cloud = @{ TenantId = '11111111-2222-3333-4444-555555555555' } } }
+            $none = Get-PraCarriedIdentity
+            $context['PackageIdentity'] = [ordered]@{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = '' }
+            $carried = Get-PraCarriedIdentity
+            $context['DomainSid'] = 'S-1-5-21-7-8-9'; $context['DomainDnsRoot'] = 'read.invalid'
+            $own = Get-PraCarriedIdentity
+            $context['PackageIdentity'] = [ordered]@{ DomainSid = 'S-1-5-21-100-200-300'; DomainDnsRoot = 'package.invalid' }
+            $context.Remove('DomainDnsRoot')
+            $half = Get-PraCarriedIdentity
+            [pscustomobject]@{ None = $none; Carried = $carried; Own = $own; Half = $half }
+        }
+        @($answers.None.Keys) | Should -BeExactly @('TenantId')
+        $answers.Carried['DomainSid'] | Should -BeExactly 'S-1-5-21-100-200-300'
+        $answers.Carried.Contains('DomainDnsRoot') | Should -BeFalse -Because 'what the package does not record is not made up'
+        $answers.Own['DomainSid'] | Should -BeExactly 'S-1-5-21-7-8-9'
+        $answers.Own['DomainDnsRoot'] | Should -BeExactly 'read.invalid'
+        $answers.Half['DomainSid'] | Should -BeExactly 'S-1-5-21-7-8-9' -Because 'one record has one source: the half that this run read is not completed with the other half of the package'
+        $answers.Half.Contains('DomainDnsRoot') | Should -BeFalse
+        $entry | Should -Match "-Identity \`$\(if \(Test-PraOrdinalEqual \`$Kind 'Finalize'\) \{ Get-PraCarriedIdentity \}" -Because 'only the Finalize package carries it'
+    }
+}
+Describe 'Release 3.3.1 - a refusal of a module keeps its own advice in the Next steps of a Check, a Preview and an Apply of the Exchange Online part (real main, production Cloud module, synthetic modules that Microsoft never signed)' -Tag 'Release331' {
+    BeforeEach {
+        $runtime = New-GateRuntime -Name 'advice-331' -RealCloud -KeepModuleCheck
+        $env:PRA_GATE_STATE = $runtime.StatePath
+        $env:PSModulePath = $runtime.Modules + ';' + (Join-Path $PSHOME 'Modules')
+        Remove-Module PRA.Directory -Force -ErrorAction SilentlyContinue
+        Get-Module ActiveDirectory -All | Remove-Module -Force -ErrorAction Stop
+        Import-Module (Join-Path $runtime.Modules 'ActiveDirectory\ActiveDirectory.psm1') -Force -Global
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Directory.psm1') -Force -Global
+        $context = New-GateContext $runtime
+        $context.BackupFolder = $runtime.State.BackupFolder
+        $bundles = New-GateSourceBundles $context
+        Remove-Item -LiteralPath $runtime.EventPath -Force -ErrorAction SilentlyContinue
+        Set-GateConfigText $runtime { param($text) $text.Replace("Execution=@{Phase='Both'}", "Execution=@{Phase='Both'}`r`n Cloud=@{TenantId='11111111-2222-3333-4444-555555555555';Organization='contoso.onmicrosoft.com';AppId='app';CertificateThumbprint='ABCDEF0123456789ABCDEF0123456789ABCDEF01'}") }
+    }
+    It 'the Next steps of a refused Exchange Online module say what to do with the module, then how to run the command again: <Case>' -ForEach @(
+        @{ Case = 'a Check'; Arguments = @{ Action = 'Check'; Mode = 'Preview'; Identity = 'user1@gate.invalid'; Expect = 'Provisioned' }; Rerun = '-Action Check' }
+        @{ Case = 'a Recover of the cloud part, Preview'; Arguments = @{ Action = 'Recover'; Mode = 'Preview'; Phase = 'Cloud'; Force = $true; Batch = '<recover>' }; Rerun = '-Action Recover -Phase Cloud' }
+        @{ Case = 'a Recover of the cloud part, Apply'; Arguments = @{ Action = 'Recover'; Mode = 'Apply'; Phase = 'Cloud'; Force = $true; Batch = '<recover>' }; Rerun = '-Action Recover -Phase Cloud' }) {
+        $arguments = $Arguments.Clone()
+        $arguments['ConfigPath'] = $runtime.ConfigPath
+        if ($arguments.ContainsKey('Batch')) { $arguments['Batch'] = $bundles.Recover }
+        $run = Invoke-GateProcess $runtime $arguments -TimeoutSeconds 120
+        $run.ExitCode | Should -Be 1 -Because ($run.Output + $run.Error)
+        $run.Output | Should -Match 'is not validly signed by Microsoft'
+        $steps = @($run.MainResult.NextSteps) -join "`n"
+        $steps | Should -Match 'Install the module again from the PowerShell Gallery and do not edit its files'
+        $steps | Should -Match 'delete it; the folders that PowerShell searches are listed by \$env:PSModulePath'
+        $steps | Should -Match ([regex]::Escape($Rerun))
+        $steps.IndexOf('Install the module again', [StringComparison]::Ordinal) | Should -BeLessThan $steps.IndexOf($Rerun, [StringComparison]::Ordinal) -Because 'the fix comes before the command that runs again'
+        @(Get-GateWrites $runtime).Count | Should -Be 0
+    }
+}
+Describe 'Release 3.3.1 - the plan says how many SendAs holders come only from inheritance and are not reproduced, once, and never blocks (production Directory module, synthetic AD)' -Tag 'Release331' {
+    BeforeEach {
+        $global:PraGate.Runtime = New-GateRuntime -Name 'inherited-331' -Shared13
+        $env:PRA_GATE_STATE = $global:PraGate.Runtime.StatePath
+        $env:PSModulePath = $global:PraGate.Runtime.Modules + ';' + (Join-Path $PSHOME 'Modules')
+        Import-Module ActiveDirectory -Force -Global
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Directory.psm1') -Force -Global
+        $global:PraGate.Context = New-GateContext $global:PraGate.Runtime
+        $global:PraGate.Context.LogFile = Join-Path $global:PraGate.Runtime.Root 'logs\inherited-331.log'
+        # Two accounts that the groups of the fixture do not hold: only an inherited entry can grant them SendAs.
+        $global:PraGateAd.OtherPrincipals = @(1..2 | ForEach-Object { [pscustomobject]@{ DistinguishedName = ('CN=Inherited' + $_ + ',OU=Tests,DC=gate,DC=invalid'); SamAccountName = ('inherited' + $_); UserPrincipalName = ('inherited' + $_ + '@gate.invalid'); objectClass = 'user'; objectSid = ('S-1-5-21-100-200-300-360' + $_) } })
+    }
+    AfterEach { $global:PraGateAd.Remove('InheritedSendAsSids'); $global:PraGateAd.Remove('OtherPrincipals'); $global:PraGateAd.Remove('ThrowSids') }
+    It 'counts the holders that only an inherited SendAs entry grants, names the count and the place of the list, and reproduces nothing of them' {
+        $context = $global:PraGate.Context
+        $base = New-PraPlan $context 'user1' 'Convert'
+        $baseSendAs = @($base.Record.SharedPermissions.SendAs)
+        $baseSendAs | Should -Not -Contain 'inherited1@gate.invalid' -Because 'the holder that only inheritance grants is not an explicit one'
+        @($context['_PraInheritedSendAs'].Keys).Count | Should -Be 0
+        $base.Row.Warnings | Should -Not -Match 'inheritance'
+        $global:PraGateAd.InheritedSendAsSids = @('S-1-5-21-100-200-300-3601', 'S-1-5-21-100-200-300-3001', 'S-1-5-21-100-200-300-3008')
+        $plan = New-PraPlan $context 'user1' 'Convert'
+        @($plan.Record.SharedPermissions.SendAs) | Should -BeExactly $baseSendAs -Because 'an inherited entry is never reproduced'
+        @($context['_PraInheritedSendAs'][[string]$plan.Record.ObjectGuid]) | Should -BeExactly @('inherited1@gate.invalid') -Because 'trustee1 holds an explicit entry too, and trustee8 is an account that the configuration never reproduces'
+        $plan.Row.Warnings | Should -Match 'SendAs holders that come only from inheritance, not reproduced: 1 \(the list is in the log\)'
+        & (Get-Module PRA.Directory) { param($c, $p) Write-PraAdDelta -Context $c -Plan $p } $context $plan
+        $warning = @($context.WarningList | Where-Object { $_.Message -match 'SendAs holder' })
+        $warning.Count | Should -Be 1
+        $warning[0].Message | Should -BeExactly 'user1: 1 SendAs holder comes only from inheritance on premises and is not reproduced in Exchange Online (only the entries of the object itself are). The list is in the log, on the line PERMISSIONS INHERITED SENDAS of this object. Grant SendAs in Exchange Online after the conversion to the ones that must keep it.'
+        $context.Issues.Count | Should -Be 0 -Because 'it is a warning, never an error'
+        [IO.File]::ReadAllText($context.LogFile) | Should -Match '\[DETAIL\] PERMISSIONS INHERITED SENDAS \| user1 \| \(1\) \| inherited1@gate\.invalid'
+    }
+    It 'says holders in the plural, and does not count the accounts that are never reproduced (Domain Admins, SYSTEM)' {
+        $context = $global:PraGate.Context
+        $global:PraGateAd.InheritedSendAsSids = @('S-1-5-21-100-200-300-3601', 'S-1-5-21-100-200-300-3602', 'S-1-5-21-100-200-300-512', 'S-1-5-18', 'S-1-5-21-100-200-300-3008')
+        $plan = New-PraPlan $context 'user1' 'Convert'
+        @($context['_PraInheritedSendAs'][[string]$plan.Record.ObjectGuid]) | Should -BeExactly @('inherited1@gate.invalid', 'inherited2@gate.invalid')
+        & (Get-Module PRA.Directory) { param($c, $p) Write-PraAdDelta -Context $c -Plan $p } $context $plan
+        @($context.WarningList | Where-Object { $_.Message -match '^user1: 2 SendAs holders come only from inheritance on premises and are not reproduced in Exchange Online' }).Count | Should -Be 1
+        [IO.File]::ReadAllText($context.LogFile) | Should -Match 'PERMISSIONS INHERITED SENDAS \| user1 \| \(2\) \| inherited1@gate\.invalid, inherited2@gate\.invalid'
+    }
+    It 'never blocks when an inherited entry cannot be resolved: the capture goes on, the entry is counted as not resolved in the one warning and the row, and one Detail line says which (<Case>)' -ForEach @(
+        @{ Case = 'one of two entries fails'; Sids = @('S-1-5-21-100-200-300-3601', 'S-1-5-21-100-200-300-3602'); Fail = @('3601'); Warning = '^user1: 1 SendAs holder comes only from inheritance on premises and is not reproduced in Exchange Online .*1 inherited entry could not be resolved: the holders behind it are not counted\.$'; Row = 'not reproduced: 1, 1 inherited entry not resolved \(the list is in the log\)' }
+        @{ Case = 'every entry fails'; Sids = @('S-1-5-21-100-200-300-3601', 'S-1-5-21-100-200-300-3602'); Fail = @('3601', '3602'); Warning = '^user1: 2 inherited SendAs entries could not be resolved, so the SendAs holders that come only from inheritance on premises are not known'; Row = 'not reproduced: 0, 2 inherited entries not resolved \(the list is in the log\)' }) {
+        $context = $global:PraGate.Context
+        $base = New-PraPlan $context 'user1' 'Convert'
+        $baseSendAs = @($base.Record.SharedPermissions.SendAs)
+        $global:PraGateAd.InheritedSendAsSids = $Sids
+        $global:PraGateAd.ThrowSids = @($Fail | ForEach-Object { 'S-1-5-21-100-200-300-' + $_ })
+        $plan = New-PraPlan $context 'user1' 'Convert'
+        @($plan.Record.SharedPermissions.SendAs) | Should -BeExactly $baseSendAs
+        $plan.Row.Warnings | Should -Match $Row
+        & (Get-Module PRA.Directory) { param($c, $p) Write-PraAdDelta -Context $c -Plan $p } $context $plan
+        $warning = @($context.WarningList | Where-Object { $_.Message -match 'inherit' })
+        $warning.Count | Should -Be 1
+        $warning[0].Message | Should -Match $Warning
+        $context.Issues.Count | Should -Be 0
+        $log = [IO.File]::ReadAllText($context.LogFile)
+        ([regex]::Matches($log, '\[DETAIL\] PERMISSIONS INHERITED SENDAS UNRESOLVED \| user1 \| S-1-5-21-100-200-300-360\d \| SYNTHETIC: the directory cannot read this trustee\.')).Count | Should -Be $Fail.Count
+    }
+    It 'has no such warning for a mailbox without an inherited SendAs holder, and the wording is the same for any count' -ForEach @(@{ Count = 1; Expect = 'user1: 1 SendAs holder comes only from inheritance on premises and is not reproduced' }, @{ Count = 3; Expect = 'user1: 3 SendAs holders come only from inheritance on premises and are not reproduced' }) {
+        $text = & (Get-Module PRA.Directory) { param($n, $c) Get-PraInheritedSendAsWarning -Name $n -Count $c } 'user1' $Count
+        $text | Should -BeLike ($Expect + '*')
+        $context = $global:PraGate.Context
+        $plan = New-PraPlan $context 'user1' 'Convert'
+        & (Get-Module PRA.Directory) { param($c, $p) Write-PraAdDelta -Context $c -Plan $p } $context $plan
+        @($context.WarningList | Where-Object { $_.Message -match 'come.? only from inheritance' }).Count | Should -Be 0
+    }
+}
+
+Describe 'Release 3.3.1 - the CSV files show a control character as its placeholder, the per-run CSV and the global CSV alike, and keep the guard against a formula (production Common module)' -Tag 'Release331' {
+    BeforeAll { Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global }
+    It 'replaces ESC, BEL, the other C0 controls, the C1 controls and the bidirectional overrides of a cell, keeps a tab and the text around them, and still guards a formula (<Name>)' -ForEach @(
+        @{ Name = 'ESC sequences inside a name'; Text = "pralv$([char]27)]0;PWNED$([char]7)$([char]27)[31mRED$([char]27)[0m@gate.invalid"; Expected = 'pralv<0x1B>]0;PWNED<0x07><0x1B>[31mRED<0x1B>[0m@gate.invalid' }
+        @{ Name = 'C1 controls and DEL'; Text = "a$([char]0x85)b$([char]0x9B)c$([char]0x7F)d$([char]8)e"; Expected = 'a<0x85>b<0x9B>c<0x7F>d<0x08>e' }
+        @{ Name = 'bidirectional overrides'; Text = "x$([char]0x202E)y$([char]0x2066)z"; Expected = 'x<0x202E>y<0x2066>z' }
+        @{ Name = 'a tab is kept'; Text = "a`tb"; Expected = "a`tb" }
+        @{ Name = 'a formula that holds ESC'; Text = "=1+1$([char]27)@gate.invalid"; Expected = "'=1+1<0x1B>@gate.invalid" }
+        @{ Name = 'a space, ESC, then a formula'; Text = " $([char]27)=cmd"; Expected = ' <0x1B>=cmd' }
+        @{ Name = 'a line break'; Text = "line one`r`nline two"; Expected = 'line one<0x0D><0x0A>line two' }) {
+        (ConvertTo-PraCsvCell $Text) | Should -BeExactly $Expected
+    }
+    It 'leaves a null and an empty cell as they are' {
+        ConvertTo-PraCsvCell $null | Should -BeNullOrEmpty
+        ConvertTo-PraCsvCell '' | Should -BeExactly ''
+    }
+    It 'writes the CSV of a run without any raw control character in a cell, and the formula guard in front of a value that starts like a formula' {
+        $runtime = New-GateRuntime -Name 'csv-controls-331'
+        $outcome = InModuleScope PRA.Common -Parameters @{ Runtime = $runtime } {
+            param($Runtime)
+            $context = New-GateContext $Runtime -Mode Preview
+            $first = New-PraRow $context ([pscustomobject]@{ SamAccountName = 'hostile1'; UserPrincipalName = "pralv$([char]27)]0;PWNED$([char]7)$([char]27)[31mRED$([char]27)[2J@gate.invalid"; IsShared = $false })
+            $first.FinalStatus = 'Planned'; $first.Detail = "detail$([char]0x9B)31m"; $context.Rows.Add($first)
+            $second = New-PraRow $context ([pscustomobject]@{ SamAccountName = '=1+1'; UserPrincipalName = '=1+1@gate.invalid'; IsShared = $false })
+            $second.FinalStatus = 'Planned'; $context.Rows.Add($second)
+            $reports = @{ Csv = (Join-Path $Runtime.Root 'reports\controls-331.csv'); Html = '' }
+            $null = New-Item -ItemType Directory -Path (Split-Path $reports.Csv -Parent) -Force
+            Write-PraReport -Context $context -Reports $reports
+            $reports.Csv
+        }
+        $bytes = [IO.File]::ReadAllBytes($outcome)
+        @($bytes | Where-Object { ($_ -lt 32 -and $_ -ne 9 -and $_ -ne 10 -and $_ -ne 13) -or $_ -eq 127 }).Count | Should -Be 0 -Because 'no C0 control character, ESC and BEL included, is left in the file'
+        $text = [Text.Encoding]::UTF8.GetString($bytes)
+        $text.Contains([string][char]0x9B) | Should -BeFalse
+        $text | Should -Match ([regex]::Escape('pralv<0x1B>]0;PWNED<0x07><0x1B>[31mRED<0x1B>[2J@gate.invalid'))
+        $text | Should -Match ([regex]::Escape('detail<0x9B>31m'))
+        $text | Should -Match ([regex]::Escape("`"'=1+1@gate.invalid`""))
+    }
+    It 'writes the global CSV files the same way (Write-PraCsvFile)' {
+        $path = Join-Path $global:PraGate.Root ('csv-controls-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.csv')
+        $rows = New-Object 'Collections.Generic.List[string[]]'
+        $rows.Add([string[]]@("a$([char]27)[31mRED", '=cmd', "tab`there", ''))
+        InModuleScope PRA.Common -Parameters @{ Path = $path; Rows = $rows } { param($Path, $Rows) Write-PraCsvFile -Path $Path -Fields @('A', 'B', 'C', 'D') -Rows $Rows }
+        $bytes = [IO.File]::ReadAllBytes($path)
+        @($bytes | Where-Object { $_ -eq 27 -or $_ -eq 7 }).Count | Should -Be 0
+        @([IO.File]::ReadAllLines($path))[1] | Should -BeExactly "`"a<0x1B>[31mRED`";`"'=cmd`";`"tab`there`";`"`""
+    }
+}
+
+Describe 'Release 3.3.1 - a batch ID that PowerShell would read as a number is quoted in the printed commands, and every printed command gives back the exact ID (entry function, production Common module)' -Tag 'Release331' {
+    BeforeAll {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        function global:Get-G331EntryFunctionText([string]$Name) {
+            $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $global:PraGate.Source 'Invoke-PraRemoteMailbox.ps1'), [ref]$null, [ref]$null)
+            $node = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $Name }, $true)
+            if (-not $node) { throw "Entry function not found: $Name" }
+            $node.Extent.Text
+        }
+        function global:Get-G331BatchElement([string]$Command) {
+            $elements = [Management.Automation.Language.Parser]::ParseInput($Command, [ref]$null, [ref]$null).Find({ param($n) $n -is [Management.Automation.Language.CommandAst] }, $true).CommandElements
+            for ($index = 1; $index -lt ($elements.Count - 1); $index++) {
+                if ($elements[$index] -is [Management.Automation.Language.CommandParameterAst] -and $elements[$index].ParameterName -ceq 'Batch') { return $elements[$index + 1] }
+            }
+        }
+    }
+    AfterAll { Remove-Item -LiteralPath 'Function:\Get-G331EntryFunctionText', 'Function:\Get-G331BatchElement' -ErrorAction SilentlyContinue }
+    It 'ConvertTo-PraBatchArgument leaves bare only an ID that starts with a letter, and quotes every other value (<Id>)' -ForEach @(
+        @{ Id = '96829e48'; Expected = "'96829e48'" }
+        @{ Id = '00123456'; Expected = "'00123456'" }
+        @{ Id = '1234567d'; Expected = "'1234567d'" }
+        @{ Id = '0b101101'; Expected = "'0b101101'" }
+        @{ Id = '12e4abcd'; Expected = "'12e4abcd'" }
+        @{ Id = 'abcd1234'; Expected = 'abcd1234' }
+        @{ Id = 'ABCD1234'; Expected = 'ABCD1234' }
+        @{ Id = "C:\x y\it's\package.zip"; Expected = "'C:\x y\it''s\package.zip'" }
+        @{ Id = "a$([char]0x2019)b"; Expected = "'a$([char]0x2019)$([char]0x2019)b'" }
+    ) {
+        ConvertTo-PraBatchArgument $Id | Should -BeExactly $Expected
+    }
+    It 'the command line of the entry script gives back the exact batch ID as a string, for every action and form (<Id>)' -ForEach @(
+        @{ Id = '96829e48' }, @{ Id = '00123456' }, @{ Id = '1234567d' }, @{ Id = '0b101101' }, @{ Id = '12e4abcd' }, @{ Id = 'abcd1234' }, @{ Id = 'ABCD1234' }
+    ) {
+        . ([scriptblock]::Create((Get-G331EntryFunctionText 'ConvertTo-PraLiteral')))
+        . ([scriptblock]::Create((Get-G331EntryFunctionText 'Get-PraCommandLine')))
+        $script:ConfigPathBound = $false
+        $commands = @(
+            (Get-PraCommandLine -ActionName 'Convert' -PhaseName 'Cloud' -BatchId $Id)
+            (Get-PraCommandLine -ActionName 'Convert' -PhaseName 'AD' -ModeName 'Preview' -BatchId $Id)
+            (Get-PraCommandLine -ActionName 'Recover' -BatchId $Id -OtherServer)
+            (Get-PraCommandLine -ActionName 'Check' -ModeName 'Preview' -BatchId $Id)
+            (Get-PraCommandLine -ActionName 'Finalize' -BatchId $Id -OtherServer)
+        )
+        foreach ($command in $commands) {
+            $element = Get-G331BatchElement $command
+            $element | Should -BeOfType ([Management.Automation.Language.StringConstantExpressionAst]) -Because $command
+            $element.Value | Should -BeOfType ([string]) -Because $command
+            $element.Value | Should -BeExactly $Id -Because $command
+        }
+    }
+    It 'the command that PRA.Common writes without the command line of the entry script gives back the exact batch ID as a string (<Id>)' -ForEach @(
+        @{ Id = '96829e48' }, @{ Id = '00123456' }, @{ Id = '1234567d' }, @{ Id = '0b101101' }, @{ Id = '12e4abcd' }, @{ Id = 'abcd1234' }, @{ Id = 'ABCD1234' }
+    ) {
+        $global:PraGate.G331Context = @{ Action = 'Recover'; Phase = 'Cloud'; BatchId = $Id }
+        try { $command = & (Get-Module PRA.Common) { Get-PraRerunCommand $global:PraGate.G331Context } } finally { $global:PraGate.Remove('G331Context') }
+        $element = Get-G331BatchElement $command
+        $element | Should -BeOfType ([Management.Automation.Language.StringConstantExpressionAst]) -Because $command
+        $element.Value | Should -BeOfType ([string]) -Because $command
+        $element.Value | Should -BeExactly $Id -Because $command
     }
 }

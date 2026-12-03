@@ -48,7 +48,7 @@
 
 .NOTES
     Author  : Nicolas Fabert
-    Version : 3.3.0
+    Version : 3.3.1
 #>
 #Requires -Version 7.6
 Set-StrictMode -Version Latest
@@ -298,6 +298,12 @@ $script:PraExoWorker = {
         if ([string]::IsNullOrWhiteSpace($Upn) -or $Upn -match '[\r\n\x00]') { throw 'Empty or invalid UPN.' }
         return "UserPrincipalName -eq '$($Upn.Replace("'","''"))'"
     }
+    # The REST cmdlets of Exchange Online refuse a quote inside the value of a -Filter, doubled or not. A value that holds an apostrophe (o'brien@contoso.com) is therefore never put in a filter:
+    # the object is read through a selector or an identity, which is a parameter value and cannot change a query.
+    function HasQuote {
+        param([string]$Value)
+        return $Value.Contains("'")
+    }
     # The Exchange Online object of a confirmed account is looked up by the Entra id (its ExternalDirectoryObjectId); the UPN is the key only when no id is known.
     function Confirmed {
         param([string]$Upn)
@@ -385,7 +391,7 @@ $script:PraExoWorker = {
     # Used by the read of one mailbox and by the in-memory match of a bulk read: one rule set.
     function PickInactive {
         param([string]$Upn,[string]$ById,[object[]]$Guids,[bool]$GuidKept,[object[]]$Items)
-        $items=@($Items)
+        $items=@($Items | Where-Object { $null -ne $_ })
         $earlier={ param([int]$Count) @{ Found=$false; Type=$null; Holds=@(); IsInactive=$false; Litigation=$false; RetentionHold=$false; HasAddresses=$false; Addresses=[string[]]@(); EarlierAccount=$true; EarlierCount=$Count } }
         if ($ById) {
             $own = @($items | Where-Object { SameIgnoreCase ([string](V $_ 'ExternalDirectoryObjectId' '')) $ById })
@@ -403,7 +409,8 @@ $script:PraExoWorker = {
             $matching = @($items | Where-Object { InGuidSet (V $_ 'ExchangeGuid' '') $recorded })
             if ($matching.Count -ne 1) {
                 $tellApart = if ($recorded.Count) { ' The mailbox GUID recorded for this object does not tell them apart either.' } else { ' This object has no mailbox GUID recorded (it was not an on-premises mailbox, or the record is older), so nothing tells them apart.' }
-                throw ("Exchange Online has $($items.Count) inactive mailboxes for $Upn and nothing tells which one belongs to this object: the retention cannot be checked for it.$tellApart To list them, run: Get-EXOMailbox -InactiveMailboxOnly -Filter ""$(ExactFilter $Upn)"" -Properties ExternalDirectoryObjectId,ExchangeGuid,WhenSoftDeleted,InPlaceHolds | Format-List Name,ExternalDirectoryObjectId,ExchangeGuid,WhenSoftDeleted,InPlaceHolds. Then check by hand, in the Microsoft Purview portal, the retention of the mailbox of this object.")
+                $listing = if (HasQuote $Upn) { "Get-EXOMailbox -InactiveMailboxOnly -Properties UserPrincipalName,ExternalDirectoryObjectId,ExchangeGuid,WhenSoftDeleted,InPlaceHolds -ResultSize Unlimited | Where-Object { `$_.UserPrincipalName -eq '$($Upn.Replace("'","''"))' } | Format-List" } else { "Get-EXOMailbox -InactiveMailboxOnly -Filter ""$(ExactFilter $Upn)"" -Properties ExternalDirectoryObjectId,ExchangeGuid,WhenSoftDeleted,InPlaceHolds | Format-List" }
+                throw ("Exchange Online has $($items.Count) inactive mailboxes for $Upn and nothing tells which one belongs to this object: the retention cannot be checked for it.$tellApart To list them, run: $listing Name,ExternalDirectoryObjectId,ExchangeGuid,WhenSoftDeleted,InPlaceHolds. Then check by hand, in the Microsoft Purview portal, the retention of the mailbox of this object.")
             }
             $items = $matching
         }
@@ -429,6 +436,39 @@ $script:PraExoWorker = {
             Litigation=[bool](V -Object $m -Name 'LitigationHoldEnabled' -Default $false); RetentionHold=[bool](V -Object $m -Name 'RetentionHoldEnabled' -Default $false)
             HasAddresses=[bool]$hasAddresses; Addresses=[string[]]$addressList; IdentityByUpn=[bool]$InactiveByUpn }
     }
+    function MailboxByUpn {
+        param([string]$Upn,[string[]]$Properties)
+        if ([string]::IsNullOrWhiteSpace($Upn) -or $Upn -match '[\r\n\x00]') { throw 'Empty or invalid UPN.' }
+        try { return @(Get-EXOMailbox -UserPrincipalName $Upn -Properties $Properties -ErrorAction Stop) }
+        catch { if (MissingRecipient $_ $Upn) { return @() }; throw }
+    }
+    # The UPN selector does not narrow a read of the inactive mailboxes, so they are listed and matched here by their whole UPN, ignoring the letter case.
+    function InactiveMailboxByUpn {
+        param([string]$Upn,[string[]]$Properties)
+        if ([string]::IsNullOrWhiteSpace($Upn) -or $Upn -match '[\r\n\x00]') { throw 'Empty or invalid UPN.' }
+        $listedNames = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($name in (@($Properties) + @('UserPrincipalName'))) { if ($name -and -not $listedNames.Contains([string]$name)) { $listedNames.Add([string]$name) } }
+        $listed = @($listedNames)
+        # The listing is read once per property set and the answer is kept by UPN, for the Exchange Online session of the run: an object that is read again (the retention check, then the hold) does not list every inactive mailbox of the tenant again.
+        if ($null -eq (Get-Variable -Name PraInactiveCache -Scope Script -ErrorAction SilentlyContinue) -or $null -eq $script:PraInactiveCache) { $script:PraInactiveCache = @{ Listing = @{}; ByUpn = (New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)) } }
+        $signatureNames = [string[]]@(foreach ($name in $listed) { $name.ToLowerInvariant() })
+        [Array]::Sort($signatureNames, [StringComparer]::Ordinal)
+        $signature = ($signatureNames -join ',')
+        $cacheKey = $signature + '|' + $Upn
+        if ($script:PraInactiveCache.ByUpn.ContainsKey($cacheKey)) { return @($script:PraInactiveCache.ByUpn[$cacheKey]) }
+        if (-not $script:PraInactiveCache.Listing.ContainsKey($signature)) { $script:PraInactiveCache.Listing[$signature] = @(Get-EXOMailbox -InactiveMailboxOnly -Properties $listed -ResultSize Unlimited -ErrorAction Stop) }
+        $found = @($script:PraInactiveCache.Listing[$signature] | Where-Object { SameIgnoreCase ([string](V $_ 'UserPrincipalName' '')) $Upn })
+        $script:PraInactiveCache.ByUpn[$cacheKey] = $found
+        return $found
+    }
+    function RecipientsByName {
+        param([string]$Name)
+        if ([string]::IsNullOrWhiteSpace($Name) -or $Name -match '[\r\n\x00]') { throw 'Empty or invalid recipient name.' }
+        if (-not (HasQuote $Name)) { return @(Get-EXORecipient -Filter "Name -eq '$Name'" -Properties Guid,DistinguishedName,ExternalDirectoryObjectId -ResultSize Unlimited -ErrorAction Stop) }
+        try { $found = @(Get-EXORecipient -Identity $Name -Properties Guid,DistinguishedName,ExternalDirectoryObjectId,Name -ErrorAction Stop) }
+        catch { if (MissingRecipient $_ $Name) { return @() }; throw }
+        return @($found | Where-Object { SameIgnoreCase ([string](V $_ 'Name' '')) $Name })
+    }
     function Mailbox {
         param([string]$Upn,[switch]$Hold)
         $properties = @('RecipientTypeDetails','EmailAddresses','LegacyExchangeDN','ExternalDirectoryObjectId')
@@ -445,10 +485,12 @@ $script:PraExoWorker = {
                 $items = @()
             }
         }
+        elseif (HasQuote $Upn) { $items = @(MailboxByUpn $Upn $properties) }
         else { $items = @(Get-EXOMailbox -Filter (ExactFilter $Upn) -Properties $properties -ResultSize Unlimited -ErrorAction Stop) }
         $inactiveByUpn = $false
         if ($Hold -and $items.Count -eq 0) {
-            $candidates = @(Get-EXOMailbox -Filter (ExactFilter $Upn) -Properties $properties -ResultSize Unlimited -InactiveMailboxOnly -ErrorAction Stop)
+            # The candidates are always an array: the value of an `if` that outputs nothing is $null, and PickInactive would then count one item.
+            $candidates = @(if (HasQuote $Upn) { InactiveMailboxByUpn $Upn $properties } else { Get-EXOMailbox -Filter (ExactFilter $Upn) -Properties $properties -ResultSize Unlimited -InactiveMailboxOnly -ErrorAction Stop })
             $recordedGuids = V $P 'MailboxGuids' @()
             $pick = PickInactive $Upn $byId $recordedGuids ([bool](V $P 'GuidKept' $false)) $candidates
             if ($null -ne $pick.Earlier) { return $pick.Earlier }
@@ -520,6 +562,8 @@ $script:PraExoWorker = {
         foreach ($group in @($groups)) {
             $attribute = [string](V $group 'Attribute' ''); $value = [string](V $group 'Value' '')
             if ($attribute -notmatch '\ACustomAttribute([1-9]|1[0-5])\z' -or [string]::IsNullOrWhiteSpace($value) -or $value -match '[\r\n\x00]') { throw 'Invalid retention tag filter.' }
+            # A tag value with an apostrophe cannot be written in the filter: the rows of this group are left to the read of one mailbox.
+            if (HasQuote $value) { continue }
             $tagFilter = "($attribute -eq '$($value.Replace("'","''"))')"
             $rowsValue = V $group 'Rows' @()
             $rowList = @($rowsValue)
@@ -529,7 +573,8 @@ $script:PraExoWorker = {
                 $seenName = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
                 foreach ($row in $chunk) {
                     $rowUpn = [string](V $row 'Upn' '')
-                    if ([string]::IsNullOrWhiteSpace($rowUpn) -or $rowUpn -match '[\r\n\x00]' -or -not $seenName.Add($rowUpn)) { continue }
+                    # A UPN with an apostrophe cannot be written in the filter: it is left out here (one such object never fails the others) and read on its own.
+                    if ([string]::IsNullOrWhiteSpace($rowUpn) -or $rowUpn -match '[\r\n\x00]' -or (HasQuote $rowUpn) -or -not $seenName.Add($rowUpn)) { continue }
                     $names.Add("(UserPrincipalName -eq '$($rowUpn.Replace("'","''"))')")
                 }
                 if (-not $names.Count) { continue }
@@ -653,7 +698,13 @@ $script:PraExoWorker = {
             }
             return (@($actualEntries | Where-Object { -not $_.Inherited -and (SameIgnoreCase $_.Control 'Allow') }).Count -gt 0)
         }
-        $mb = @(if (Confirmed $Upn) { Get-Mailbox -Identity (Confirmed $Upn) -ErrorAction Stop } else { Get-Mailbox -Filter (ExactFilter $Upn) -ResultSize Unlimited -ErrorAction Stop })
+        $mb = @(if (Confirmed $Upn) { Get-Mailbox -Identity (Confirmed $Upn) -ErrorAction Stop }
+            elseif (HasQuote $Upn) {
+                # The filter of the REST cmdlets refuses a quote: the mailbox is read by its identity, which is the UPN, and the UPN is compared whole.
+                try { @(Get-Mailbox -Identity $Upn -ErrorAction Stop | Where-Object { SameIgnoreCase ([string](V $_ 'UserPrincipalName' '')) $Upn }) }
+                catch { if (MissingRecipient $_ $Upn) { @() } else { throw } }
+            }
+            else { Get-Mailbox -Filter (ExactFilter $Upn) -ResultSize Unlimited -ErrorAction Stop })
         if ($mb.Count -ne 1) { throw "Mailbox not unique for the SendOnBehalf read: $Upn" }
         $behalfOid=[string](V $mb[0] 'ExternalDirectoryObjectId' '')
         if ($behalfOid -and -not (SameIgnoreCase $behalfOid $Target.ObjectId)) { throw "The mailbox of the SendOnBehalf read is not the confirmed Exchange Online recipient: $Upn" }
@@ -663,8 +714,7 @@ $script:PraExoWorker = {
             $ids = @([string]$delegate, [string](V $delegate 'DistinguishedName'), [string](V $delegate 'ObjectGuid'))
             if (@($ids | Where-Object { $_ -and (InSetIgnoreCase $_ $Recipient.Keys) }).Count) { return $true }
             # Exchange Online can return an ADObjectId as a Name: exact resolution, an ambiguity stops.
-            $name = ([string]$delegate).Replace("'","''")
-            $resolved = @(Get-EXORecipient -Filter "Name -eq '$name'" -Properties Guid,DistinguishedName,ExternalDirectoryObjectId -ResultSize Unlimited -ErrorAction Stop)
+            $resolved = @(RecipientsByName ([string]$delegate))
             if ($resolved.Count -gt 1) { throw "SendOnBehalf delegate not unique: $delegate" }
             foreach ($r in $resolved) {
                 foreach ($key in @('Guid','DistinguishedName','ExternalDirectoryObjectId')) {
@@ -1283,6 +1333,7 @@ function Get-PraExoPolicyRefusal {
     if ($allSigned) { $steps += $trust }
     $Context['NextSteps'] = $steps
     $Context['NextOnFailure'] = $true
+    $Context['ModuleAdvice'] = @($Context['NextSteps'])
     return ($text + $original)
 }
 
@@ -1323,10 +1374,11 @@ function Get-PraFileSignatureFact {
     return [pscustomobject]@{ Status = $status; Signer = [string]$signer; Root = $root }
 }
 
-function Test-PraExoModuleSignature {
-    <# Checks the files of an ExchangeOnlineManagement folder that PowerShell 7 runs or loads: every script and data file (.psd1, .psm1, .ps1, .ps1xml) and every .dll outside the reference assemblies (a folder named ref) and the .NET Framework copies (a folder named netFramework). Each must have a Valid signature whose certificate chain ends at a Microsoft root certificate (the thumbprints of the Microsoft root certificate authorities of 2010 and 2011, the ECC roots of 2017 and 2018 and the identity verification root of 2020); the one exception is Newtonsoft.Json.dll signed by the .NET Foundation (the name of its certificate is read as data). Returns Ok, Checked (the number of files) and Problems (the first ones, 'relative path: status'). #>
+function Test-PraModuleSignature {
+    <# Checks the files of a module folder (ExchangeOnlineManagement, Microsoft.Graph.Authentication, Microsoft.Graph.Users) that PowerShell 7 runs or loads: every script and data file (.psd1, .psm1, .ps1, .ps1xml) and every .dll outside the reference assemblies (a folder named ref), the .NET Framework copies (a folder named netFramework, or Dependencies\Desktop) that only Windows PowerShell loads. Each must have a Valid signature whose certificate chain ends at a Microsoft root certificate (the thumbprints of the Microsoft root certificate authorities of 2010 and 2011, the ECC roots of 2017 and 2018 and the identity verification root of 2020). Two files are accepted on another ground, each by its name and in its place: Newtonsoft.Json.dll signed by the .NET Foundation (the name of its certificate is read as data), and Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll, which Microsoft publishes unsigned and whose SHA-256 must be the one pinned for the version of the module (Get-PraPinnedModuleFileHash) or one listed in Security.AcceptedModuleFileHashes (-AcceptedHash). The answer also lists such files that were refused (UnknownFiles: Relative, Sha256). Returns Ok, Checked (the number of files) and Problems (the first ones, 'relative path: status'). #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$ModuleBase)
+    param([Parameter(Mandatory)][string]$ModuleBase, [string]$Module = '', [string]$Version = '', [string[]]$AcceptedHash = @())
+    $unknown = New-Object 'Collections.Generic.List[object]'
     $roots = @('3B1EFD3A66EA28B16697394703A72CA340A05BD5', '8F43288AD272F3103B6FB1428485EA3014C0BCFE', '999A64C37FF47D9FAB95F14769891460EEC4C3C5', '06F1AA330B927B753A40E68CDF22E34BCBEF3352', 'F40042E2E5F7E8EF8189FED15519AECE42C3BFA2')
     $problems = New-Object 'Collections.Generic.List[string]'
     $checked = 0
@@ -1342,6 +1394,7 @@ function Test-PraExoModuleSignature {
             $skip = $false
             for ($index = 0; $index -lt $segments.Count - 1; $index++) {
                 if ($segments[$index].Equals('ref', [StringComparison]::OrdinalIgnoreCase) -or $segments[$index].Equals('netFramework', [StringComparison]::OrdinalIgnoreCase)) { $skip = $true }
+                if ($index -gt 0 -and $segments[$index].Equals('Desktop', [StringComparison]::OrdinalIgnoreCase) -and $segments[$index - 1].Equals('Dependencies', [StringComparison]::OrdinalIgnoreCase)) { $skip = $true }
             }
             if ($skip) { continue }
         }
@@ -1349,45 +1402,86 @@ function Test-PraExoModuleSignature {
         $fact = Get-PraFileSignatureFact -Path $file
         $trusted = (Test-PraOrdinalEqual ([string]$fact.Status) 'Valid') -and (Test-PraOrdinalIn ([string]$fact.Root) $roots -IgnoreCase)
         if (-not $trusted -and (Test-PraOrdinalEqual ([string]$fact.Status) 'Valid') -and (Test-PraOrdinalIgnoreCaseEqual ([IO.Path]::GetFileName($file)) 'Newtonsoft.Json.dll') -and (Test-PraOrdinalEqual ([string]$fact.Signer) 'Json.NET (.NET Foundation)')) { $trusted = $true }
+        if (-not $trusted -and (Test-PraOrdinalEqual ([string]$fact.Status) 'NotSigned') -and (Test-PraOrdinalIgnoreCaseEqual $relative 'Dependencies\Core\Microsoft.Graph.Authentication.Loader.dll')) {
+            # Published unsigned: accepted only when its SHA-256 is the one pinned for this version of the module, or one that the operator accepted.
+            $hash = ''
+            try { $hash = [string](Get-FileHash -LiteralPath $file -Algorithm SHA256 -ErrorAction Stop).Hash } catch { $hash = '' }
+            $pinned = if ($Module -and $Version) { Get-PraPinnedModuleFileHash -Module $Module -Version $Version -Relative $relative } else { '' }
+            if ($hash -and (($pinned -and (Test-PraOrdinalIgnoreCaseEqual $hash $pinned)) -or (Test-PraOrdinalIgnoreCaseIn $hash @($AcceptedHash)))) { $trusted = $true }
+            elseif ($hash) { $unknown.Add([pscustomobject]@{ Relative = $relative; Sha256 = $hash.ToUpperInvariant() }) }
+        }
         if (-not $trusted) { $problems.Add(('{0}: {1}' -f $relative, $(if (Test-PraOrdinalEqual ([string]$fact.Status) 'Valid') { 'signed by a publisher that is not Microsoft' } else { [string]$fact.Status }))) }
     }
-    return [pscustomobject]@{ Ok = ($problems.Count -eq 0 -and $checked -gt 0); Checked = $checked; Problems = @($problems | Select-Object -First 5); ProblemCount = $problems.Count }
+    return [pscustomobject]@{ Ok = ($problems.Count -eq 0 -and $checked -gt 0); Checked = $checked; Problems = @($problems | Select-Object -First 5); ProblemCount = $problems.Count; UnknownFiles = @($unknown.ToArray()) }
 }
 
-function Get-PraExoModuleCandidate {
-    <# The installed ExchangeOnlineManagement modules (Get-Module -ListAvailable), as PowerShell 7 finds them. #>
+function Get-PraModuleCandidate {
+    <# The installed copies of a module (Get-Module -ListAvailable), in the order in which PowerShell 7 finds them in the module path. #>
     [CmdletBinding()]
-    param()
-    return @(Get-Module -ListAvailable -Name 'ExchangeOnlineManagement' -ErrorAction SilentlyContinue)
+    param([Parameter(Mandatory)][string]$Name)
+    return @(Get-Module -ListAvailable -Name $Name -SkipEditionCheck -ErrorAction SilentlyContinue)
 }
 
-function Get-PraExoVerifiedModule {
-    <# The ExchangeOnlineManagement that a child process may import by its full path while the execution policy is AllSigned: the highest installed version at Exo.MinModuleVersion or later, whose files all have a valid Microsoft signature (see Test-PraExoModuleSignature). The answer is kept for the run. A module that is missing or not validly signed stops the run with an error and Next steps: the child would run with -ExecutionPolicy Bypass and the policy would no longer judge it. #>
+function Get-PraVerifiedModule {
+    <# The copy of a module that the tool may import by its full path: the highest installed version at -MinimumVersion or later, or exactly -RequiredVersion, and when several folders hold that version, the first one in the module path (the one that PowerShell would import by name). All the files of that folder must have a valid Microsoft signature (see Test-PraModuleSignature). The answer is kept for the run. A module that is missing or not validly signed stops the run with an error and Next steps, before anything is imported or sent to Microsoft 365: a copy of the same name and version placed earlier in the module path, in a folder that a user can write to, would otherwise run inside the tool. #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][hashtable]$Context)
-    $exo = Get-PraValue $Context.Config 'Exo' @{}
-    $minimum = [version][string](Get-PraValue $exo 'MinModuleVersion' '3.10.1')
+    param([Parameter(Mandatory)][hashtable]$Context, [Parameter(Mandatory)][string]$Name, [version]$MinimumVersion, [version]$RequiredVersion)
+    $pickKey = ('{0}|{1}|{2}' -f $Name, $MinimumVersion, $RequiredVersion).ToLowerInvariant()
+    if (-not $Context.ContainsKey('ModulePicked')) { $Context['ModulePicked'] = @{} }
+    if ($Context['ModulePicked'].ContainsKey($pickKey)) { return $Context['ModulePicked'][$pickKey] }
     $pick = $null
-    foreach ($candidate in @(Get-PraExoModuleCandidate)) {
-        if ([version]$candidate.Version -ge $minimum -and ($null -eq $pick -or [version]$candidate.Version -gt [version]$pick.Version)) { $pick = $candidate }
+    foreach ($candidate in @(Get-PraModuleCandidate -Name $Name)) {
+        $version = [version]$candidate.Version
+        if ($null -ne $RequiredVersion) { if ([version]$version -eq [version]$RequiredVersion) { $pick = $candidate; break } }
+        elseif ($version -ge $MinimumVersion -and ($null -eq $pick -or $version -gt [version]$pick.Version)) { $pick = $candidate }
     }
+    $install = if ($null -ne $RequiredVersion) { 'Install-Module {0} -RequiredVersion {1} -Force -Scope AllUsers' -f $Name, $RequiredVersion } else { 'Install-Module {0} -MinimumVersion {1} -Force -Scope AllUsers' -f $Name, $MinimumVersion }
     if ($null -eq $pick) {
-        $Context['NextSteps'] = @(('Install ExchangeOnlineManagement {0} or later from the PowerShell Gallery (the tool never installs modules): Install-Module ExchangeOnlineManagement -MinimumVersion {0} -Scope AllUsers, in a window opened as administrator, then run the same command again.' -f $minimum))
+        $wanted = if ($null -ne $RequiredVersion) { [string]$RequiredVersion } else { '{0} or later' -f $MinimumVersion }
+        $Context['NextSteps'] = @(('Install {0} {1} from the PowerShell Gallery (the tool never installs modules): {2}, in a window opened as administrator, then run the same command again.' -f $Name, $wanted, $install))
         $Context['NextOnFailure'] = $true
-        throw ('ExchangeOnlineManagement {0} or later is not installed, and the execution policy AllSigned needs the tool to check its signature before the Exchange Online child process uses it. Nothing was sent to Exchange Online.' -f $minimum)
+        $Context['ModuleAdvice'] = @($Context['NextSteps'])
+        throw ('{0} {1} is not installed, and the tool checks the signature of a module before it imports it. No sign-in or call was made with it.' -f $Name, $wanted)
     }
     $module = $pick
     $key = ([string]$module.Path).ToLowerInvariant()
-    if (-not $Context.ContainsKey('ExoModuleVerified')) { $Context['ExoModuleVerified'] = @{} }
-    if (-not $Context['ExoModuleVerified'].ContainsKey($key)) { $Context['ExoModuleVerified'][$key] = Test-PraExoModuleSignature -ModuleBase ([string]$module.ModuleBase) }
-    $check = $Context['ExoModuleVerified'][$key]
+    if (-not $Context.ContainsKey('ModuleVerified')) { $Context['ModuleVerified'] = @{} }
+    if (-not $Context['ModuleVerified'].ContainsKey($key)) { $Context['ModuleVerified'][$key] = Test-PraModuleSignature -ModuleBase ([string]$module.ModuleBase) -Module $Name -Version ([string]$module.Version) -AcceptedHash @(Get-PraList (Get-PraValue (Get-PraValue $Context 'Config' @{}) 'Security' @{}) 'AcceptedModuleFileHashes') }
+    $check = $Context['ModuleVerified'][$key]
     if (-not $check.Ok) {
-        $Context['NextSteps'] = @(('Install the module again from the PowerShell Gallery and do not edit its files: Install-Module ExchangeOnlineManagement -MinimumVersion {0} -Force -Scope AllUsers, in a window opened as administrator, then run the same command again.' -f $minimum),
+        $Context['NextSteps'] = @(('Install the module again from the PowerShell Gallery and do not edit its files: {0}, in a window opened as administrator. If the folder named in the error is a copy that you did not install (one that sits earlier in the module path than the installed copy), delete it; the folders that PowerShell searches are listed by $env:PSModulePath. Then run the same command again.' -f $install),
             'If a file of Microsoft is reported as not valid only because this computer does not trust the Microsoft root certificates, fix that first: the tool cannot judge a module that Windows does not trust.')
+        $unknownFiles = @(Get-PraList $check 'UnknownFiles')
+        if ($unknownFiles.Count) {
+            $unknownFile = $unknownFiles[0]
+            $Context['NextSteps'] = @($Context['NextSteps']) + @(Get-PraUnsignedFileAdvice -Module $Name -Version ([string]$module.Version) -Relative $unknownFile.Relative -Sha256 $unknownFile.Sha256 -Pinned (Get-PraPinnedModuleFileHash -Module $Name -Version ([string]$module.Version) -Relative $unknownFile.Relative) -ModuleBase ([string]$module.ModuleBase))
+        }
         $Context['NextOnFailure'] = $true
-        throw ('ExchangeOnlineManagement {0} ({1}) is not validly signed by Microsoft: {2} problem(s) in {3} file(s), first: {4}. Under the execution policy AllSigned the Exchange Online child process runs with -ExecutionPolicy Bypass, so the tool imports only a module whose files it has checked itself. Nothing was started and nothing was sent to Exchange Online.' -f $module.Version, [string]$module.ModuleBase, $check.ProblemCount, $check.Checked, (@($check.Problems) -join '; '))
+        $Context['ModuleAdvice'] = @($Context['NextSteps'])
+        throw ('{0} {1} ({2}) is not validly signed by Microsoft: {3} problem(s) in {4} file(s), first: {5}. The tool imports only a module whose files it has checked itself, so that a copy of the same name and version placed earlier in the module path cannot run in it. The module was not imported and no sign-in or call was made with it.' -f $Name, $module.Version, [string]$module.ModuleBase, $check.ProblemCount, $check.Checked, (@($check.Problems) -join '; '))
     }
-    return [pscustomobject]@{ ManifestPath = [string]$module.Path; Version = [string]$module.Version; MinimumVersion = [string]$minimum }
+    $answer = [pscustomobject]@{ Name = $Name; ManifestPath = [string]$module.Path; ModuleBase = [string]$module.ModuleBase; Version = [string]$module.Version; MinimumVersion = $(if ($null -ne $MinimumVersion) { [string]$MinimumVersion } else { '' }) }
+    $Context['ModulePicked'][$pickKey] = $answer
+    return $answer
+}
+
+function Get-PraExoVerifiedModule {
+    <# The ExchangeOnlineManagement that this run may import by its full path (in this process or in the child process): the highest installed version at Exo.MinModuleVersion or later, whose files have been checked (see Get-PraVerifiedModule). #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context)
+    $exo = Get-PraValue $Context.Config 'Exo' @{}
+    return (Get-PraVerifiedModule -Context $Context -Name 'ExchangeOnlineManagement' -MinimumVersion ([version][string](Get-PraValue $exo 'MinModuleVersion' '3.10.1')))
+}
+
+function Import-PraVerifiedModule {
+    <# Imports a module returned by Get-PraVerifiedModule by its full manifest path and refuses to go on when the module that is loaded is not that folder (or when another copy of the same name is loaded too). #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Module)
+    Import-Module -Name ([string]$Module.ManifestPath) -ErrorAction Stop
+    $loaded = @(Get-Module -Name ([string]$Module.Name))
+    if ($loaded.Count -ne 1 -or -not (Test-PraOrdinalIgnoreCaseEqual ([string]$loaded[0].ModuleBase) ([string]$Module.ModuleBase))) {
+        throw ('The {0} module that is loaded is not the one that the tool checked ({1}). Close this window and start the tool in a new PowerShell 7 window.' -f $Module.Name, $Module.ModuleBase)
+    }
 }
 
 function Get-PraExoChildFolderPath {
@@ -1496,9 +1590,8 @@ function Invoke-PraExoSubprocess {
     $allSigned = Test-PraOrdinalIgnoreCaseEqual ([string]$policy.Effective) 'AllSigned'
     $byGroupPolicy = $allSigned -and [bool]$policy.Enforced
     if ($byGroupPolicy -and (Test-PraOrdinalIgnoreCaseEqual $startMode 'File')) { throw (Get-PraExoPolicyRefusal -Context $Context -Policy $policy -Mode 'File') }
-    # Under AllSigned the child runs with -ExecutionPolicy Bypass (file start) or is refused by the policy: either way the tool judges the module itself, before any child starts.
-    $verified = $null
-    if ($allSigned -and -not $byGroupPolicy) { $verified = Get-PraExoVerifiedModule -Context $Context }
+    # The child imports ExchangeOnlineManagement by the full path of a copy whose files the tool has checked, before any child starts. Under AllSigned that matters even more: the child runs with -ExecutionPolicy Bypass (file start) or is refused by the policy, so the tool judges the module itself.
+    $verified = Get-PraExoVerifiedModule -Context $Context
     $id = [guid]::NewGuid().ToString('N')
     $appliedPath=Join-Path ([IO.Path]::GetTempPath()) ('praexo_'+$id+'.applied.json')
     $progressPath=Join-Path ([IO.Path]::GetTempPath()) ('praexo_'+$id+'.progress.jsonl')
@@ -1508,7 +1601,7 @@ function Invoke-PraExoSubprocess {
     $request = @{ Protocol=1; Id=$id; Operation=$Operation; Params=$Params; Permit=$Permit; AppliedPath=$appliedPath; ProgressPath=$progressPath; ConnectedPath=$connectedPath
         TenantId=(Get-PraValue $cloud 'TenantId' ''); DisableWAM=(Get-PraValue (Get-PraValue $Context.Config 'Exo' @{}) 'DisableWAM' $false)
         AppId=(Get-PraValue $cloud 'AppId' ''); Thumb=(Get-PraValue $cloud 'CertificateThumbprint' ''); Org=(Get-PraValue $cloud 'Organization' '')
-        ExoManifest=$(if ($null -ne $verified) { [string]$verified.ManifestPath } else { '' }); ExoMinVersion=$(if ($null -ne $verified) { [string]$verified.MinimumVersion } else { '' }) }
+        ExoManifest=[string]$verified.ManifestPath; ExoMinVersion=[string]$verified.MinimumVersion }
     $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($request | ConvertTo-Json -Depth 12 -Compress)))
     $child = @'
 [IO.File]::WriteAllText('__STARTED__','1')
@@ -1527,12 +1620,10 @@ __ERRORDETAIL__
 try {
     $cfg = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__REQUEST__')) | ConvertFrom-Json -DateKind String -ErrorAction Stop
     if ($cfg.Protocol -ne 1 -or $cfg.Id -notmatch '^[a-f0-9]{32}\z') { throw 'Invalid Exchange Online request.' }
-    if ($cfg.ExoManifest) {
-        Import-Module -Name $cfg.ExoManifest -MinimumVersion $cfg.ExoMinVersion -ErrorAction Stop
-        $imported=@(Get-Module -Name ExchangeOnlineManagement | Where-Object { [string]::Equals([string]$_.ModuleBase,[IO.Path]::GetDirectoryName([string]$cfg.ExoManifest),[StringComparison]::OrdinalIgnoreCase) })
-        if ($imported.Count -ne 1 -or @(Get-Module -Name ExchangeOnlineManagement).Count -ne 1) { throw 'The Exchange Online module that is loaded is not the one that the tool checked.' }
-    }
-    else { Import-Module ExchangeOnlineManagement -ErrorAction Stop }
+    if (-not $cfg.ExoManifest) { throw 'The Exchange Online module that the tool checked was not given to the child process.' }
+    Import-Module -Name $cfg.ExoManifest -MinimumVersion $cfg.ExoMinVersion -ErrorAction Stop
+    $imported=@(Get-Module -Name ExchangeOnlineManagement | Where-Object { [string]::Equals([string]$_.ModuleBase,[IO.Path]::GetDirectoryName([string]$cfg.ExoManifest),[StringComparison]::OrdinalIgnoreCase) })
+    if ($imported.Count -ne 1 -or @(Get-Module -Name ExchangeOnlineManagement).Count -ne 1) { throw 'The Exchange Online module that is loaded is not the one that the tool checked.' }
     if (@(Get-ConnectionInformation -ErrorAction Stop).Count) { throw 'The Exchange Online child process is not clean.' }
     $connect=@{ AppId=$cfg.AppId; CertificateThumbprint=$cfg.Thumb; Organization=$cfg.Org; ShowBanner=$false; ErrorAction='Stop' }
     if ($cfg.DisableWAM) {
@@ -1681,6 +1772,63 @@ function Invoke-PraExo {
     return $result
 }
 
+function Get-PraGraphOptionMarkerPath {
+    <# The file that keeps the value of the Microsoft Graph option DisableLoginByWAM from before a sign-in of this tool, next to the file of the option itself (the .mg folder of the profile of the user; GraphOptionFolder of the context puts it elsewhere). #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([hashtable]$Context = @{})
+    $folder = [string](Get-PraValue $Context 'GraphOptionFolder' '')
+    if (-not $folder) { $folder = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.mg' }
+    return (Join-Path $folder 'pra-graphoption-restore.json')
+}
+
+function Write-PraGraphOptionMarker {
+    <# Keeps the value to put back, before the option is changed: a console window that is closed during the sign-in never runs the code that puts it back. A failure is a Detail line, never a stop. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context, [Parameter(Mandatory)][bool]$Previous)
+    $path = Get-PraGraphOptionMarkerPath -Context $Context
+    try {
+        $null = New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force -ErrorAction Stop
+        [IO.File]::WriteAllText($path, ([ordered]@{ Previous = $Previous } | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false)))
+    }
+    catch { $null = Write-PraLog -Context $Context -Message ('The value of the Microsoft Graph option DisableLoginByWAM could not be kept before the sign-in ({0}): if this window is closed during the sign-in, put the option back with Set-MgGraphOption -DisableLoginByWAM ${1}.' -f $_.Exception.Message, $Previous) -Level Detail }
+}
+
+function Remove-PraGraphOptionMarker {
+    <# Deletes the marker once the option is back to its value. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context)
+    try { [IO.File]::Delete((Get-PraGraphOptionMarkerPath -Context $Context)) } catch { $null = $_ }
+}
+
+function Restore-PraGraphOption {
+    <# A marker is there only when a sign-in of this tool was cut short before it put the Microsoft Graph option DisableLoginByWAM back: the option is put back to the value that the marker keeps, then the marker is deleted. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Context)
+    $path = Get-PraGraphOptionMarkerPath -Context $Context
+    if (-not [IO.File]::Exists($path)) { return }
+    $previous = $null
+    try { $previous = (Get-PraValue ([IO.File]::ReadAllText($path) | ConvertFrom-Json -DateKind String) 'Previous' $null) } catch { $previous = $null }
+    if ($previous -isnot [bool]) {
+        Remove-PraGraphOptionMarker -Context $Context
+        $null = Write-PraLog -Context $Context -Message ('The file {0} did not hold the value of the Microsoft Graph option DisableLoginByWAM: it was deleted and the option was left as it is.' -f $path) -Level Detail
+        return
+    }
+    try {
+        Microsoft.Graph.Authentication\Set-MgGraphOption -DisableLoginByWAM $previous
+        Remove-PraGraphOptionMarker -Context $Context
+        $null = Write-PraLog -Context $Context -Message ('The Microsoft Graph option DisableLoginByWAM was put back to {0}: an earlier sign-in of this tool was cut short before it could do it.' -f $previous) -Level Detail
+    }
+    catch { $null = Write-PraLog -Context $Context -Message ('The Microsoft Graph option DisableLoginByWAM could not be put back to {0} from {1}: {2}' -f $previous, $path, $_.Exception.Message) -Level Detail }
+}
+
+function Show-PraSignInNotice {
+    <# Tells the person where an interactive sign-in is waiting: one line in the console window of the engine child that the window started in its own console (PRA_OWN_CONSOLE; its standard streams are redirected, so nothing else would show there). #>
+    param([Parameter(Mandatory)][string]$Service, [Parameter(Mandatory)][bool]$Browser)
+    if (-not [string]::Equals([string]$env:PRA_OWN_CONSOLE, '1', [StringComparison]::Ordinal)) { return }
+    if ($Browser) { Write-PraConsoleNotice ('{0} sign-in: complete it on the Microsoft page that opens in your browser (Exo.DisableWAM = $true). This window waits for you; close it to cancel the run.' -f $Service) }
+    else { Write-PraConsoleNotice ('{0} sign-in: a Microsoft sign-in window may open and can be hidden behind other windows: look for it in the taskbar. Exo.DisableWAM = $true signs in through the browser instead. This window waits for you; close it to cancel the run.' -f $Service) }
+}
 function Connect-PraCloudSession {
     param([hashtable]$Context,[bool]$NeedGraph,[bool]$NeedExo)
     $s = Get-PraCloudSession $Context; $cloud=Get-PraValue $Context.Config 'Cloud' @{}
@@ -1690,18 +1838,45 @@ function Connect-PraCloudSession {
     if ([bool]$app -ne [bool]$thumb) { throw 'Certificate sign-in incomplete: set both Cloud.AppId and Cloud.CertificateThumbprint.' }
     if ($NeedGraph -and $s.Graph) { Assert-PraGraphSession $Context }
     if ($NeedExo -and $s.Exo) { $null=Invoke-PraExo -Context $Context -Operation Probe }
+    # The Exchange Online module is checked before anything is signed in to, so that a refused copy stops the run before the Graph sign-in too.
+    $exoModule = $null
+    if ($NeedExo -and -not $s.Exo) {
+        $Context.CurrentOperation='Connect-ExchangeOnline'
+        $exoModule = Get-PraExoVerifiedModule -Context $Context
+        $script:PraInactiveCache = $null
+    }
     # Graph is connected before Exchange Online.
     if ($NeedGraph -and -not $s.Graph) {
         $Context.CurrentOperation='Connect-MgGraph'
         # ONE version of every Graph module: the highest that exists for all of them, at the minimum or later.
-        $modules = Get-PraCloudModuleReport -MinExo ([string](Get-PraValue (Get-PraValue $Context.Config 'Exo' @{}) 'MinModuleVersion' '3.10.1'))
+        $modules = Get-PraCloudModuleReport -MinExo ([string](Get-PraValue (Get-PraValue $Context.Config 'Exo' @{}) 'MinModuleVersion' '3.10.1')) -AcceptedHash @(Get-PraList (Get-PraValue $Context.Config 'Security' @{}) 'AcceptedModuleFileHashes')
         if (-not $modules.Graph.Ok) { throw $modules.Graph.Message }
         $graphVersion = [version]$modules.Graph.Version
-        Import-Module Microsoft.Graph.Authentication -RequiredVersion $graphVersion -ErrorAction Stop
-        Import-Module Microsoft.Graph.Users -RequiredVersion $graphVersion -ErrorAction Stop
+        Write-PraGraphSkippedNotice -Context $Context -Skipped @(Get-PraList $modules.Graph 'Skipped') -UsedVersion $graphVersion
+        foreach ($graphModule in @('Microsoft.Graph.Authentication', 'Microsoft.Graph.Users')) { Import-PraVerifiedModule -Module (Get-PraVerifiedModule -Context $Context -Name $graphModule -RequiredVersion $graphVersion) }
+        Restore-PraGraphOption -Context $Context
         if ($null -ne (Microsoft.Graph.Authentication\Get-MgContext -ErrorAction Stop)) { throw 'A Microsoft Graph session already exists in this console: run the tool in a new PowerShell 7 window.' }
         $connect=@{ TenantId=$tenant; ContextScope='Process'; NoWelcome=$true; ErrorAction='Stop' }
         if ($app) { $connect.ClientId=$app; $connect.CertificateThumbprint=$thumb } else { $connect.Scopes=@('User.Read.All') }
+        $wamChanged=$false; $wamPrevious=$false
+        if (-not $app) {
+            # Exo.DisableWAM is the one opt-in for the browser sign-in: Exchange Online gets -DisableWAM, Microsoft Graph gets its own option.
+            # The Graph option is kept by the module in the profile of the user: it is read, set for this sign-in only, and put back after it.
+            $disableWam=Get-PraValue (Get-PraValue $Context.Config 'Exo' @{}) 'DisableWAM' $false
+            if ($disableWam -isnot [bool]) { throw 'Exo.DisableWAM must be $true or $false.' }
+            $wamPrevious=[bool](Get-PraValue (Microsoft.Graph.Authentication\Get-MgGraphOption) 'DisableLoginByWAM' $false)
+            $wamWanted = $disableWam
+            if ([bool]$wamPrevious -ne [bool]$disableWam) {
+                # A marker that is still there keeps the value of an earlier sign-in that could not be put back: it is never overwritten, and the option is left as it is for this run.
+                $markerPath = Get-PraGraphOptionMarkerPath -Context $Context
+                if ([IO.File]::Exists($markerPath)) {
+                    $wamWanted = $wamPrevious
+                    $null = Write-PraLog -Context $Context -Level Detail -Message ('The Microsoft Graph option DisableLoginByWAM is left as it is for this sign-in: the file {0} still keeps the value to put back from an earlier sign-in, and it is not overwritten. Delete it, or put the option back with Set-MgGraphOption -DisableLoginByWAM, once you have checked the value.' -f $markerPath)
+                }
+                else { Write-PraGraphOptionMarker -Context $Context -Previous $wamPrevious; Microsoft.Graph.Authentication\Set-MgGraphOption -DisableLoginByWAM $disableWam; $wamChanged=$true }
+            }
+            Show-PraSignInNotice -Service 'Microsoft Graph' -Browser $wamWanted
+        }
         $s.GraphAttempted=$true
         try { Microsoft.Graph.Authentication\Connect-MgGraph @connect | Out-Null }
         catch {
@@ -1710,7 +1885,13 @@ function Connect-PraCloudSession {
             }
             throw
         }
-        finally { $s.GraphContext=Microsoft.Graph.Authentication\Get-MgContext -ErrorAction Stop }
+        finally {
+            if ($wamChanged) {
+                try { Microsoft.Graph.Authentication\Set-MgGraphOption -DisableLoginByWAM $wamPrevious; Remove-PraGraphOptionMarker -Context $Context }
+                catch { $null = Write-PraLog -Context $Context -Message ('The Microsoft Graph option DisableLoginByWAM could not be put back to {0} (it is kept in the .mg folder of your profile): {1}' -f $wamPrevious, $_.Exception.Message) -Level Warning }
+            }
+            $s.GraphContext=Microsoft.Graph.Authentication\Get-MgContext -ErrorAction Stop
+        }
         $s.Graph=$true
         Assert-PraGraphSession $Context
         $null = Write-PraLog -Context $Context -Message ('Microsoft Graph connected ({0}, tenant verified)' -f $(if ($app) { 'certificate' } else { [string](Get-PraValue $s.GraphContext 'Account' 'interactive') })) -Level Success
@@ -1728,7 +1909,7 @@ function Connect-PraCloudSession {
             $probe = Invoke-PraExo $Context 'Probe'
             if ((Get-PraValue $probe 'Connected' $false) -ne $true) { throw 'Exchange Online child process connection not confirmed.' }
         } else {
-            try { Import-Module ExchangeOnlineManagement -MinimumVersion $min -ErrorAction Stop }
+            try { Import-PraVerifiedModule -Module $exoModule }
             catch {
                 if (Test-PraExoSecurityError $_) {
                     $state = Get-PraExecutionPolicyState; $detail = Get-PraExoErrorDetail $_
@@ -1753,6 +1934,7 @@ function Connect-PraCloudSession {
                 if (-not (Get-Command Connect-ExchangeOnline -ErrorAction Stop).Parameters.ContainsKey('DisableWAM')) { throw 'Exo.DisableWAM is not supported by this ExchangeOnlineManagement.' }
                 $connect.DisableWAM=$true
             }
+            if (-not $app) { Show-PraSignInNotice -Service 'Exchange Online' -Browser $disableWam }
             $s.ExoAttempted=$true; $s.OwnedExoIds=$null
             try { Connect-ExchangeOnline @connect | Out-Null }
             catch {
@@ -2548,7 +2730,9 @@ function Get-PraRetentionHoldDecision {
     $h=$Hold
     $Row.CloudMailbox=[bool](Get-PraValue $h 'Found' $false)
     if ([bool](Get-PraValue $h 'EarlierAccount' $false)) {
-        $note=('{0}: not this object''s mailbox. Exchange Online has an inactive mailbox with this UPN, but it belongs to an earlier account (another ExternalDirectoryObjectId than the account confirmed for this object, or another mailbox GUID than the one recorded for it), so its retention does not count for this object. To see it, run: Get-EXOMailbox -InactiveMailboxOnly -Filter "UserPrincipalName -eq ''{1}''" -Properties ExternalDirectoryObjectId,ExchangeGuid,WhenSoftDeleted | Format-List Name,ExternalDirectoryObjectId,ExchangeGuid,WhenSoftDeleted' -f $HoldUpn, $HoldUpn.Replace("'","''"))
+        $listing = if ($HoldUpn.Contains("'")) { 'Get-EXOMailbox -InactiveMailboxOnly -Properties UserPrincipalName,ExternalDirectoryObjectId,ExchangeGuid,WhenSoftDeleted -ResultSize Unlimited | Where-Object { $_.UserPrincipalName -eq ''' + $HoldUpn.Replace("'","''") + ''' } | Format-List' }
+            else { 'Get-EXOMailbox -InactiveMailboxOnly -Filter "UserPrincipalName -eq ''' + $HoldUpn + '''" -Properties ExternalDirectoryObjectId,ExchangeGuid,WhenSoftDeleted | Format-List' }
+        $note=('{0}: not this object''s mailbox. Exchange Online has an inactive mailbox with this UPN, but it belongs to an earlier account (another ExternalDirectoryObjectId than the account confirmed for this object, or another mailbox GUID than the one recorded for it), so its retention does not count for this object. To see it, run: {1} Name,ExternalDirectoryObjectId,ExchangeGuid,WhenSoftDeleted' -f $HoldUpn, $listing)
         Write-PraItem -Context $Context -Status Warn -Text $note
         $Row.Warnings=([string](Get-PraValue $Row 'Warnings' '') + '; ' + $note).Trim(' ',';')
         throw (Get-PraRetentionVerdictError -Kind NoMailbox -Message 'No mailbox of this object to retain: the only inactive mailbox with this UPN is not this object''s mailbox (it belongs to an earlier account). Retention: Found=False; EarlierAccount=True')
@@ -2832,10 +3016,10 @@ function Test-PraRetentionCoverage {
 Export-ModuleMember -Function Initialize-PraCloudPreflight,Invoke-PraCloudPhase,Invoke-PraRetentionCheck,Test-PraRetentionCoverage,Close-PraCloudSession
 
 # SIG # Begin signature block
-# MIImKgYJKoZIhvcNAQcCoIImGzCCJhcCAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# MIImKwYJKoZIhvcNAQcCoIImHDCCJhgCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCmOhYcq6REbc7Y
-# jjBNrTAmGIlEvlGm0Eeb4M8IPyrQ3qCCDW8wggZyMIIEWqADAgECAghkM1HTxzif
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCD4KEvF36mN0+l/
+# 0/9D3P4zneSLysQOmf3cMw7O8Sa8W6CCDW8wggZyMIIEWqADAgECAghkM1HTxzif
 # CDANBgkqhkiG9w0BAQsFADB8MQswCQYDVQQGEwJVUzEOMAwGA1UECAwFVGV4YXMx
 # EDAOBgNVBAcMB0hvdXN0b24xGDAWBgNVBAoMD1NTTCBDb3Jwb3JhdGlvbjExMC8G
 # A1UEAwwoU1NMLmNvbSBSb290IENlcnRpZmljYXRpb24gQXV0aG9yaXR5IFJTQTAe
@@ -2907,28 +3091,28 @@ Export-ModuleMember -Function Initialize-PraCloudPreflight,Invoke-PraCloudPhase,
 # ULeH38N0Vr83psiJVuBSxQyt5nRVrpYz7FACq5gtXELkyViq/rGOlJKaRrgQ6WWq
 # eoIXqKhVFAdP/jAEm2M8ezoVYsUgPyKY2OcuecV9coulAcxUIUydx6qYiOfsGj5u
 # Dy7l4aYjvB771wkUMzUQwxzcDYXJtMMTaWRe6n9EemR67jc73u5CJyFg3PfA5WR1
-# wZislcdCZuS6MYIYETCCGA0CAQEwgYwweDELMAkGA1UEBhMCVVMxDjAMBgNVBAgM
+# wZislcdCZuS6MYIYEjCCGA4CAQEwgYwweDELMAkGA1UEBhMCVVMxDjAMBgNVBAgM
 # BVRleGFzMRAwDgYDVQQHDAdIb3VzdG9uMREwDwYDVQQKDAhTU0wgQ29ycDE0MDIG
 # A1UEAwwrU1NMLmNvbSBDb2RlIFNpZ25pbmcgSW50ZXJtZWRpYXRlIENBIFJTQSBS
 # MQIQBof4ljXihJpmCqqt2mhAWzANBglghkgBZQMEAgEFAKCBhDAYBgorBgEEAYI3
 # AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEEMBwGCisG
-# AQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDoO/5O6acz
-# 7GFl6Duzr/5OZP8X6sjQQGp4fKsNQ0OsbjANBgkqhkiG9w0BAQEFAASCAgBvKPpY
-# zHHWIz+4meVFdIVrpX0Xdho7sw8GIKW9Sc8YHc/u0wvSgjOexqSWV0ItSQi+SCaw
-# v+yGeDQkczq+3IxyeWUmF+vBfmz+AuUi56iIKLjCOskchvfwfYkKkC4CByIJUukP
-# twnKTnCVzj+0eV74Ihv7WGFY/88pSYCH9aIcZQeDNj3aLGDk68YOH6yq3w344Ye4
-# TmTeG2lSnGvl+0giLdCR4romrgdcOpwLvtosMvgf8odRoW/L+njRsdzFHtE3ODc4
-# 2c+l8yG3ZNk93gMrikfzSKvHJqQSpRDCuXHkYeO+KB0khFHoNWr6eKruRq7MESVW
-# U7MTDZu7y6gY0D2c4EqzmH8MvDJb7u2bxercEbSgTh/gDpNoQd+li2EZ6EtMz9GW
-# IFzI8kd+oEQqD0yXaUmHN3h9G2l8j5O8cwqGJa6Ha4doAwdH4HK/UtMYC9lAZxLg
-# NW8Mte8FGlufqsfGD4s8FhXpPbVSkJoDtd+0uByOL2ncjNSS+Oy3lFwCF59YDVED
-# DNBthe05kcrJSrflk6mJG+DKaA1ndLCk4B5XDh8kQomKPEaF1EXXO5yk9LWtbn4d
-# hBoyXIvFp2GAuqUszLOrZYfuU1nF44Yi3SoY7DKr6vPHNIyzZFvsxD3LNSJ5s+Lc
-# 0S/nwnEVsVqlth7vswDUJgynTIrr8hrSf4yXCqGCFM4wghTKBgorBgEEAYI3AwMB
-# MYIUujCCFLYGCSqGSIb3DQEHAqCCFKcwghSjAgEDMQ0wCwYJYIZIAWUDBAIBMIGJ
+# AQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBpBBNoZDUf
+# rSsCyMSZlUkBRYB1Sfw0k4uPnVTlOnL1bDANBgkqhkiG9w0BAQEFAASCAgA0Y0FJ
+# S0iLnOkiivp1AcETtYQuJQBlZao31TJ+kiji5bNQC9gvSxXUUxCgdVNEzvKitBAt
+# 3nK9D8Tb+gh/KL9cdxzuH1PUZ3bPmR7WH6MSOzFzUqHrzrM7H1njq/hNal7WoATF
+# XgTzMbfL+ytQ2WEhyocujT83IRgdhnggcde5knK4zXBmzE6YbZh2Vlfbk09x9M/A
+# BZyucDQ9Td+BiTLEm6CIP3le5E48Xzx1j+8d6w87IAALWdHQQfDk8UAz3EnoXAvy
+# OHs5tR54atciVw6K9qASqj5puRnqjIB8s/4F5f12PmBj7EG6hRaSgY3+QCsbsoB7
+# 9rfA0T7py593HeM9Zs0x+E+09HtXnqti0CGW27q0H559Vm9Ej59VU4GJI6bMcxFo
+# yaJjamrPMxgf8YdxDCI1UjmTDK7q989gEOi0hF6JaNUtu91Oj/rZGkrrZQ2tmzGF
+# MHBkP0Udh+f8N825fnzf570gMFoyK5ameiU+xhB0uoBNHlHBD7OvUQ0qlA/dCBJU
+# o3jMUtr4zJaE0O+cYMD/e+9yaJdIxIh07nxs4PGTnGIT43kkAUU/nmDgIn6THUBT
+# eRIIrtnLnJUG633KootqquD+QILGF7PIxeqoNucITaBPa/SzSRu0wJj2tzo2O8kv
+# 6mbx18N8Oa/H8hSRwmRgnIet3vRwYb/NzmAUYKGCFM8wghTLBgorBgEEAYI3AwMB
+# MYIUuzCCFLcGCSqGSIb3DQEHAqCCFKgwghSkAgEDMQ0wCwYJYIZIAWUDBAIBMIGJ
 # BgsqhkiG9w0BCRABBKB6BHgwdgIBAQYMKwYBBAGCqTABAwYBMDEwDQYJYIZIAWUD
-# BAIBBQAEIJSpJ21ySMdVrng16zFlCdMIVNNXsj+bSRw393JeMGQiAggplKhuam85
-# yRgPMjAyNjExMjgxNDMxNDlaMAMCAQECEDPJs6OY6X+hCnEMU4/v2TWgghGnMIIE
+# BAIBBQAEIPU2VZs/5W+ufwjy59DreS0hHB2hvaulQ8TS0E0VBFzmAggFGMrGRsXH
+# dRgPMjAyNjEyMDIxMDA5MDNaMAMCAQECEFtOhRrU/YDnvec9bEeOkN6gghGnMIIE
 # 8zCCAtugAwIBAgIQVEP4N71a7hgBhHK4XNqO4zANBgkqhkiG9w0BAQsFADByMQsw
 # CQYDVQQGEwJVUzEOMAwGA1UECAwFVGV4YXMxEDAOBgNVBAcMB0hvdXN0b24xETAP
 # BgNVBAoMCFNTTCBDb3JwMS4wLAYDVQQDDCVTU0wuY29tIFRpbWVzdGFtcGluZyBJ
@@ -3023,17 +3207,17 @@ Export-ModuleMember -Function Initialize-PraCloudPreflight,Invoke-PraCloudPhase,
 # rDMtXndUg3qhJL4pA3ZUlo7w5lM5ml+A7ijr/3Gk2v4QRoDeE2ShmTXdHgtqo8L/
 # fT119mYcETycE2NYGRXsBl3N0rzDsHRr8P3TrprqhRrX04iS0P7eQ+lDxgS3yhGn
 # 3OzWGhDt9Gf2x1qe0/qdhFAVOkXxzMZz4Uat6xsAfzX0+/m8GEKW5Ojw/HY+kLvV
-# wzSPOzGCAlYwggJSAgEBMIGGMHIxCzAJBgNVBAYTAlVTMQ4wDAYDVQQIDAVUZXhh
+# wzSPOzGCAlcwggJTAgEBMIGGMHIxCzAJBgNVBAYTAlVTMQ4wDAYDVQQIDAVUZXhh
 # czEQMA4GA1UEBwwHSG91c3RvbjERMA8GA1UECgwIU1NMIENvcnAxLjAsBgNVBAMM
 # JVNTTC5jb20gVGltZXN0YW1waW5nIElzc3VpbmcgUlNBIENBIDICEFRD+De9Wu4Y
 # AYRyuFzajuMwCwYJYIZIAWUDBAIBoIIBYDAaBgkqhkiG9w0BCQMxDQYLKoZIhvcN
-# AQkQAQQwHAYJKoZIhvcNAQkFMQ8XDTI2MTEyODE0MzE0OVowKAYJKoZIhvcNAQk0
-# MRswGTALBglghkgBZQMEAgGhCgYIKoZIzj0EAwIwLwYJKoZIhvcNAQkEMSIEIG6E
-# oqPsGf/Xp2eWejQD0gr5c1GJt+oGGePHoM0REukzMIHIBgsqhkiG9w0BCRACLzGB
+# AQkQAQQwHAYJKoZIhvcNAQkFMQ8XDTI2MTIwMjEwMDkwM1owKAYJKoZIhvcNAQk0
+# MRswGTALBglghkgBZQMEAgGhCgYIKoZIzj0EAwIwLwYJKoZIhvcNAQkEMSIEIHWX
+# 7DqwAGZhu/bdqfrHvco0V38CxOM3QtlJO5aDDk73MIHIBgsqhkiG9w0BCRACLzGB
 # uDCBtTCBsjCBrwQgV0/qF6r6XnxqK5sIyZixc15FCzhzykTmokygkw5j87AwgYow
 # dqR0MHIxCzAJBgNVBAYTAlVTMQ4wDAYDVQQIDAVUZXhhczEQMA4GA1UEBwwHSG91
 # c3RvbjERMA8GA1UECgwIU1NMIENvcnAxLjAsBgNVBAMMJVNTTC5jb20gVGltZXN0
 # YW1waW5nIElzc3VpbmcgUlNBIENBIDICEFRD+De9Wu4YAYRyuFzajuMwCgYIKoZI
-# zj0EAwIERzBFAiEA4A2RarHH+VSLyjnZTb8RajL2F8m9sPxjGG8s6YKOSf8CICLr
-# 8DfRUDxL9KSbwLi8sRpZN3lnBtpEwAKGnWAqHpwD
+# zj0EAwIESDBGAiEAhT7+05xEl/JJEPGcHME0ec0QqKamA7LaI+BvpjEOAj8CIQDa
+# 9sScfec9HLZJBq/02DKxyoAG0en+O/LLyMgZJNHZtg==
 # SIG # End signature block

@@ -180,7 +180,7 @@
 
 .NOTES
     Author     : Nicolas Fabert
-    Version    : 3.3.0
+    Version    : 3.3.1
     Requires   : PowerShell 7.6 or later (pwsh.exe; Windows PowerShell 5.1 is refused), RSAT ActiveDirectory,
                  ExchangeOnlineManagement 3.10.1+, Microsoft.Graph.Authentication and Microsoft.Graph.Users 2.41.1+ in one same
                  version (cloud part), ADSync (sync; through the Windows PowerShell compatibility layer when local).
@@ -532,7 +532,7 @@ function Get-PraCommandLine {
     $keepSelector = { param([string]$Name) (-not $Only) -or (Test-PraOrdinalIgnoreCaseEqual $Only $Name) }
     if ($PhaseName) { $parts += "-Phase $PhaseName" }
     if ((Test-PraOrdinalIgnoreCaseEqual $ModeName 'Apply')) { $parts += '-Mode Apply' }
-    if ($BatchId) { $parts += $(if ($BatchId -match '^[0-9a-fA-F]+\z') { "-Batch $BatchId" } else { '-Batch ' + (ConvertTo-PraLiteral $BatchId) }) }
+    if ($BatchId) { $parts += '-Batch ' + (ConvertTo-PraBatchArgument $BatchId) }
     # -KeepSelection: the objects of this run, for the next phase or the other server (the batch of a subset names all its objects): the account and the scope, as that phase reads them.
     if ($KeepSelection -and -not $KeepFilters) {
         $selected = Get-PraSelectionIdentity
@@ -817,6 +817,24 @@ function Copy-PraBackupBundle {
     }
 }
 
+function Get-PraPackageIdentity {
+    <# What the package that this run imported records of its domain (DomainSid, DomainDnsRoot), or $null when this run imported no package. It is kept in the context and comes from the result of the import. #>
+    return (Get-PraValue $context 'PackageIdentity' $null)
+}
+
+function Get-PraCarriedIdentity {
+    <# The tenant and the domain that this run knows, and, when this server read no domain at all (the cloud server has no domain controller), the domain that the package it imported records: what the AD server then compares. #>
+    $identity = Get-PraRunIdentity -Context $context
+    # One record has one source: the domain of the package is carried only when this run read neither key itself.
+    if ($null -ne (Get-PraPackageIdentity) -and -not $identity.Contains('DomainSid') -and -not $identity.Contains('DomainDnsRoot')) {
+        foreach ($key in @('DomainSid', 'DomainDnsRoot')) {
+            $carried = [string](Get-PraValue (Get-PraPackageIdentity) $key '')
+            if ($carried) { $identity[$key] = $carried }
+        }
+    }
+    return $identity
+}
+
 function Save-PraFinalizePackage {
     <#
     .SYNOPSIS
@@ -845,7 +863,7 @@ function Save-PraFinalizePackage {
         SourceBackupFile = [IO.Path]::GetFileName($context.Source.Path); SourceBackupHash = $context.Source.Hash
         StateFile = [IO.Path]::GetFileName($proof.Path); StateHash = $proof.Hash; Items = $items
     }
-    $runIdentity = Get-PraRunIdentity -Context $context
+    $runIdentity = Get-PraCarriedIdentity
     foreach ($identityKey in @($runIdentity.Keys)) { $manifest[[string]$identityKey] = [string]$runIdentity[$identityKey] }
     Write-PraImmutableFile $path ($manifest | ConvertTo-Json -Depth 20) -Protect
     Write-PraImmutableFile ($path + '.sha256') (Get-PraHash $path)
@@ -1050,14 +1068,36 @@ function Write-PraBatchOrigin {
         Compares a batch with the configuration and the domain of this run, warns for each difference, and stops the run before any write when the operator turned Transfer.RequireConfigMatch or Transfer.RequireSameDomain on.
         A Preview that would stop says so and puts the stop among the blockers of the Apply.
     #>
-    param([Parameter(Mandatory)]$Source, [switch]$IdentityOnly)
+    param([Parameter(Mandatory)]$Source, [switch]$IdentityOnly, [switch]$DomainRead)
     $origin = Test-PraBatchOrigin -Context $context -Source $Source -IdentityOnly:$IdentityOnly -ResolveGroups:(-not $IdentityOnly)
     $context.BatchOrigin = $origin
-    foreach ($line in @($origin.ConfigMatch) + @($origin.Identity)) { Write-PraItem -Context $context -Status Warn -Icon Config -Text $line }
+    # The domain that the transfer package records, against the domain that this run has now read from its domain controller (a package without those keys is not compared).
+    $packageDomain = @(if ($null -ne (Get-PraPackageIdentity)) { Get-PraIdentityDifference -Recorded (Get-PraPackageIdentity) -Current (Get-PraRunIdentity -Context $context) -What 'package' -Only @('DomainSid', 'DomainDnsRoot') })
+    # A run that connected to Active Directory and still has no domain to compare with cannot say whether the package comes from this domain.
+    $domainUnread = ''; $domainUnreadStop = ''
+    if ($DomainRead -and $null -ne (Get-PraPackageIdentity)) {
+        $recordedDomain = @(@([string](Get-PraValue (Get-PraPackageIdentity) 'DomainDnsRoot' ''), [string](Get-PraValue (Get-PraPackageIdentity) 'DomainSid' '')) | Where-Object { $_ })
+        $runDomain = Get-PraRunIdentity -Context $context
+        $kinds = @(@('DomainSid', 'SID'), @('DomainDnsRoot', 'DNS name'))
+        $recordedKinds = @($kinds | Where-Object { [string](Get-PraValue (Get-PraPackageIdentity) $_[0] '') } | ForEach-Object { $_[1] })
+        $runKinds = @($kinds | Where-Object { $runDomain.Contains($_[0]) } | ForEach-Object { $_[1] })
+        $comparable = @($kinds | Where-Object { [string](Get-PraValue (Get-PraPackageIdentity) $_[0] '') -and $runDomain.Contains($_[0]) }).Count
+        if ($recordedKinds.Count -and $runKinds.Count -and -not $comparable) {
+            $domainUnread = 'This package records only the {0} of its domain ({1}), but this run could read only the {2} of the domain of its Active Directory server ({3}), so the two could not be compared. Check that the account can read the whole domain (the Detail line of the log says what could not be read), or use a package written by this version, then run the same command again. Transfer.RequireSameDomain = $true makes this a refusal.' -f ($recordedKinds -join ' and '), $recordedDomain[0], ($runKinds -join ' and '), (@($kinds | Where-Object { $runDomain.Contains($_[0]) } | ForEach-Object { [string]$runDomain[$_[0]] })[0])
+            $domainUnreadStop = 'Transfer.RequireSameDomain is on and this run read only the {0} of the domain of its Active Directory server while the package records only the {1}, so it cannot check the domain that the package records' -f ($runKinds -join ' and '), ($recordedKinds -join ' and ')
+        }
+        elseif ($recordedDomain.Count -and -not $runKinds.Count) {
+            $domainUnreadStop = 'Transfer.RequireSameDomain is on and this run could not read the domain of its Active Directory server, so it cannot check the domain that the package records'
+            $domainUnread = 'This package records the domain {0}, but this run could not read the domain of its Active Directory server, so the two were not compared. Check that the server can be reached and that the account can read the domain (the Detail line of the log says why it could not be read), then run the same command again. Transfer.RequireSameDomain = $true makes this a refusal.' -f $recordedDomain[0]
+        }
+    }
+    foreach ($line in @($origin.ConfigMatch) + @($origin.Identity) + $packageDomain + @($domainUnread | Where-Object { $_ })) { Write-PraItem -Context $context -Status Warn -Icon Config -Text $line }
     $transfer = $context.Config.Transfer
     $stops = New-Object 'Collections.Generic.List[string]'
     if (@($origin.ConfigMatch).Count -and [bool]$transfer.RequireConfigMatch) { $stops.Add('Transfer.RequireConfigMatch is on and the batch does not match this configuration (' + $origin.ConfigMatch[0] + ')') }
     if (@($origin.Identity).Count -and [bool]$transfer.RequireSameDomain) { $stops.Add('Transfer.RequireSameDomain is on and the batch comes from another tenant or domain (' + $origin.Identity[0] + ')') }
+    if ($packageDomain.Count -and [bool]$transfer.RequireSameDomain) { $stops.Add('Transfer.RequireSameDomain is on: ' + $packageDomain[0].TrimEnd('.')) }
+    if ($domainUnread -and [bool]$transfer.RequireSameDomain) { $stops.Add($domainUnreadStop) }
     Stop-PraBatchOrigin -Stop $stops.ToArray()
 }
 
@@ -1177,7 +1217,7 @@ function Publish-PraTransferPackage {
         else { $selectedScope = if ($selectedIdentity -or -not (Test-PraSelectionNarrows)) { '' } else { Get-PraSelectionScope } }
         $selection = @{ Identity = $selectedIdentity; Scope = $selectedScope }
         $package = New-PraTransferPackage -Kind $Kind -Environment $context.Config.Environment -BatchId $BatchId -Folders $Folders `
-            -OutboxFolder (Join-Path $context.BackupFolder 'Outbox') -NextCommand $(if ($command.Length -le 1000) { $command } else { '' }) -ToolVersion $context.Version -Identity (Get-PraRunIdentity -Context $context) -Selection $selection
+            -OutboxFolder (Join-Path $context.BackupFolder 'Outbox') -NextCommand $(if ($command.Length -le 1000) { $command } else { '' }) -ToolVersion $context.Version -Identity $(if (Test-PraOrdinalEqual $Kind 'Finalize') { Get-PraCarriedIdentity } else { Get-PraRunIdentity -Context $context }) -Selection $selection
         $context.TransferPackage = $package.Path; $context.TransferPackageKind = $Kind; $context.TransferPackageFingerprint = [string]$package.Fingerprint
         $context.TransferPackageIdentity = [string]$selection.Identity; $context.TransferPackageScope = [string]$selection.Scope
         Write-PraItem -Context $context -Status Ok -Icon Batch -Text ('Transfer package {0} written ({1}, checksums verified)' -f $package.Name, (Format-PraByteSize $package.SizeBytes)) -Detail $package.Path
@@ -1274,7 +1314,8 @@ function Test-PraCloudModuleAvailable {
         Apply, Check and phase Cloud (they sign in): the run STOPS here, with nothing changed. Preview of phase Both (it does not sign in): a warning.
     #>
     $context.CurrentOperation = 'Check-CloudModules'
-    $report = Get-PraCloudModuleReport -MinExo ([string]$context.Config.Exo.MinModuleVersion)
+    $report = Get-PraCloudModuleReport -MinExo ([string]$context.Config.Exo.MinModuleVersion) -AcceptedHash @(Get-PraList $context.Config.Security 'AcceptedModuleFileHashes')
+    if ($report.Graph.Ok) { Write-PraGraphSkippedNotice -Context $context -Skipped @(Get-PraList $report.Graph 'Skipped') -UsedVersion ([string]$report.Graph.Version) }
     if ($report.Ok) {
         Write-PraItem -Context $context -Status Ok -Icon Cloud -Text ('Cloud modules: Microsoft Graph {0} (Authentication and Users), ExchangeOnlineManagement {1}' -f $report.Graph.Version, $report.Exo.Version)
         return
@@ -1411,7 +1452,7 @@ function Invoke-PraRetentionGate {
         Write-PraItem -Context $context -Status Info -Icon Cloud -Text ('Retention: the Exchange Online part of the Convert is not recorded as complete for {0} of the {1} object(s) that carry the retention tag. They are checked like the others, on purpose: the licence group that the Convert adds gives a mailbox as soon as Entra Connect has synchronised, with or without that part, and the Recover removes the licence again. When Exchange Online has no mailbox for an object, the check says so (no mailbox, nothing to retain) and the Recover goes on.' -f $cloudNotDone.Count, $rows.Count)
     }
     $needGraph = -not (Test-PraOrdinalIgnoreCaseEqual ([string]$context.Config.Cloud.IdentityCheck) 'Off')
-    $report = Get-PraCloudModuleReport -MinExo ([string]$context.Config.Exo.MinModuleVersion)
+    $report = Get-PraCloudModuleReport -MinExo ([string]$context.Config.Exo.MinModuleVersion) -AcceptedHash @(Get-PraList $context.Config.Security 'AcceptedModuleFileHashes')
     $modulesOk = $report.Exo.Ok -and ($report.Graph.Ok -or -not $needGraph)
     $isAd = (Test-PraOrdinalIgnoreCaseEqual $effectivePhase 'AD')
     $certificate = [bool][string]$context.Config.Cloud.AppId
@@ -1474,14 +1515,14 @@ function Invoke-PraRetentionGate {
             $accepted = [pscustomobject]@{ Path = [string]$item.Path; Sha256 = [string]$item.Sha256; CreatedUtc = $item.CreatedUtc; PolicyGuid = [string[]]@($item.PolicyGuid); ObjectCount = [int]$item.ObjectCount }
             $hours = ([DateTime]::UtcNow - $item.CreatedUtc).TotalHours.ToString('0.#', [Globalization.CultureInfo]::InvariantCulture)
             $policyNamed = if ([string]$context.Config.Retention.PolicyGuid) { '' } else { ' (policy {0}, as the proof names it: Retention.PolicyGuid is not set on this server)' -f $(if (@($accepted.PolicyGuid).Count) { @($accepted.PolicyGuid) -join ', ' } else { 'none recorded' }) }
-            Write-PraItem -Context $context -Status Ok -Icon Cloud -Text ('Retention: accepted from the retention proof {0} ({1} hours old, written by a Check on the cloud server): the {2} object(s) that carry the retention tag are covered{3}' -f [IO.Path]::GetFileName($accepted.Path), $hours, $rows.Count, $policyNamed)
+            Write-PraItem -Context $context -Status Ok -Icon Cloud -Text ('Retention: accepted from the retention proof {0} ({1} hours old, written by a Check on the cloud server): the {2} object(s) that carry the retention tag are covered or have no mailbox to retain{3}' -f [IO.Path]::GetFileName($accepted.Path), $hours, $rows.Count, $policyNamed)
             $detail = 'SHA-256 {0}, created {1} UTC, policy {2}, {3} object(s)' -f $accepted.Sha256, $accepted.CreatedUtc.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture), $(if (@($accepted.PolicyGuid).Count) { @($accepted.PolicyGuid) -join ', ' } else { '(none recorded)' }), $accepted.ObjectCount
             $signInFailed = [bool](Get-PraValue $answer 'SignInFailed' $false)
             Write-PraItem -Context $context -Status $(if ($signInFailed) { 'Warn' } else { 'Info' }) -Icon Cloud -Text ('Exchange Online could not be asked by this run: {0} The proof: {1}.' -f ([string]$answer.StopReason).Trim(), $detail)
             $context.RetentionProofAccepted = [object[]]@($accepted)
             Write-PraLog -Context $context -Message ('Retention proof accepted: {0} | SHA-256 {1} | created {2} UTC | policy {3} | {4} object(s) | live check: {5}' -f $accepted.Path, $accepted.Sha256, $accepted.CreatedUtc.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture), (@($accepted.PolicyGuid) -join ','), $accepted.ObjectCount, ([string]$answer.StopReason -replace '\s+', ' ')) -Level Detail
             if ($proof.Duplicates) { Write-PraLog -Context $context -Message ('{0} copy(ies) of the retention proof were found in the folders and counted once' -f $proof.Duplicates) -Level Detail }
-            Write-PraItem -Context $context -Status Info -Icon Cloud -Text ('Retention proof used: {0}, fingerprint {1}, {2} hours old, {3} of {4} object(s) covered in the proof, {5} object(s) needed by this Recover. Route: the proof stood in for the live answer of Exchange Online.' -f [IO.Path]::GetFileName($accepted.Path), (Format-PraFingerprint $accepted.Sha256), $hours, [int]$proof.CoveredCount, [int]$accepted.ObjectCount, $rows.Count)
+            Write-PraItem -Context $context -Status Info -Icon Cloud -Text ('Retention proof used: {0}, fingerprint {1}, {2} hours old, {3} of {4} object(s) covered or without a mailbox in the proof, {5} object(s) needed by this Recover. Route: the proof stood in for the live answer of Exchange Online.' -f [IO.Path]::GetFileName($accepted.Path), (Format-PraFingerprint $accepted.Sha256), $hours, ([int]$proof.CoveredCount + [int]$proof.NoMailboxCount), [int]$accepted.ObjectCount, $rows.Count)
             Write-PraLog -Context $context -Message ('Retention proof route: fingerprint {0} | folder {1} | {2} hours old | policy named in the configuration: {3}' -f (Format-PraFingerprint $accepted.Sha256), (Split-Path $accepted.Path -Parent), $hours, $(if ([string]$context.Config.Retention.PolicyGuid) { 'yes' } else { 'no' })) -Level Detail
             if (-not $certificate) { Write-PraItem -Context $context -Status Warn -Icon Cloud -Text 'The retention proof stood in for a live answer because this configuration has no certificate sign-in (Cloud.AppId and Cloud.CertificateThumbprint): the proof is a file that anyone who can write to the Inbox or Outbox folder can make. Set the certificate sign-in so that this server asks Exchange Online itself, or set Retention.RequireLiveCheck = $true to refuse the proof route.' }
             if ($Force -and -not $certificate -and -not $script:FromWindow) { Write-PraItem -Context $context -Status Warn -Icon Cloud -Text 'The retention proof stood in for a live answer because -Force was given: without -Force, a console run signs in to Exchange Online and the answer is live. Run the Recover at a console without -Force, or use the certificate sign-in, to ask Exchange Online yourself.' }
@@ -1732,7 +1773,8 @@ function Assert-PraBatchNotRolledBack {
     $recover = Find-PraRecoverOfBatch -Context $context -SourceHash ([string]$context.Source.Hash) -ObjectGuid $ObjectGuid
     if ($null -eq $recover) { return }
     $short = Get-PraShortId ([string]$context.Source.Data.BatchId)
-    $check = (Get-PraCommandLine -ActionName 'Check' -ModeName 'Preview' -BatchId $recover.ShortId) -replace '^(\.\\Invoke-PraRemoteMailbox\.ps1 -Action Check -Batch [0-9a-fA-F]+)', '$1 -Expect Deprovisioned'
+    $recoverBatch = '-Batch ' + (ConvertTo-PraBatchArgument ([string]$recover.ShortId))
+    $check = (Get-PraCommandLine -ActionName 'Check' -ModeName 'Preview' -BatchId $recover.ShortId).Replace($recoverBatch, $recoverBatch + ' -Expect Deprovisioned')
     $what = if (Test-PraOrdinalEqual $recover.Basis 'State') { 'already rolled back objects of it' }
         elseif (Test-PraOrdinalEqual $recover.Basis 'Journal') { 'started to roll back objects of it (it stopped before its proof)' }
         elseif (Test-PraOrdinalEqual $recover.Basis 'Damaged') { 'was started on it and its journal has lines that cannot be read: every object counts as rolled back' }
@@ -2215,6 +2257,8 @@ try {
             if ($leftover.Success) { $context.NextSteps = @(Get-PraLeftoverFolderStep -Root $importRoot -Name $leftover.Groups['name'].Value -Mode $effectiveMode -Phase $Phase); $context.NextOnFailure = $true; $context.NoChangeMade = $true }
             throw
         }
+        # The domain of this run is read from the domain controller later: what the package records of it is kept to be compared then (Write-PraBatchOrigin). It is taken from the result of the import and kept in the context.
+        $context.PackageIdentity = [ordered]@{ DomainSid = [string](Get-PraValue $imported 'DomainSid' ''); DomainDnsRoot = [string](Get-PraValue $imported 'DomainDnsRoot' '') }
         # What this import leaves behind is taken back when the run stops before it has loaded the package (see Undo-PraRunImport).
         if ((Test-PraOrdinalIgnoreCaseEqual $effectiveMode 'Apply')) { $script:ImportUndo = New-PraImportUndo -BackupFolder $importRoot -CreatedFolder @($imported.Created) -Entry @($imported.Entries) -MarkerPath @(Get-PraImportMarkerPath -BackupFolder $importRoot -BatchId ([string]$imported.BatchId) -FolderPath @($imported.Folders)) }
         Write-PraItem -Context $context -Status Ok -Icon Batch -Text ('Transfer package {0} verified (checksums, Environment, names): {1} folder(s) extracted, {2} already present and identical' -f $imported.Name, $imported.Created.Count, $imported.Existing.Count)
@@ -2257,11 +2301,11 @@ try {
         Send-PraPlanCount $finalizeEntries.Count
         $context.SourceBackupHash = $context.Source.Hash
         Write-PraItem -Context $context -Status Ok -Text ("Package {0}: {1} object(s) confirmed by Exchange Online, proofs verified" -f $context.BatchId, $finalizeEntries.Count)
-        $script:ImportUndo = $null
         if (-not $context.Server) { $context.Server = Resolve-PraBatchServer ([string]$context.Proof.Receipt.Data.Server) }
         Write-PraStep -Context $context -Title 'Active Directory connection' -Icon Directory
         Initialize-PraDirectory $context
-        Write-PraBatchOrigin -Source $context.Source
+        Write-PraBatchOrigin -Source $context.Source -DomainRead
+        $script:ImportUndo = $null
         Write-PraStep -Context $context -Title 'Planned restore' -Icon Plan
         $plans = @(foreach ($entry in $finalizeEntries) {
                 if ($entry.Item.RestoreShared) {
@@ -2298,7 +2342,8 @@ try {
         if (-not (Test-PraOrdinalEqual $context.Source.Data.Operation 'Convert')) { throw 'The batch to finish must be a Convert batch.' }
         if ($context.Source.Legacy) { throw 'This batch was written by an old version and has no AD proof (State file): it cannot be finished from here. Nothing was changed.' }
         $batchFolder = Split-Path $context.Source.Path -Parent
-        Write-PraBatchOrigin -Source $context.Source -IdentityOnly
+        if ($null -ne (Get-PraPackageIdentity) -and -not [string](Get-PraValue $context 'DomainSid' '')) { Read-PraDomainIdentity -Context $context -Server ([string]$context.Server) }
+        Write-PraBatchOrigin -Source $context.Source -IdentityOnly -DomainRead
         $proofPath = Join-Path $batchFolder ('State-' + $context.Source.Data.BatchId + '.json')
         if (-not (Test-Path -LiteralPath $proofPath -PathType Leaf)) {
             if (Test-PraOrdinalEqual (Get-PraBatchApplyState -Folder $batchFolder -BatchId ([string]$context.Source.Data.BatchId) -SchemaVersion ([int](Get-PraValue $context.Source.Data 'SchemaVersion' 2))) 'NotApplied') {
@@ -2480,10 +2525,10 @@ try {
         }
         Send-PraPlanCount $records.Count
         Write-PraItem -Context $context -Status Ok -Text ("Convert batch {0}: {1} object(s) selected, backup and SHA-256 verified" -f (Get-PraShortId ([string]$context.Source.Data.BatchId)), $records.Count)
-        $script:ImportUndo = $null
         Write-PraStep -Context $context -Title 'Active Directory connection' -Icon Directory
         Initialize-PraDirectory $context
-        Write-PraBatchOrigin -Source $context.Source
+        Write-PraBatchOrigin -Source $context.Source -DomainRead
+        $script:ImportUndo = $null
         Write-PraStep -Context $context -Title 'Planned restore' -Icon Plan
         $plans = @(foreach ($record in $records) {
                 $operation = if ($record.IsShared -and -not $context.KeepCloudShared) { 'Deprovision' } else { 'Recover' }
@@ -2727,13 +2772,15 @@ try {
                     $context.CurrentIdentity = [string](Get-PraValue $failedIssues[0] 'Identity' '')
                 }
             }
+            # What a refusal of a module (or of the execution policy) told to do stays in the Next steps: it is the fix, and the generic lines below only say to run the command again.
+            $moduleAdvice = @(Get-PraList $context 'ModuleAdvice')
             $lead = if ($throttled) { 'Microsoft 365 limited the requests of this run' } elseif ($network) { 'Microsoft 365 did not answer' } elseif ($isCheck) { 'The Exchange Online check could not be done' } else { 'Exchange Online check failed' }
             if (-not $context.AllowMutation) {
                 $again = if ($isCheck) { 'Check' } else { 'Preview' }
                 $stop = '{0}. Nothing was changed. Run the {1} again.' -f $lead, $again
                 $rerun = Get-PraCommandLine -ActionName $Action -PhaseName $(if ($isCheck) { '' } else { $effectivePhase }) -ModeName 'Preview' -BatchId $(if ($script:PreviewPackage) { $script:PreviewPackage } else { $Batch }) -KeepFilters
                 $first = if ($network) { '{0}. Nothing was changed: run the {1} again {2}:' -f $unanswered, $again, $whenAgain } else { 'Nothing was changed. Fix the problem named above, then run the {0} again:' -f $again }
-                $context.NextSteps = @($first, $rerun)
+                $context.NextSteps = @($moduleAdvice) + @($first, $rerun)
                 $context.NextOnFailure = $true
                 throw $stop
             }
@@ -2741,13 +2788,13 @@ try {
             # The command is given as the operator typed it: the package path or the batch ID.
             $typedBatch = if ($script:PackageArgument) { $script:PackageArgument } elseif ($Batch) { $Batch } else { $context.BatchId }
             if ($network -and (Test-PraOrdinalIgnoreCaseEqual $effectivePhase 'Cloud')) {
-                $context.NextSteps = @(('{0}. What this run already did is kept: run the same command again {1}:' -f $unanswered, $whenAgain), (Get-PraCommandLine -ActionName $Action -PhaseName 'Cloud' -BatchId $typedBatch -KeepFilters))
+                $context.NextSteps = @($moduleAdvice) + @(('{0}. What this run already did is kept: run the same command again {1}:' -f $unanswered, $whenAgain), (Get-PraCommandLine -ActionName $Action -PhaseName 'Cloud' -BatchId $typedBatch -KeepFilters))
                 $context.NextOnFailure = $true
             }
             elseif ((Test-PraOrdinalIgnoreCaseEqual $effectivePhase 'Cloud')) {
                 # The objects did not reach the expected state in time: the Entra Connect sync is the usual reason. The cloud phase is meant to be run again.
                 $waited = [int](Get-PraValue $context 'CloudNotReached' 0) -gt 0
-                $cloudSteps = @()
+                $cloudSteps = @($moduleAdvice)
                 if ($waited) {
                     $cloudSteps += 'If the Entra Connect sync has not run since the Active Directory changes, run it first (Start-ADSyncSyncCycle -PolicyType Delta on the Entra Connect server, or wait for the next automatic cycle, about 30 minutes).'
                     $cloudSteps += 'What this run already did is kept: run the same command again:'
@@ -2761,7 +2808,7 @@ try {
                 # The Active Directory part of the batch is written and verified (Convert or Recover): only the Exchange Online part is left, and the batch is continued by its ID.
                 $bothContinues = $true
                 $bothFirst = if ($network) { '{0}. What this run already did is kept (Active Directory is changed and verified): run the Exchange Online part {1}:' -f $unanswered, $whenAgain } else { 'What this run already did is kept (Active Directory is changed and verified). Fix the problem named above, then run the Exchange Online part:' }
-                $context.NextSteps = @($bothFirst, (Get-PraCommandLine -ActionName $Action -PhaseName 'Cloud' -BatchId $context.BatchId -KeepSelection))
+                $context.NextSteps = @($moduleAdvice) + @($bothFirst, (Get-PraCommandLine -ActionName $Action -PhaseName 'Cloud' -BatchId $context.BatchId -KeepSelection))
                 $context.NextOnFailure = $true
             }
             throw $(if ($bothContinues) { '{0}: the cloud part of this batch is not complete; Active Directory is done, see the next steps.' -f $lead } elseif ((Test-PraOrdinalIgnoreCaseEqual $Action 'Recover')) { '{0}: the cloud part of this batch is not complete, so the final restore and clean-up are not done; run it again with the same command.' -f $lead } else { '{0}: the cloud part of this batch is not complete; run it again with the same command.' -f $lead })
@@ -2788,7 +2835,7 @@ try {
                 else {
                     if (-not $context.Server) { $context.Server = Resolve-PraBatchServer ([string]$context.Proof.Receipt.Data.Server) }
                     Initialize-PraDirectory $context
-                    Write-PraBatchOrigin -Source $context.Source
+                    Write-PraBatchOrigin -Source $context.Source -DomainRead
                     $plans = @(foreach ($row in $followup) {
                             $operation = if ($row.DeproPending) { 'Recover' } else { 'RestoreTag' }
                             $plan = New-PraPlan $context $row.ObjectGuid $operation $row.BackupRec -RestoreRetention
@@ -2950,10 +2997,10 @@ finally {
 }
 
 # SIG # Begin signature block
-# MIImKQYJKoZIhvcNAQcCoIImGjCCJhYCAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# MIImKgYJKoZIhvcNAQcCoIImGzCCJhcCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAD6MhkCbDwOvf0
-# dvR1QzOlZp+SM085PXQFXhtE69sC2qCCDW8wggZyMIIEWqADAgECAghkM1HTxzif
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCt9P1kWl/uc449
+# 7rHF5KFeJOYbThI44EOTbYuPrTm5BaCCDW8wggZyMIIEWqADAgECAghkM1HTxzif
 # CDANBgkqhkiG9w0BAQsFADB8MQswCQYDVQQGEwJVUzEOMAwGA1UECAwFVGV4YXMx
 # EDAOBgNVBAcMB0hvdXN0b24xGDAWBgNVBAoMD1NTTCBDb3Jwb3JhdGlvbjExMC8G
 # A1UEAwwoU1NMLmNvbSBSb290IENlcnRpZmljYXRpb24gQXV0aG9yaXR5IFJTQTAe
@@ -3025,28 +3072,28 @@ finally {
 # ULeH38N0Vr83psiJVuBSxQyt5nRVrpYz7FACq5gtXELkyViq/rGOlJKaRrgQ6WWq
 # eoIXqKhVFAdP/jAEm2M8ezoVYsUgPyKY2OcuecV9coulAcxUIUydx6qYiOfsGj5u
 # Dy7l4aYjvB771wkUMzUQwxzcDYXJtMMTaWRe6n9EemR67jc73u5CJyFg3PfA5WR1
-# wZislcdCZuS6MYIYEDCCGAwCAQEwgYwweDELMAkGA1UEBhMCVVMxDjAMBgNVBAgM
+# wZislcdCZuS6MYIYETCCGA0CAQEwgYwweDELMAkGA1UEBhMCVVMxDjAMBgNVBAgM
 # BVRleGFzMRAwDgYDVQQHDAdIb3VzdG9uMREwDwYDVQQKDAhTU0wgQ29ycDE0MDIG
 # A1UEAwwrU1NMLmNvbSBDb2RlIFNpZ25pbmcgSW50ZXJtZWRpYXRlIENBIFJTQSBS
 # MQIQBof4ljXihJpmCqqt2mhAWzANBglghkgBZQMEAgEFAKCBhDAYBgorBgEEAYI3
 # AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEEMBwGCisG
-# AQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBhD1RKJ08o
-# 3kcgfawmAwOTtC/1ptsrY6czInB3bTu2ZDANBgkqhkiG9w0BAQEFAASCAgAkirDU
-# ZJn2zKtwghjLQNTnwKhPfu+/61o3HFkGxk2gy3dLmtWnGupU8jDZzVgLDseEUPZP
-# klZhUCe3jtZhiPU7oQb8prTHUv5VkLLDY6pSjNt84Q36bE3MOgclkNmf4KP/UDLc
-# AnLNabBjsQ6JACb1NiWSOO1ajtYkqMi7eKA3Xxk0akCtqaA5rIN+JkH3VRd+6PH0
-# +1SAS7zI7d7kKcdyoBFQ7M3YFyAvPy2roKpEQdHKkzMe9b8Tg8h0AH6KMRKq045O
-# m9KVJ5hxdsCDCI3qZTTtTY3ywRU6A/UroFWDqWwDbjlTDB2iOrr48AZXydAxQEny
-# twQ9YJZcEy5Aw6ym6DLS95s11A3bljXCAZ0z/bes/wVxnYE/XX336+QpJ25GCja1
-# CUuIqF+UeZoHJvhufLT1mUODZkXA17DISgPR+sfpOcufqHLQ/hRej/g5pD+19nBO
-# qaFbbIqktVnYu0IEY+/D+SiGCLvMH8+h0LeSihab2YOieTyTCqOTnPu1vypf6Z76
-# lwYPoYs/AfnFAKPLAsK26tmEsCLg8OlTGqvQP9qDSQ1TcxVnXLriJMhFz+KPJXd9
-# 2sE5c0qk4u/dghx+T/su0xxz81Izt8J8UBC+fqFTrYytPh07J8I8FTufeuwKsOcG
-# 5cSR5H222cCCmV8eRgoLiF1Edeqr0NOH6MiaYaGCFM0wghTJBgorBgEEAYI3AwMB
-# MYIUuTCCFLUGCSqGSIb3DQEHAqCCFKYwghSiAgEDMQ0wCwYJYIZIAWUDBAIBMIGJ
+# AQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCqx8haImwQ
+# /73mvUuKeKVRi0/i0Od0Fz9Rq7oWRCL/bzANBgkqhkiG9w0BAQEFAASCAgA9lQ4a
+# Dxg8tlhTU1A7cUUO5q08BGjGtU7TnTunsFMWw0/K8X9Gw79tTLbbRn1YXW5sUmFL
+# nbEsjzjFxMWc/JzwJI4w/3RumaPXsHMq3X5T6BtzEVP6zYSRyP3M2NIKN41LVKmC
+# hr5THFoIsEtiCM2eIOFmU1V9TkGwAKG+quunCyj9lmeJCzeH88GdDWQyNhUbpu/3
+# chQ5QjXY7b2g47GhIOBDf0pUtmEaYSXdBqWi51ITxfNtyqm8XPElNPTYuCfzUkR+
+# uoYRxytonEUKnPrtZaU+slkq6Mw7tB1kTw9E/X40mxow8f6a2EGOhbpDGfIMcMFC
+# giBp/DypByEtQqwxNXnIbT0sSDDRBVwQvo+3bvfl+ZoTnWJfomvJclIdruI8GnYb
+# Z5f3AL37xEGDAacRGFzoFr2KyFEgwz7zMtisu1nieVTb7ekJGBE8ec8rytp6QYKL
+# GYMzoxyelTTllSNdE57g8ve+J3oLZUcU8uwzDMhgF+bGSa2EH3ir8NzxUFTWZ66N
+# /qxiCv8gWsoNnl+aWc18/S3MezhUcigxRd7hgPlloINe8UwNk+nzkdQoEwgoCdy3
+# 27Te15tKFZUNaoNCtsvB6ruFYl+xMXKwjswS2tZXHX4b1MNb5VG4xYdZKfWjp70Q
+# 5y5vWjPJ1shAdAFAKnzBLJjxrBdgUEyWYDsMnqGCFM4wghTKBgorBgEEAYI3AwMB
+# MYIUujCCFLYGCSqGSIb3DQEHAqCCFKcwghSjAgEDMQ0wCwYJYIZIAWUDBAIBMIGJ
 # BgsqhkiG9w0BCRABBKB6BHgwdgIBAQYMKwYBBAGCqTABAwYBMDEwDQYJYIZIAWUD
-# BAIBBQAEILZAJIs62GZR2HaSEyRRp+pwwxQO9zKVnMdtxTN4roDoAgghViPvnD0D
-# qBgPMjAyNjExMjcyMTA4NTVaMAMCAQECEFtUU4siGX3hPoUJav+w/+SgghGnMIIE
+# BAIBBQAEIEB/6dxKaMLnZZ8US+7df6dnjfvIXrI2kIGdF+fFOd5yAggsYhDUeFvv
+# yhgPMjAyNjEyMDIyMDE2NDNaMAMCAQECEAO//fHJmvByTEbd8y4e+NOgghGnMIIE
 # 8zCCAtugAwIBAgIQVEP4N71a7hgBhHK4XNqO4zANBgkqhkiG9w0BAQsFADByMQsw
 # CQYDVQQGEwJVUzEOMAwGA1UECAwFVGV4YXMxEDAOBgNVBAcMB0hvdXN0b24xETAP
 # BgNVBAoMCFNTTCBDb3JwMS4wLAYDVQQDDCVTU0wuY29tIFRpbWVzdGFtcGluZyBJ
@@ -3141,17 +3188,17 @@ finally {
 # rDMtXndUg3qhJL4pA3ZUlo7w5lM5ml+A7ijr/3Gk2v4QRoDeE2ShmTXdHgtqo8L/
 # fT119mYcETycE2NYGRXsBl3N0rzDsHRr8P3TrprqhRrX04iS0P7eQ+lDxgS3yhGn
 # 3OzWGhDt9Gf2x1qe0/qdhFAVOkXxzMZz4Uat6xsAfzX0+/m8GEKW5Ojw/HY+kLvV
-# wzSPOzGCAlUwggJRAgEBMIGGMHIxCzAJBgNVBAYTAlVTMQ4wDAYDVQQIDAVUZXhh
+# wzSPOzGCAlYwggJSAgEBMIGGMHIxCzAJBgNVBAYTAlVTMQ4wDAYDVQQIDAVUZXhh
 # czEQMA4GA1UEBwwHSG91c3RvbjERMA8GA1UECgwIU1NMIENvcnAxLjAsBgNVBAMM
 # JVNTTC5jb20gVGltZXN0YW1waW5nIElzc3VpbmcgUlNBIENBIDICEFRD+De9Wu4Y
 # AYRyuFzajuMwCwYJYIZIAWUDBAIBoIIBYDAaBgkqhkiG9w0BCQMxDQYLKoZIhvcN
-# AQkQAQQwHAYJKoZIhvcNAQkFMQ8XDTI2MTEyNzIxMDg1NVowKAYJKoZIhvcNAQk0
-# MRswGTALBglghkgBZQMEAgGhCgYIKoZIzj0EAwIwLwYJKoZIhvcNAQkEMSIEIJlb
-# BlcOUenrvq16BdZpAQiRaSpZP6OxUz6as5NutWHyMIHIBgsqhkiG9w0BCRACLzGB
+# AQkQAQQwHAYJKoZIhvcNAQkFMQ8XDTI2MTIwMjIwMTY0M1owKAYJKoZIhvcNAQk0
+# MRswGTALBglghkgBZQMEAgGhCgYIKoZIzj0EAwIwLwYJKoZIhvcNAQkEMSIEIMTb
+# tLRdnHxFjqpdJaRwGNH4gYcvgWxB0Dwu8vR+eENCMIHIBgsqhkiG9w0BCRACLzGB
 # uDCBtTCBsjCBrwQgV0/qF6r6XnxqK5sIyZixc15FCzhzykTmokygkw5j87AwgYow
 # dqR0MHIxCzAJBgNVBAYTAlVTMQ4wDAYDVQQIDAVUZXhhczEQMA4GA1UEBwwHSG91
 # c3RvbjERMA8GA1UECgwIU1NMIENvcnAxLjAsBgNVBAMMJVNTTC5jb20gVGltZXN0
 # YW1waW5nIElzc3VpbmcgUlNBIENBIDICEFRD+De9Wu4YAYRyuFzajuMwCgYIKoZI
-# zj0EAwIERjBEAiBnkrPPjq5cBBwwV2Da0s4lrAqubTM9mQDRebHpXt1aKAIgOQEi
-# beFKwzKWWHE5W2g2sqL2hGSPDPi81a9bCGb3viU=
+# zj0EAwIERzBFAiBLqc/qEE8d2jC3TfNd5+pLK9lC8H00n+yEZj61+dMVtwIhAOfA
+# kML/EykgjootD3kGrJ5TMFPnbYnMwlShIptYkzsJ
 # SIG # End signature block

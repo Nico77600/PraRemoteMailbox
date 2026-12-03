@@ -2,7 +2,7 @@
 #  PRA Remote Mailbox - configuration file
 #  --------------------------------------------------------------------------
 #  Author  : Nicolas Fabert
-#  Version : 3.3.0
+#  Version : 3.3.1
 #
 #  This file is read by Invoke-PraRemoteMailbox.ps1. It is a PowerShell data
 #  file: text between quotes, $true / $false, numbers, and @( ) for lists.
@@ -157,7 +157,7 @@
         MinModuleVersion        = '3.10.1'   # the module must be at least this version (the tool stops before any change otherwise)
         UseSubprocess           = $false     # $true = every Exchange Online call in a child PowerShell
         ChildStart              = 'Auto'     # how that child gets its script: Auto = through its standard input, or directly from the temporary file when the execution policy is AllSigned (the file start uses -ExecutionPolicy Bypass for that child only; a Group Policy cannot be overridden), with the temporary file as the fallback when the standard input start cannot run or is refused by the policy; Stdin = standard input only; File = the temporary file only. Any case. Used only with UseSubprocess
-        DisableWAM              = $false     # $false (default) = interactive sign-in through the Windows broker (WAM); $true = browser sign-in instead
+        DisableWAM              = $false     # $false (default) = interactive sign-in through the Windows broker (WAM); $true = browser sign-in instead, for Exchange Online and for Microsoft Graph
         GrantVerifyAttempts     = 13         # re-reads after ONE grant (never retried)
         GrantVerifyDelaySeconds = 10
     }
@@ -267,10 +267,15 @@
     #                  list, backup, log or report folders are exposed; a Preview says that the Apply would stop. The folders of PowerShell and of the
     #                  modules are only warned about. The window has a checkbox for one run. OFF by default.
     #   AcceptedWriterSids : SIDs (S-1-5-...) that you accept as writers or readers, for example a group of your own administrators: they are not reported.
+    #   AcceptedModuleFileHashes : SHA-256 values (64 hexadecimal characters, any letter case) of Microsoft.Graph.Authentication.Loader.dll, the one file of the Microsoft Graph
+    #                  modules that Microsoft publishes unsigned (no file of Exchange Online is concerned). The tool pins the one of Microsoft.Graph.Authentication 2.41.1 and 2.41.2.
+    #                  With several Graph versions installed it takes the highest whose file is pinned or listed here. Only when none is, the error names the file and its
+    #                  SHA-256: install a pinned version, or, after checking the file, put its SHA-256 here. A pinned version whose file differs is reinstalled, never listed. Empty by default.
     # ---------------------------------------------------------------------
     Security = @{
         RequireProtectedFolders = $false
         AcceptedWriterSids      = @()
+        AcceptedModuleFileHashes = @()
     }
 
     # ---------------------------------------------------------------------
@@ -283,7 +288,8 @@
     #   RequireConfigMatch   = $true : a Recover or a Finalize stops before any write when the licence group, the retention tag or the domain controller
     #                  named by the batch is not the one of this configuration (a domain controller only when this run connects to the one the batch names).
     #   RequireSameDomain    = $true : a package, a backup or a retention proof that records another tenant (Cloud.TenantId) or another domain than this run knows
-    #                  is refused. Files of older versions record none and are accepted.
+    #                  is refused, and so is a package whose domain cannot be compared because this run could not read the domain of its AD server.
+    #                  Files of older versions record none and are accepted.
     #   Authenticate         = $true : a shared secret (a passphrase typed on each server, or a key file) protects the packages and the retention proofs: each one
     #                  is written with a .auth file (an HMAC-SHA-256 of what the file is) next to it, and each file read here is checked against it. A file
     #                  without a valid .auth file is a warning. BOTH servers hold the secret: the check proves that a holder of the secret made the file, not

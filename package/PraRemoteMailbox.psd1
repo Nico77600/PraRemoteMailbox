@@ -19,7 +19,7 @@
 #
 @{
     RootModule            = 'PraRemoteMailbox.psm1'
-    ModuleVersion         = '3.3.0'
+    ModuleVersion         = '3.3.1'
     GUID                  = '1d97585b-d077-4d74-bf10-4e36d16308b6'
     Author                = 'Nicolas Fabert'
     Description           = 'PRA Remote Mailbox: disaster-recovery tool for an Exchange hybrid environment. Converts on-premises mailboxes to remote mailboxes and back (Active Directory and Exchange Online), with a backup before every write, a proof after it, a guided console and a transfer package between the Active Directory server and the cloud server.'
@@ -31,15 +31,15 @@
         # Console, log, audit and run result (PRA.Common)
         'Write-PraBanner', 'Write-PraStep', 'Write-PraItem', 'Write-PraHost', 'Write-PraLog', 'Write-PraEvent', 'Write-PraProgress', 'Initialize-PraAudit', 'Complete-PraRun',
         # Configuration, paths and CSV (PRA.Common)
-        'Import-PraConfiguration', 'Test-PraScopeConfiguration', 'New-PraEffectiveConfiguration', 'Get-PraConfigurationDifference', 'Resolve-PraPath', 'Read-PraCsvText', 'Read-PraTargetCsv', 'Get-PraTargetOverride', 'Get-PraToolVersion', 'Get-PraCloudModuleReport', 'Get-PraValue', 'Get-PraList',
+        'Import-PraConfiguration', 'Test-PraScopeConfiguration', 'New-PraEffectiveConfiguration', 'Get-PraConfigurationDifference', 'Resolve-PraPath', 'Read-PraCsvText', 'Read-PraTargetCsv', 'Get-PraTargetOverride', 'Get-PraToolVersion', 'Get-PraCloudModuleReport', 'Get-PraValue', 'Get-PraList', 'ConvertTo-PraBatchArgument',
         # Ordinal helpers, JSON and native calls (PRA.Common)
-        'Test-PraOrdinalEqual', 'Test-PraOrdinalIgnoreCaseEqual', 'Test-PraOrdinalIn', 'Test-PraOrdinalIgnoreCaseIn', 'Get-PraOrdinalSorted', 'Get-PraOrdinalUnique', 'New-PraRecordIndex', 'Get-PraRecordIndex', 'Find-PraRecord', 'ConvertTo-PraImmutableId', 'Get-PraSourceAnchor', 'Compare-PraX500Address', 'ConvertFrom-PraJson', 'Get-PraNativeProcessApi', 'Get-PraWin32ErrorText', 'Test-PraOwnEntryProcess',
+        'Test-PraOrdinalEqual', 'Test-PraOrdinalIgnoreCaseEqual', 'Test-PraOrdinalIn', 'Test-PraOrdinalIgnoreCaseIn', 'Get-PraOrdinalSorted', 'Get-PraOrdinalUnique', 'New-PraRecordIndex', 'Get-PraRecordIndex', 'Find-PraRecord', 'ConvertTo-PraImmutableId', 'Get-PraSourceAnchor', 'Compare-PraX500Address', 'ConvertFrom-PraJson', 'Get-PraNativeProcessApi', 'Get-PraUnsignedFileAdvice', 'Write-PraGraphSkippedNotice', 'Get-PraPinnedModuleFileHash', 'Write-PraConsoleNotice', 'Get-PraWin32ErrorText', 'Test-PraOwnEntryProcess',
         # Private folders, phase data and transfer package (PRA.Common)
         'New-PraPrivateDirectorySecurity', 'Initialize-PraPrivateFolder', 'Register-PraObjectName', 'Register-PraObjectBackup', 'Save-PraPhaseData', 'Copy-PraPhaseData', 'Copy-PraPhaseFile', 'Test-PraBatchSideFile', 'Write-PraRetentionProof', 'Get-PraRetentionProof', 'Test-PraRetentionCheckRecord', 'Test-PraCloudMailboxKept', 'Get-PraBatchApplyState', 'Get-PraConvertCloudDone', 'Get-PraTransferPackageName', 'Get-PraTransferPackage', 'New-PraTransferPackage', 'Import-PraTransferPackage',
         # Run environment checks (PRA.Common)
         'Get-PraPhysicalPath', 'Write-PraRuntimeReport', 'Write-PraRunWarning', 'Add-PraOverride', 'Initialize-PraWindowsEvent', 'Write-PraApplyStarted', 'Get-PraFolderExposure', 'Write-PraFolderExposure', 'Format-PraExposureRefusal', 'Initialize-PraInboxFolder', 'Write-PraRunSetting', 'Write-PraCertificateWarning', 'Format-PraFingerprint', 'Test-PraPackageOrigin', 'Get-PraRunIdentity', 'Get-PraIdentityDifference', 'New-PraAuthKeyFile', 'Write-PraAuthSidecar', 'Test-PraAuthPassphraseEqual', 'Get-PraAuthVerdict', 'Get-PraKeyFileExposure', 'Write-PraVerifiedMarker', 'Test-PraVerifiedMarker', 'Get-PraFinalizeOriginalComparison', 'Get-PraOriginalFinding', 'ConvertTo-PraSafeText', 'New-PraProtection', 'Enable-PraProtection', 'Disable-PraProtection', 'Get-PraProtection', 'Test-PraProtectionOn', 'Get-PraProtectionLabel', 'Test-PraProtectionKey', 'Write-PraProtectedFile', 'Test-PraProtectedFile', 'Open-PraContentStream', 'Read-PraFileText', 'Read-PraFileHead', 'Get-PraCleanupCandidate', 'Invoke-PraCleanup', 'Format-PraCleanupSize', 'Get-PraImportSelection', 'Get-PraImportOwnFolder', 'Get-PraImportMarkerPath', 'New-PraImportUndo', 'Register-PraImportMarker', 'Undo-PraImport', 'Test-PraCertificateSignIn',
         # Active Directory, backup and proof (PRA.Directory)
-        'Initialize-PraDirectory', 'Test-PraBatchOrigin', 'Get-PraBatchServerFinding', 'Test-PraServerInDomain', 'Initialize-PraPermissionCache', 'Get-PraUser', 'Resolve-PraGroup', 'Get-PraGroupMember', 'Get-PraExpectedX500', 'Get-PraTarget', 'Find-PraRecoverOfBatch', 'Get-PraJournalTouchedObject', 'Assert-PraJournalChain', 'New-PraRow', 'New-PraPlan', 'Invoke-PraAdPreview', 'Invoke-PraAdBatch', 'Invoke-PraAdReplication', 'Invoke-PraSync', 'Test-PraSyncServer', 'Start-PraSyncProbe', 'Import-PraBackup', 'Import-PraProof', 'Assert-PraReceipt', 'Assert-PraCloudProofObject', 'Assert-PraFollowupState', 'Get-PraHash', 'Write-PraImmutableFile', 'New-PraPrivateDirectory', 'Write-PraJournal', 'Test-PraPlanChange'
+        'Initialize-PraDirectory', 'Read-PraDomainIdentity', 'Test-PraBatchOrigin', 'Get-PraBatchServerFinding', 'Test-PraServerInDomain', 'Initialize-PraPermissionCache', 'Get-PraUser', 'Resolve-PraGroup', 'Get-PraGroupMember', 'Get-PraExpectedX500', 'Get-PraTarget', 'Find-PraRecoverOfBatch', 'Get-PraJournalTouchedObject', 'Assert-PraJournalChain', 'New-PraRow', 'New-PraPlan', 'Invoke-PraAdPreview', 'Invoke-PraAdBatch', 'Invoke-PraAdReplication', 'Invoke-PraSync', 'Test-PraSyncServer', 'Start-PraSyncProbe', 'Import-PraBackup', 'Import-PraProof', 'Assert-PraReceipt', 'Assert-PraCloudProofObject', 'Assert-PraFollowupState', 'Get-PraHash', 'Write-PraImmutableFile', 'New-PraPrivateDirectory', 'Write-PraJournal', 'Test-PraPlanChange'
     )
     CmdletsToExport       = @()
     VariablesToExport     = @()
@@ -49,8 +49,8 @@
 # SIG # Begin signature block
 # MIImKgYJKoZIhvcNAQcCoIImGzCCJhcCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCApiuJ1f3ufMkOc
-# EgtxMNF6rOyXGe/GSrwYmdvLjqnudKCCDW8wggZyMIIEWqADAgECAghkM1HTxzif
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCMM7Ron84x7DGd
+# HIQhE5h+Wv2nrDNkHZsFCSssqnWXpaCCDW8wggZyMIIEWqADAgECAghkM1HTxzif
 # CDANBgkqhkiG9w0BAQsFADB8MQswCQYDVQQGEwJVUzEOMAwGA1UECAwFVGV4YXMx
 # EDAOBgNVBAcMB0hvdXN0b24xGDAWBgNVBAoMD1NTTCBDb3Jwb3JhdGlvbjExMC8G
 # A1UEAwwoU1NMLmNvbSBSb290IENlcnRpZmljYXRpb24gQXV0aG9yaXR5IFJTQTAe
@@ -127,23 +127,23 @@
 # A1UEAwwrU1NMLmNvbSBDb2RlIFNpZ25pbmcgSW50ZXJtZWRpYXRlIENBIFJTQSBS
 # MQIQBof4ljXihJpmCqqt2mhAWzANBglghkgBZQMEAgEFAKCBhDAYBgorBgEEAYI3
 # AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEEMBwGCisG
-# AQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCApetBGjAKd
-# +TnjfvtdavwsSmt9OeXBYyv/eqDlEurHODANBgkqhkiG9w0BAQEFAASCAgAq5W4G
-# rM13boVCD0YzfLnNowsUCcZ4Cbr7Nt4NNnrrgrL6LeeqGuPpErv5Kxb8/A+5MJFr
-# oYDytShcQsJAi7XIEoZ9eMKKsyC3YqZpGDdlUmuT9GmK9RcIVVosLh3MorJUpiay
-# BZAPwYcZBGmrud1Hy78tl52XsUCHwN1ejozyX8W4r5qa6srynJje0JOhwM5MiA+0
-# 07cmGhY9HfVYKpPCOfWtPblmTFUbeFgSuUQjMu5XFLc9tdJ/tVTvkDrX/aKDCwVd
-# Jp4MCEelRcVUWUTjyiIbab4qfYxY6cAK2fboUBqiipCIchCyOHHYtpu2o5c7YaOA
-# Of3OvxtJOpe2qpzv4uHcSKMipTOMNfStbb/VcWqL1quchuYcGCw6lCzsUYdwF8Z5
-# UTJMkrlmjrgYSoRHM5qrULEUQbzczi4vTQPeVYeBjYVkVVrwVsWso9YZA5F04fdV
-# 3w7+4xChnSmmHVyjUMi3eY8hgdesSz04rXpWYOoCuqcfzpqwhGFwcWYkVlzTv/I6
-# lyq8zozDcA2R2PMY+C/taw9Wr7tX/blTP+khjYnluO4AKFDWSFdWB2vxoWWXDsKQ
-# 4e2FR8syoYchb0dKX1Go0VjvWj7fCsEnxO3XCPbXt9DOiuIQqcH2uEcTKkZKkdFB
-# P0LyaRser+jj0X6oBHs5O1+4Lah7Fm1QlP63BqGCFM4wghTKBgorBgEEAYI3AwMB
+# AQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCjHSqxdEAH
+# +1uwWGjI0iiPKefJU0L3gGI6MHQB/6lIbTANBgkqhkiG9w0BAQEFAASCAgAAnQWg
+# tP+Kep3aLQEM5pCxoXGZrPhCynOhFXTx6h7o/P4TbwaosvpwVnwOU8AoqlIEFCn7
+# H12X+2dYmpfsU2Y9Hrx0Esyje8UG8wpqtsc7yGe1SN+CVKpIIfHlQ2SBKHh4gOnN
+# 9hAH5NYgwRLpbthEwBskPSmjqhhEz/0B0bN1m+t2JbI1GmMYwBWBCOhjbCFdnp06
+# 6wLN3YA7e8JIZCY/qyXfn/Rk96o2lzYBVwCkE7EiqNObNEuBVkR8MjC0bwHtyV0n
+# yjYahG2j9xfWBelJyhVf8m7vcIBqCwOSoFWAaYSylX1q5b7SDbwQK62hKiYK332E
+# YlwaS5TMpVah5b5ejdNAdXrzV2vtU+Zr53JAwx8H8wHh9+MFtfpma6TFKSNmWVmJ
+# 1fK5xOEx3ApJHoUkFmno8P0vOgzZLsGhlQv3umvCgSiP64lwrkfhGN8fTG6uivln
+# zC6zQoQ7ZUdueUw6hbqkja7nErL1e6weh5r06IyQgq2SDmmxa0V6adqMmeHbcUay
+# IYXtTP3UEZpMcNOdc9IJ2JM2nPiwXcMo4NNMzUm3YeP3r5xZqYdVVo7yo2rqPi4v
+# /CpWfQN0omJnEQHlFfdCsHh1/321D8nY8vPhXLffD/FcDlzNBGGid0N/jHhxMhZA
+# 9MOn25Bi4vLr/wu36ZPFcfqbcIXWk/A6vbFdWKGCFM4wghTKBgorBgEEAYI3AwMB
 # MYIUujCCFLYGCSqGSIb3DQEHAqCCFKcwghSjAgEDMQ0wCwYJYIZIAWUDBAIBMIGJ
 # BgsqhkiG9w0BCRABBKB6BHgwdgIBAQYMKwYBBAGCqTABAwYBMDEwDQYJYIZIAWUD
-# BAIBBQAEIKzlIkkplodfbkQcR08yldyN5vlohvj7Dc+UsjLnhOs2AghPMg9WwQVm
-# hBgPMjAyNjExMjcwNzQ4MjdaMAMCAQECEEd/7bhR5CWObJJ50zfG1H+gghGnMIIE
+# BAIBBQAEIEsKsQ74p+YU+DuArt0Gj3Wmb1ZSSXKlHDv2NtEmZJDsAghyhsF0mAVl
+# 9xgPMjAyNjEyMDIyMDE2NTZaMAMCAQECEDH5wHpn3dpnA62HBJ15+DmgghGnMIIE
 # 8zCCAtugAwIBAgIQVEP4N71a7hgBhHK4XNqO4zANBgkqhkiG9w0BAQsFADByMQsw
 # CQYDVQQGEwJVUzEOMAwGA1UECAwFVGV4YXMxEDAOBgNVBAcMB0hvdXN0b24xETAP
 # BgNVBAoMCFNTTCBDb3JwMS4wLAYDVQQDDCVTU0wuY29tIFRpbWVzdGFtcGluZyBJ
@@ -242,13 +242,13 @@
 # czEQMA4GA1UEBwwHSG91c3RvbjERMA8GA1UECgwIU1NMIENvcnAxLjAsBgNVBAMM
 # JVNTTC5jb20gVGltZXN0YW1waW5nIElzc3VpbmcgUlNBIENBIDICEFRD+De9Wu4Y
 # AYRyuFzajuMwCwYJYIZIAWUDBAIBoIIBYDAaBgkqhkiG9w0BCQMxDQYLKoZIhvcN
-# AQkQAQQwHAYJKoZIhvcNAQkFMQ8XDTI2MTEyNzA3NDgyN1owKAYJKoZIhvcNAQk0
-# MRswGTALBglghkgBZQMEAgGhCgYIKoZIzj0EAwIwLwYJKoZIhvcNAQkEMSIEIAKC
-# 3188JO5M06JqlcAavym4H1SOnD+QK9EocTB41MUuMIHIBgsqhkiG9w0BCRACLzGB
+# AQkQAQQwHAYJKoZIhvcNAQkFMQ8XDTI2MTIwMjIwMTY1NlowKAYJKoZIhvcNAQk0
+# MRswGTALBglghkgBZQMEAgGhCgYIKoZIzj0EAwIwLwYJKoZIhvcNAQkEMSIEIFSL
+# EqjyoE9qdZu7tNuHBPWTQQrzhp3JzDMPYCA8CY0aMIHIBgsqhkiG9w0BCRACLzGB
 # uDCBtTCBsjCBrwQgV0/qF6r6XnxqK5sIyZixc15FCzhzykTmokygkw5j87AwgYow
 # dqR0MHIxCzAJBgNVBAYTAlVTMQ4wDAYDVQQIDAVUZXhhczEQMA4GA1UEBwwHSG91
 # c3RvbjERMA8GA1UECgwIU1NMIENvcnAxLjAsBgNVBAMMJVNTTC5jb20gVGltZXN0
 # YW1waW5nIElzc3VpbmcgUlNBIENBIDICEFRD+De9Wu4YAYRyuFzajuMwCgYIKoZI
-# zj0EAwIERzBFAiALHI4bd2/6kO3TIB7I3KR4/Q0Zk4JMR6MmOmJOdFS+2wIhAJrB
-# 1Fv3Fc1Hbyy3pada5tjFnYW+zZAC3oO7lOBzO6Hi
+# zj0EAwIERzBFAiBfBWkZV+4cYEpqm+HSTunAvSaNE/WZZu985PMcmzFKLQIhAOnj
+# xTs8Rl5O9N5GYupcxFRrcKHvApq4udiUr8KDwIai
 # SIG # End signature block
