@@ -1284,6 +1284,28 @@ Describe 'Directory internal invariants - synthetic modules only' {
         (@($plan.Desired.proxyAddresses.Value | Sort-Object { $_ } -CaseSensitive) -join '|') | Should -BeExactly ((@((New-GateUser 1).proxyAddresses) | Sort-Object { $_ } -CaseSensitive) -join '|')
         $plan.Row.Detail | Should -Not -Match 'X500'
     }
+    It 'Recover adds the cloud X500 read in Exchange Online when the Entra Connect writeback did not bring it, never twice, and refuses a value that is not an X500 DN' -Tag 'Lot2d' {
+        $context=$global:PraGate.Context
+        $global:PraGateAd.Users[1].msExchRecipientTypeDetails=[long]4
+        $convert=@(New-PraPlan $context 'user1' 'Convert';New-PraPlan $context 'user2' 'Convert')
+        $source=Invoke-PraAdBatch $context $convert 'Convert'
+        $cloudOne='X500:/o=ExchangeLabs/ou=Exchange Administrative Group (FYDIBOHF23SPDLT)/cn=Recipients/cn=aaaa1111-user1'
+        $cloudTwo='X500:/o=ExchangeLabs/ou=Exchange Administrative Group (FYDIBOHF23SPDLT)/cn=Recipients/cn=bbbb2222-user2'
+        # No writeback on user2 (the hybrid writeback of Entra Connect does not reach it); user1 already has its cloud X500, written back in another letter case.
+        $global:PraGateAd.Users[0].proxyAddresses=[string[]]@($global:PraGateAd.Users[0].proxyAddresses)+$cloudOne.ToLowerInvariant()
+        $context.Action='Recover'; $context.Source=$source; $context.SourceBackupHash=$source.Hash
+        $one=New-PraPlan $context $source.Data.Records[0].ObjectGuid 'Recover' $source.Data.Records[0] -RestoreRetention -CloudX500 $cloudOne
+        @($one.Record.KeptX500) | Should -BeExactly @($cloudOne.ToLowerInvariant())
+        $two=New-PraPlan $context $source.Data.Records[1].ObjectGuid 'Recover' $source.Data.Records[1] -RestoreRetention -CloudX500 $cloudTwo
+        @($two.Record.KeptX500) | Should -BeExactly @($cloudTwo)
+        $null=Invoke-PraAdBatch $context @($one,$two) 'Recover'
+        $expected2=@(@((New-GateUser 2).proxyAddresses)+$cloudTwo | Sort-Object { $_ } -CaseSensitive)
+        (@($global:PraGateAd.Users[1].proxyAddresses | Sort-Object { $_ } -CaseSensitive) -join '|') | Should -BeExactly ($expected2 -join '|')
+        @($global:PraGateAd.Users[0].proxyAddresses | Where-Object { $_ -ieq $cloudOne }).Count | Should -Be 1
+        foreach ($bad in @('smtp:user2@gate.invalid', 'X500:cn=not-a-dn', ('X500:/o=Gate/cn=' + [char]10 + 'x'), ('X500:/o=' + ('a' * 2048)))) {
+            { New-PraPlan $context $source.Data.Records[1].ObjectGuid 'Recover' $source.Data.Records[1] -CloudX500 $bad } | Should -Throw '*Invalid cloud X500 address*'
+        }
+    }
     It 'a record written before 3.0.0 (no KeptX500) is read, and a kept list that is not X500 is refused' -Tag 'Lot2d' {
         InModuleScope PRA.Directory {
             $plan=New-PraPlan $global:PraGate.Context 'user1' 'Convert'
@@ -2832,11 +2854,12 @@ Describe 'Production Cloud internals - mocked external boundaries, no network' {
 if ($env:PRA_GATE_NONET -cne 'SYNTHETIC-NO-NETWORK') { throw 'Synthetic interlock absent.' }
 function Get-EXOMailbox { [CmdletBinding()]param($Filter,$Properties,$ResultSize,[switch]$InactiveMailboxOnly) throw 'SYNTHETIC BLOCK: EXO mailbox' }
 function Get-EXORecipient { [CmdletBinding()]param($UserPrincipalName,$Filter,$Properties,$ResultSize) throw 'SYNTHETIC BLOCK: EXO recipient' }
+function Get-User { [CmdletBinding()]param($Identity,$Filter,$ResultSize) throw 'SYNTHETIC BLOCK: EXO user' }
 function Get-MgUser { [CmdletBinding()]param($UserId,$Property) throw 'SYNTHETIC BLOCK: Graph user' }
 function Get-MgUserLicenseDetail { [CmdletBinding()]param($UserId,[switch]$All) throw 'SYNTHETIC BLOCK: Graph license' }
 function Get-MgContext { [CmdletBinding()]param() [pscustomobject]@{TenantId='20000000-0000-0000-0000-000000000002';ContextScope='Process'} }
 function Get-ConnectionInformation { [CmdletBinding()]param() [pscustomobject]@{TenantID='20000000-0000-0000-0000-000000000002';State='Connected';TokenStatus='Active';ConnectionId='30000000-0000-0000-0000-000000000003';ModuleName=$global:PraGate.CloudNetworkPath} }
-Export-ModuleMember -Function Get-EXOMailbox,Get-EXORecipient,Get-MgUser,Get-MgUserLicenseDetail,Get-ConnectionInformation,Get-MgContext
+Export-ModuleMember -Function Get-EXOMailbox,Get-EXORecipient,Get-User,Get-MgUser,Get-MgUserLicenseDetail,Get-ConnectionInformation,Get-MgContext
 '@
         [IO.File]::WriteAllText($global:PraGate.CloudNetworkPath,$networkSource,(New-Object Text.UTF8Encoding($true)))
         Import-Module $global:PraGate.CloudNetworkPath -Global -Force
@@ -2880,6 +2903,72 @@ Export-ModuleMember -Function Get-EXOMailbox,Get-EXORecipient,Get-MgUser,Get-MgU
             Invoke-PraCloudPhase $global:PraGate.CloudContext @($global:PraGate.CloudRow) 'Recover'
             $global:PraGate.CloudRow.CloudStatus | Should -Be $global:PraGate.ExpectedCloudStatus
             if ($global:PraGate.ExpectedCloudStatus -eq 'Pending') { $global:PraGate.CloudRow.FinalStatus | Should -Be 'Planned'; $global:PraGate.CloudRow.CloudMailbox | Should -Not -BeTrue } elseif ($global:PraGate.ExpectedCloudStatus -eq 'Error') { $global:PraGate.CloudRow.FinalStatus | Should -Be 'Error'; $global:PraGate.CloudRow.CloudMailbox | Should -Not -BeTrue }
+        }
+    }
+    It 'accepts a plain account (User or DisabledUser) as a deprovisioned shared mailbox only, read through a Get-User filter' -ForEach @(
+        @{Shared=$true;Account='DisabledUser';Expected='Success'},@{Shared=$true;Account='User';Expected='Success'},@{Shared=$true;Account='Absent';Expected='Pending'},
+        @{Shared=$true;Account='UserMailbox';Expected='Pending'},@{Shared=$false;Account='DisabledUser';Expected='Pending'}) {
+        $global:PraGate.CloudRow.IsShared=$Shared; $global:PraGate.AccountType=$Account; $global:PraGate.ExpectedCloudStatus=$Expected
+        InModuleScope PRA.Cloud {
+            Mock Connect-PraCloudSession { param($Context) $Context['_PraCloudSession']=@{Graph=$false;Exo=$true;Subprocess=$false;Binding=@{TenantId='20000000-0000-0000-0000-000000000002';ConnectionId='30000000-0000-0000-0000-000000000003';ModuleLocation=$global:PraGate.CloudNetworkPath;ModulePath=$global:PraGate.CloudNetworkPath}} }
+            Mock Close-PraCloudSession { }
+            Mock Get-EXOMailbox { }
+            Mock Get-EXORecipient { }
+            Mock Get-User {
+                param($Filter,$Identity,$ResultSize)
+                # A filter read only: an identity read answers an absent account with a "not found" text in the language of the session.
+                if ($Identity) { throw 'Get-User must be read through a filter.' }
+                $Filter | Should -BeExactly "UserPrincipalName -eq 'user1@gate.invalid'"
+                if ($global:PraGate.AccountType -eq 'Absent') { return }
+                [pscustomobject]@{RecipientTypeDetails=$global:PraGate.AccountType;UserPrincipalName='user1@gate.invalid';ExternalDirectoryObjectId='40000000-0000-0000-0000-000000000004';LegacyExchangeDN='/o=ExchangeLabs/ou=Gate/cn=Recipients/cn=user1'}
+            }
+            Invoke-PraCloudPhase $global:PraGate.CloudContext @($global:PraGate.CloudRow) 'Recover'
+            $global:PraGate.CloudRow.CloudStatus | Should -Be $global:PraGate.ExpectedCloudStatus
+            if ($global:PraGate.ExpectedCloudStatus -eq 'Success') {
+                $global:PraGate.CloudRow.DeprovisionConfirmed | Should -BeTrue
+                $global:PraGate.CloudRow.CloudDetail | Should -Match ('recipient=' + $global:PraGate.AccountType)
+                # The LegacyExchangeDN of the deprovisioned cloud mailbox goes to the final restore of the shared mailbox.
+                $global:PraGate.CloudRow.CloudX500 | Should -BeExactly 'X500:/o=ExchangeLabs/ou=Gate/cn=Recipients/cn=user1'
+            } else {
+                $global:PraGate.CloudRow.DeprovisionConfirmed | Should -Not -BeTrue
+                $global:PraGate.CloudRow.CloudMailbox | Should -Not -BeTrue
+            }
+            # A user mailbox never falls back to Get-User when no recipient is found: it must come back as a MailUser.
+            Should -Invoke Get-User -Times ([int][bool]$global:PraGate.CloudRow.IsShared) -Exactly
+        }
+    }
+    It 'reads with Get-User the LegacyExchangeDN of a shared mailbox that came back as a MailUser, and passes on only an X.500 DN' -ForEach @(
+        @{Dn='/o=ExchangeLabs/ou=Gate/cn=Recipients/cn=shared';Expected='X500:/o=ExchangeLabs/ou=Gate/cn=Recipients/cn=shared'},@{Dn='';Expected=''},@{Dn='cn=not-x500';Expected=''},@{Dn=('/o=Gate/cn='+[char]7);Expected=''}) {
+        $global:PraGate.CloudRow.IsShared=$true; $global:PraGate.CloudDn=$Dn; $global:PraGate.ExpectedX500=$Expected
+        InModuleScope PRA.Cloud {
+            Mock Connect-PraCloudSession { param($Context) $Context['_PraCloudSession']=@{Graph=$false;Exo=$true;Subprocess=$false;Binding=@{TenantId='20000000-0000-0000-0000-000000000002';ConnectionId='30000000-0000-0000-0000-000000000003';ModuleLocation=$global:PraGate.CloudNetworkPath;ModulePath=$global:PraGate.CloudNetworkPath}} }
+            Mock Close-PraCloudSession { }
+            Mock Get-EXOMailbox { }
+            Mock Get-EXORecipient { [pscustomobject]@{RecipientTypeDetails='MailUser';UserPrincipalName='user1@gate.invalid';PrimarySmtpAddress='user1@gate.invalid';ExternalDirectoryObjectId='40000000-0000-0000-0000-000000000004'} }
+            Mock Get-User { [pscustomobject]@{RecipientTypeDetails='MailUser';ExternalDirectoryObjectId='40000000-0000-0000-0000-000000000004';LegacyExchangeDN=$global:PraGate.CloudDn} }
+            Invoke-PraCloudPhase $global:PraGate.CloudContext @($global:PraGate.CloudRow) 'Recover'
+            $global:PraGate.CloudRow.CloudStatus | Should -Be 'Success'
+            $global:PraGate.CloudRow.DeprovisionConfirmed | Should -BeTrue
+            $global:PraGate.CloudRow.CloudX500 | Should -BeExactly $global:PraGate.ExpectedX500
+        }
+    }
+    It 'reads the cloud X500 of a user mailbox too, and a Get-User that fails never stops the confirmation of its deprovisioning' -ForEach @(@{Fails=$false},@{Fails=$true}) {
+        $global:PraGate.CloudRow.IsShared=$false; $global:PraGate.GetUserFails=$Fails
+        InModuleScope PRA.Cloud {
+            Mock Connect-PraCloudSession { param($Context) $Context['_PraCloudSession']=@{Graph=$false;Exo=$true;Subprocess=$false;Binding=@{TenantId='20000000-0000-0000-0000-000000000002';ConnectionId='30000000-0000-0000-0000-000000000003';ModuleLocation=$global:PraGate.CloudNetworkPath;ModulePath=$global:PraGate.CloudNetworkPath}} }
+            Mock Close-PraCloudSession { }
+            Mock Get-EXOMailbox { }
+            Mock Get-EXORecipient { [pscustomobject]@{RecipientTypeDetails='MailUser';UserPrincipalName='user1@gate.invalid';PrimarySmtpAddress='user1@gate.invalid';ExternalDirectoryObjectId='40000000-0000-0000-0000-000000000004'} }
+            Mock Get-User { if ($global:PraGate.GetUserFails) { throw 'SYNTHETIC: Get-User refused' }; [pscustomobject]@{RecipientTypeDetails='MailUser';ExternalDirectoryObjectId='40000000-0000-0000-0000-000000000004';LegacyExchangeDN='/o=ExchangeLabs/ou=Gate/cn=Recipients/cn=user1'} }
+            Invoke-PraCloudPhase $global:PraGate.CloudContext @($global:PraGate.CloudRow) 'Recover'
+            $global:PraGate.CloudRow.CloudStatus | Should -Be 'Success'
+            $global:PraGate.CloudRow.DeprovisionConfirmed | Should -BeTrue
+            if ($global:PraGate.GetUserFails) {
+                $global:PraGate.CloudRow.CloudX500 | Should -BeExactly ''
+                $global:PraGate.CloudRow.CloudDetail | Should -Match 'LegacyExchangeDN not readable.*Get-User refused'
+            } else {
+                $global:PraGate.CloudRow.CloudX500 | Should -BeExactly 'X500:/o=ExchangeLabs/ou=Gate/cn=Recipients/cn=user1'
+            }
         }
     }
     It 'uses the dedicated UPN selector without unsupported Recipient filter or output properties' {
@@ -4016,6 +4105,46 @@ Describe 'Whole main in an isolated PowerShell 7 process' {
         $run=Invoke-GateProcess $runtime @{Action='Finalize';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=$bundles.Manifest}
         $run.ExitCode | Should -Be 1
         ($run.MainResult.Issues.Message -join ' ') | Should -Match 'AD proof is out of date'
+        @(Get-GateWrites $runtime).Count | Should -Be $before
+    }
+    It 'Finalize adds the cloud X500 of a user mailbox that came back without it, with the tag restore of the same package' {
+        $runtime=New-GateRuntime -Name 'main-finalize-cloudx500-user'
+        $env:PRA_GATE_STATE=$runtime.StatePath; $env:PSModulePath=$runtime.Modules+';'+(Join-Path $PSHOME 'Modules')
+        Import-Module ActiveDirectory -Force -Global
+        $context=New-GateContext $runtime
+        $bundles=New-GateSourceBundles $context -ApplySnapshots
+        [IO.File]::WriteAllText($runtime.StatePath,[Management.Automation.PSSerializer]::Serialize($global:PraGateAd,35))
+        $cloudX500='X500:/o=ExchangeLabs/ou=Gate/cn=Recipients/cn=user1-cloud'
+        $manifest=[IO.File]::ReadAllText($bundles.Manifest) | ConvertFrom-Json -DateKind String
+        $manifest.Items[0] | Add-Member -NotePropertyName CloudX500 -NotePropertyValue $cloudX500
+        $forged=Join-Path (Split-Path $bundles.Manifest -Parent) 'Synthetic-Finalize-CloudX500.json'
+        Write-PraImmutableFile $forged ($manifest | ConvertTo-Json -Depth 20)
+        Write-PraImmutableFile ($forged+'.sha256') (Get-PraHash $forged)
+        $beforeEvents=@(Get-GateEvents $runtime).Count
+        $run=Invoke-GateProcess $runtime @{Action='Finalize';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=$forged}
+        $run.ExitCode | Should -Be 0 -Because ('evidence case '+(Split-Path $runtime.Root -Leaf))
+        $writes=@($run.Events | Select-Object -Skip $beforeEvents | Where-Object Operation -eq 'Set-ADUser')
+        $writes.Count | Should -Be 2
+        $one=@($writes | Where-Object { @($_.Detail.Replace.proxyAddresses) -contains $cloudX500 })
+        $one.Count | Should -Be 1 -Because 'only user1 carries the cloud X500 in the package'
+        $one[0].Detail.Replace.extensionAttribute1 | Should -BeExactly 'OriginalTag-1'
+        @($writes | Where-Object { $_.Detail.Replace.extensionAttribute1 -ceq 'OriginalTag-2' -and $null -eq $_.Detail.Replace.proxyAddresses }).Count | Should -Be 1 -Because 'user2 gets only its tag back'
+    }
+    It 'refuses a Finalize package whose cloud X500 address is not an X500 DN, before any write' {
+        $runtime=New-GateRuntime -Name 'main-finalize-cloudx500-bad'
+        $env:PRA_GATE_STATE=$runtime.StatePath; $env:PSModulePath=$runtime.Modules+';'+(Join-Path $PSHOME 'Modules')
+        Import-Module ActiveDirectory -Force -Global
+        $context=New-GateContext $runtime
+        $bundles=New-GateSourceBundles $context
+        $manifest=[IO.File]::ReadAllText($bundles.Manifest) | ConvertFrom-Json -DateKind String
+        $manifest.Items[0] | Add-Member -NotePropertyName CloudX500 -NotePropertyValue 'smtp:user1@gate.invalid'
+        $forged=Join-Path (Split-Path $bundles.Manifest -Parent) 'Synthetic-Finalize-CloudX500.json'
+        Write-PraImmutableFile $forged ($manifest | ConvertTo-Json -Depth 20)
+        Write-PraImmutableFile ($forged+'.sha256') (Get-PraHash $forged)
+        $before=@(Get-GateWrites $runtime).Count
+        $run=Invoke-GateProcess $runtime @{Action='Finalize';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=$forged}
+        $run.ExitCode | Should -Be 1
+        ($run.MainResult.Issues.Message -join ' ') | Should -Match 'invalid cloud X500 address'
         @(Get-GateWrites $runtime).Count | Should -Be $before
     }
     It 'blocks automatic post-cloud cleanup when AD changed during the synthetic polling phase' {
@@ -14973,7 +15102,8 @@ function Get-EXOMailbox { [CmdletBinding()]param($Identity, $ExternalDirectoryOb
 function Get-ConnectionInformation { [CmdletBinding()]param() [pscustomobject]@{ TenantID = '20000000-0000-0000-0000-000000000002'; State = 'Connected'; TokenStatus = 'Active'; ConnectionId = '30000000-0000-0000-0000-000000000003'; ModuleName = $global:PraGate.G320Path } }
 function Get-EXORecipient { [CmdletBinding()]param($Identity, $ExternalDirectoryObjectId, $UserPrincipalName, $Filter, $Properties, $ResultSize) throw 'SYNTHETIC BLOCK: EXO recipient' }
 function Get-Mailbox { [CmdletBinding()]param($Identity, $Filter, $ResultSize) throw 'SYNTHETIC BLOCK: mailbox' }
-Export-ModuleMember -Function Get-EXOMailbox, Get-EXORecipient, Get-Mailbox, Get-ConnectionInformation
+function Get-User { [CmdletBinding()]param($Identity, $Filter, $ResultSize) throw 'SYNTHETIC BLOCK: EXO user' }
+Export-ModuleMember -Function Get-EXOMailbox, Get-EXORecipient, Get-Mailbox, Get-User, Get-ConnectionInformation
 '@
         [IO.File]::WriteAllText($global:PraGate.G320Path, $networkSource, (New-Object Text.UTF8Encoding($true)))
         Get-Module PRA.Cloud, PraGateG320Network -All | Remove-Module -Force -ErrorAction SilentlyContinue
@@ -15076,6 +15206,18 @@ Export-ModuleMember -Function Get-EXOMailbox, Get-EXORecipient, Get-Mailbox, Get
         Remove-Item -LiteralPath 'Function:\New-G320Mailbox', 'Function:\Invoke-G320Search', 'Function:\Invoke-G320Recipient', 'Function:\Invoke-G320GetMailbox', 'Function:\New-G320Recipient', 'Function:\New-G320Request', 'Function:\New-G320Groups', 'Function:\Invoke-G320Worker' -ErrorAction SilentlyContinue
         Remove-Module PRA.Cloud, PraGateG320Network -Force -ErrorAction SilentlyContinue
         foreach ($key in 'G320Path', 'G320Binding', 'G320Calls', 'G320Store', 'G320RecipientCalls', 'G320Recipients', 'G320SharedMailbox') { $global:PraGate.Remove($key) }
+    }
+    It 'reads a plain account through a UPN filter and refuses one that is not the account of the pre-check' {
+        Mock Get-User -ModuleName PRA.Cloud { param($Filter) $Filter | Should -BeExactly "UserPrincipalName -eq 'shared1@gate.invalid'"; [pscustomobject]@{ RecipientTypeDetails = 'DisabledUser'; ExternalDirectoryObjectId = $global:PraGate.PlainUserId } }
+        $params = @{ Upn = 'shared1@gate.invalid'; PlainUser = $true; ExpectedIdentities = @{ 'shared1@gate.invalid' = @{ ObjectId = '40000000-0000-0000-0000-000000000004' } } }
+        $global:PraGate.PlainUserId = '40000000-0000-0000-0000-000000000004'
+        $answer = Invoke-G320Worker 'Recipient' $params
+        $answer.Found | Should -BeTrue
+        $answer.Type | Should -BeExactly 'DisabledUser'
+        $global:PraGate.PlainUserId = '50000000-0000-0000-0000-000000000005'
+        { Invoke-G320Worker 'Recipient' $params } | Should -Throw '*Account identity changed since the pre-check*'
+        $params.PlainUser = $false
+        (Invoke-G320Worker 'Recipient' $params).Found | Should -BeFalse
     }
     It 'reads the active mailboxes that carry the tag and one of the UPNs with one server-side filter, all the properties that the decision needs, unlimited, and matches the rows in memory: any letter case of the UPN, the confirmed id when known' {
         $global:PraGate.G320Store = @((New-G320Mailbox 1 -Upn 'USER1@Gate.Invalid'), (New-G320Mailbox 2), (New-G320Mailbox 3 -Id 'dddddddd-0000-0000-0000-000000000003'), (New-G320Mailbox 9 -Upn 'inactive9@gate.invalid' -Inactive $true))

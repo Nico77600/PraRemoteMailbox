@@ -1676,8 +1676,8 @@ function Write-PraAdDelta {
     foreach ($line in $consoleLines) { Write-PraHost @('         ', ('{0,-28} ' -f $line[0]), $line[1]) -Color $line[2] }
     $keptCloud = @(if ($record.Contains('KeptX500')) { $record['KeptX500'] | Where-Object { $_ } })
     if ($keptCloud.Count) {
-        foreach ($value in $keptCloud) { Write-PraLog -Context $Context -Message ("  proxyAddresses | KEPT X500 (written back by Entra Connect) : {0}" -f (ConvertTo-PraLogText -Value $value)) -Level Detail }
-        Write-PraItem -Context $Context -Status Info -Text ('{0}: {1} cloud X500 address(es) kept (written back by Entra Connect; replies to messages sent from the cloud keep working)' -f $record.SamAccountName, $keptCloud.Count)
+        foreach ($value in $keptCloud) { Write-PraLog -Context $Context -Message ("  proxyAddresses | KEPT X500 (written back by Entra Connect, or read in Exchange Online) : {0}" -f (ConvertTo-PraLogText -Value $value)) -Level Detail }
+        Write-PraItem -Context $Context -Status Info -Text ('{0}: {1} cloud X500 address(es) kept (written back by Entra Connect, or read in Exchange Online; replies to messages sent from the cloud keep working)' -f $record.SamAccountName, $keptCloud.Count)
     }
     if ((Test-PraOrdinalIgnoreCaseEqual $Plan.Operation 'Convert')) {
         # The cloud phase proves these addresses in Exchange Online (a reply to an old message is addressed by legacyExchangeDN); here the operator only sees how many.
@@ -1781,6 +1781,21 @@ function Get-PraProxyAddressKey {
     $colon = $Value.IndexOf(':', [StringComparison]::Ordinal)
     if ($colon -lt 0) { return $Value.ToLowerInvariant() }
     return $Value.Substring(0, $colon + 1) + $Value.Substring($colon + 1).ToLowerInvariant()
+}
+
+function Test-PraCloudX500Value {
+    <#
+        True for the X500 address of a cloud recipient as the Recover cloud phase reads it in Exchange Online (X500:<LegacyExchangeDN>):
+        the X500 type, an X.500 DN that starts with /o=, at most the length of an expected X500 address, no control character.
+        It travels in a Finalize package from the cloud server to the AD server, where it is written into proxyAddresses: anything else is refused.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([AllowNull()][AllowEmptyString()][string]$Value)
+    if ([string]::IsNullOrEmpty($Value) -or $Value.Length -gt $script:MaxExpectedX500Length) { return $false }
+    if (-not $Value.StartsWith('X500:/o=', [StringComparison]::OrdinalIgnoreCase) -or $Value.Length -le 8) { return $false }
+    foreach ($character in $Value.ToCharArray()) { if ([char]::IsControl($character)) { return $false } }
+    return $true
 }
 
 function Get-PraX500Difference {
@@ -2442,7 +2457,7 @@ function New-PraRow {
         BackupPath=''; LastOperation=''; CloudMailbox=$null; CloudLicense=$null; CloudStatus='N/A'; CloudDetail=''
         FinalStatus='Planned'; Detail=''; SharedFullAccess=@(); SharedSendAs=@(); SharedSendOnBehalf=@(); PermMissing=@(); PermDetail=''; Warnings=''
         BackupRec=$Record; DeproPending=$false; RestoreDeferred=$false
-        PreserveCloudMailbox=$false; PreserveLicense=$false; DeprovisionConfirmed=$false
+        PreserveCloudMailbox=$false; PreserveLicense=$false; DeprovisionConfirmed=$false; CloudX500=''; RestoredProxies=[string[]]@()
     }
 }
 
@@ -2469,7 +2484,7 @@ function New-PraPlan {
     #>
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions','',Justification='Reads and in-memory preparation only; writes are in Invoke-PraAdWrite.')]
     [CmdletBinding()]
-    param([hashtable]$Context, [string]$Identity, [ValidateSet('Convert','Recover','Deprovision','RestoreTag')][string]$Operation, $SourceRecord = $null, [switch]$RestoreRetention, [switch]$CheckDrift)
+    param([hashtable]$Context, [string]$Identity, [ValidateSet('Convert','Recover','Deprovision','RestoreTag')][string]$Operation, $SourceRecord = $null, [switch]$RestoreRetention, [switch]$CheckDrift, [string]$CloudX500 = '')
     $Context.CurrentOperation = $Operation; $Context.CurrentIdentity = $Identity
     $config = $Context.Config
     if ($null -ne $SourceRecord) { Assert-PraDomain $Context ([string]$SourceRecord.DistinguishedName) }
@@ -2540,11 +2555,16 @@ function New-PraPlan {
         # entry that is on the object now and was not in the original: nothing else is kept (the routing smtp address added by Convert is still removed),
         # no X500 is ever invented, and the value is kept byte for byte. Computed here, at plan time, so that the final restore of a Finalize sees the
         # writeback that happened since the AD phase.
+        # CloudX500: the X500 of the cloud recipient (its LegacyExchangeDN) that the Recover cloud phase read in Exchange Online for a deprovisioned shared
+        # mailbox. Added when it is neither in the original list nor already written back: an Entra Connect whose hybrid writeback does not reach the
+        # object never brings it. It is read, never made up; only the final restore of a shared mailbox (Finalize, or phase Both) passes it.
+        if ($CloudX500 -and -not (Test-PraCloudX500Value $CloudX500)) { throw "Invalid cloud X500 address for $Identity." }
         $originalProxies = $SourceRecord.Attributes.proxyAddresses
         $x500 = Get-PraX500Difference $before.proxyAddresses $originalProxies
-        if ($x500.Added.Count) {
-            $originalValues = if ([bool]$originalProxies.Present) { @([string[]]@($originalProxies.Value)) } else { @() }
-            $keptX500 = @($x500.Added)
+        $originalValues = if ([bool]$originalProxies.Present) { @([string[]]@($originalProxies.Value)) } else { @() }
+        $keptX500 = @($x500.Added)
+        if ($CloudX500 -and -not (Test-PraOrdinalIn -IgnoreCase $CloudX500 @(@($originalValues) + @($keptX500)))) { $keptX500 += $CloudX500 }
+        if ($keptX500.Count) {
             $desired.proxyAddresses = @{ Present=$true; Kind='MultiString'; Value=[string[]]@(@($originalValues) + @($keptX500) | Get-PraOrdinalSorted) }
         }
         $sourceGroup = Get-PraValue $SourceRecord 'Licensing' $null
@@ -3739,7 +3759,7 @@ function Invoke-PraSync {
 }
 #endregion
 
-Export-ModuleMember -Function Test-PraBatchOrigin, Get-PraBatchServerFinding, Test-PraServerInDomain, ConvertTo-PraLdapValue, Get-PraHash, Write-PraImmutableFile, New-PraPrivateDirectory, Write-PraJournal,
+Export-ModuleMember -Function Test-PraCloudX500Value, Test-PraBatchOrigin, Get-PraBatchServerFinding, Test-PraServerInDomain, ConvertTo-PraLdapValue, Get-PraHash, Write-PraImmutableFile, New-PraPrivateDirectory, Write-PraJournal,
     Initialize-PraDirectory, Read-PraDomainIdentity, Get-PraUser, Resolve-PraGroup, Get-PraGroupMember, Get-PraExpectedX500, Get-PraTarget, Find-PraRecoverOfBatch, Get-PraJournalTouchedObject, Assert-PraJournalChain, New-PraRow, New-PraPlan, Import-PraBackup, Invoke-PraAdPreview, Invoke-PraAdBatch,
     Import-PraProof, Invoke-PraSync, Test-PraSyncServer, Start-PraSyncProbe, Invoke-PraAdReplication, Assert-PraReceipt, Assert-PraCloudProofObject, Test-PraStateEqual, Assert-PraFollowupState, Initialize-PraPermissionCache, Test-PraPlanChange
 

@@ -383,6 +383,36 @@ $script:PraExoWorker = {
         $seenKeys = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList ([StringComparer]::OrdinalIgnoreCase)
         return @{ Found=$true; Type=$type; Keys=@($keys | Where-Object { $seenKeys.Add([string]$_) }); ObjectId=$oid; PrimarySmtpAddress=$smtp }
     }
+    # A shared mailbox deprovisioned by a Recover (MailUser with msExchRemoteRecipientType 8 on premises) can be left in Exchange Online as a synchronised account that is
+    # no recipient at all (User, or DisabledUser since the account of a shared mailbox is disabled): Get-EXORecipient does not list it, Get-User does.
+    # Read through a filter: an absent account is an empty result, never a "not found" error, whose text Exchange Online translates into the language of the session.
+    # A UPN that holds an apostrophe cannot go into a filter (see HasQuote): without a confirmed account id it is answered as absent, the check then keeps waiting.
+    function PlainUser {
+        param([string]$Upn)
+        if ([string]::IsNullOrWhiteSpace($Upn) -or $Upn -match '[\r\n\x00]') { throw 'Empty or invalid UPN.' }
+        $byId=Confirmed $Upn
+        $parsed=[guid]::Empty
+        if ($byId -and (-not [guid]::TryParse($byId,[ref]$parsed) -or $parsed -eq [guid]::Empty)) { throw "Invalid confirmed account id: $Upn" }
+        if (-not $byId -and (HasQuote $Upn)) { return @{ Found=$false; Type=$null; Keys=@() } }
+        $filter=if ($byId) { "ExternalDirectoryObjectId -eq '$($parsed.ToString())'" } else { ExactFilter $Upn }
+        $items=@(Get-User -Filter $filter -ResultSize 2 -ErrorAction Stop -WarningAction SilentlyContinue)
+        if ($items.Count -eq 0) { return @{ Found=$false; Type=$null; Keys=@() } }
+        if ($items.Count -gt 1) { throw "Exchange Online account not unique: $Upn" }
+        $type=[string](V $items[0] 'RecipientTypeDetails')
+        if (-not $type) { throw "Account type not returned: $Upn" }
+        $oid=[string](V $items[0] 'ExternalDirectoryObjectId' '')
+        $found=[guid]::Empty
+        if (-not [guid]::TryParse($oid,[ref]$found) -or $found -eq [guid]::Empty) { throw "Account identity incomplete: $Upn" }
+        if ($byId -and $found -ne $parsed) { throw "The Exchange Online account is not the Microsoft Entra ID account confirmed for this object: $Upn" }
+        $expected=V (V $P 'ExpectedIdentities' @{}) $Upn
+        if ($null -ne $expected -and -not (SameIgnoreCase $oid (V $expected 'ObjectId'))) { throw "Account identity changed since the pre-check: $Upn" }
+        # The LegacyExchangeDN of the account stays the one of the deprovisioned cloud mailbox: the final restore adds it on premises as an X500 address
+        # when the hybrid writeback of Entra Connect did not. A value that is not an X.500 DN (/o=...) of a bounded length without control character is not passed on.
+        $dn=[string](V $items[0] 'LegacyExchangeDN' '')
+        $cloudX500=''
+        if ($dn.StartsWith('/o=',[StringComparison]::OrdinalIgnoreCase) -and $dn.Length -gt 3 -and ($dn.Length + 5) -le 2048 -and $dn -notmatch '\p{Cc}') { $cloudX500='X500:' + $dn }
+        return @{ Found=$true; Type=$type; Keys=@($Upn); ObjectId=$oid; CloudX500=$cloudX500 }
+    }
     # The inactive mailbox of a deleted account has no account to confirm and another ExternalDirectoryObjectId than a live account with the same UPN.
     # Without a confirmed account it is found by UPN. With a confirmed account, an inactive mailbox that carries another ExternalDirectoryObjectId belongs to an
     # earlier account: it is not the mailbox of this object and never decides the verdict. One that carries none is a candidate found by UPN. Several candidates
@@ -747,7 +777,22 @@ $script:PraExoWorker = {
     }
     switch ($Operation) {
         'Mailbox' { return (Mailbox $upn) }
-        'Recipient' { return (Recipient $upn) }
+        'Recipient' {
+            $recipient=Recipient $upn
+            # PlainUser (Recover check of a shared mailbox): an object that is no recipient any more is read with Get-User, for its type and its LegacyExchangeDN.
+            if (-not $recipient.Found -and (V $P 'PlainUser' $false) -eq $true) { return (PlainUser $upn) }
+            # ReadX500 (Recover check): the LegacyExchangeDN of a recipient found, read with Get-User. Best effort: a failure leaves no address and a note,
+            # never an error, because the deprovisioning is proven without it; the final restore then keeps only what the Entra Connect writeback brought.
+            if ($recipient.Found -and (V $P 'ReadX500' $false) -eq $true) {
+                $recipient.CloudX500=''
+                try {
+                    $account=PlainUser $upn
+                    if ($account.Found -and (SameIgnoreCase $account.ObjectId $recipient.ObjectId)) { $recipient.CloudX500=[string](V $account 'CloudX500' '') }
+                    elseif ($account.Found) { $recipient.CloudX500Note='the account read with Get-User is not the recipient' }
+                } catch { $recipient.CloudX500Note=[string]$_.Exception.Message }
+            }
+            return $recipient
+        }
         'Hold' { return (Mailbox $upn -Hold) }
         'HoldBulk' { return (HoldBulk) }
     }
@@ -2470,7 +2515,7 @@ function Invoke-PraCloudPhase {
             $needGraph=$needGraph -or $lic -or $graphMailbox; $needExo=$needExo -or $exoMailbox
             [void]$states.Add(@{ Row=$row; Upn=$upn; Shared=$shared; Mailbox=$mb; License=$lic; GraphMailbox=$graphMailbox
                 ExoMailbox=$exoMailbox; Requests=$requests; PreserveMailbox=$preserveMailbox; PreserveLicense=$preserveLicense; Done=$false; PlainText=''
-                X500=$x500Expected; X500Reads=0; X500Failure=''; X500Last=$null; CoreDone=$false; IdentityChecked=$false; LastFailure=$null })
+                X500=$x500Expected; X500Reads=0; X500Failure=''; X500Last=$null; CoreDone=$false; IdentityChecked=$false; LastFailure=$null; DeprovisionedType='' })
         }
         if ($states.Count -eq 0) { return }
         if (Test-PraIdentityCheck $Context) { $needGraph=$true }
@@ -2511,11 +2556,24 @@ function Invoke-PraCloudPhase {
                                 [void]$details.Add("MBX:KeepCloudShared SharedMailbox present=$mbok; deprovisioning NOT confirmed, tag kept")
                                 if (-not $mbok) { [void]$plain.Add('the shared mailbox is not in Exchange Online as a shared mailbox') }
                             } else {
-                                $r=Invoke-PraExo -Context $Context -Operation 'Recipient' -Params @{ Upn=$s.Upn }
-                                $mbok=(Get-PraValue $m 'Found' $true) -eq $false -and (Get-PraValue $r 'Found' $false) -eq $true -and (Test-PraOrdinalIgnoreCaseEqual (Get-PraValue $r 'Type' '') 'MailUser')
+                                # A deprovisioned shared mailbox can stay a plain account in Exchange Online (User, or DisabledUser: its account is disabled) instead of a MailUser:
+                                # its mailbox is gone all the same, which is what the final restore needs. A user mailbox must still come back as a MailUser.
+                                $deprovisionedTypes=if ($s.Shared) { @('MailUser','User','DisabledUser') } else { @('MailUser') }
+                                # PlainUser (shared mailbox): an object that is no recipient any more is read with Get-User. ReadX500: the LegacyExchangeDN of the deprovisioned cloud mailbox, best effort.
+                                $r=Invoke-PraExo -Context $Context -Operation 'Recipient' -Params @{ Upn=$s.Upn; PlainUser=[bool]$s.Shared; ReadX500=$true }
+                                $mbok=(Get-PraValue $m 'Found' $true) -eq $false -and (Get-PraValue $r 'Found' $false) -eq $true -and (Test-PraOrdinalIgnoreCaseIn ([string](Get-PraValue $r 'Type' '')) $deprovisionedTypes)
+                                if ($mbok) {
+                                    $s.DeprovisionedType=[string](Get-PraValue $r 'Type' '')
+                                    # The X500 of the deprovisioned cloud mailbox: the final restore adds it on premises when the Entra Connect writeback did not (it travels in the Finalize package).
+                                    if ($null -ne $row.PSObject.Properties['CloudX500']) { $row.CloudX500=[string](Get-PraValue $r 'CloudX500' '') }
+                                    if (-not [string](Get-PraValue $r 'CloudX500' '')) {
+                                        $note=[string](Get-PraValue $r 'CloudX500Note' '')
+                                        [void]$details.Add('X500:cloud LegacyExchangeDN not readable, only the Entra Connect writeback is kept' + $(if ($note) { ' (' + ($note -replace '[\r\n]+',' ') + ')' } else { '' }))
+                                    }
+                                }
                                 [void]$details.Add("MBX:absence=$(-not [bool](Get-PraValue $m 'Found' $true)); recipient=$(Get-PraValue $r 'Type' 'none')")
                                 if ($s.GraphMailbox) { [void]$details.Add("Graph:Enabled=$($facts.Enabled),Provisioned=$($facts.Provisioned) (Exchange Online is authoritative, Graph errors stop)") }
-                                if (-not $mbok) { [void]$plain.Add($(if ((Get-PraValue $m 'Found' $true) -eq $true) { 'the mailbox still exists in Exchange Online (not deprovisioned yet)' } else { 'the object is not yet a mail user in Exchange Online (the sync has not run)' })) }
+                                if (-not $mbok) { [void]$plain.Add($(if ((Get-PraValue $m 'Found' $true) -eq $true) { 'the mailbox still exists in Exchange Online (not deprovisioned yet)' } elseif ($s.Shared) { 'the object is not yet a mail user or a plain account in Exchange Online (the sync has not run)' } else { 'the object is not yet a mail user in Exchange Online (the sync has not run)' })) }
                             }
                         } else {
                             $type=[string](Get-PraValue $m 'Type' '')
@@ -2556,7 +2614,7 @@ function Invoke-PraCloudPhase {
                             } else {
                                 $row.CloudStatus='Success'
                                 $row.FinalStatus=if ((Test-PraOrdinalIgnoreCaseEqual $Act 'Recover') -and [bool](Get-PraValue $row 'DeproPending' $false)) { 'Pending' } else { 'Success' }
-                                $what=if ((Test-PraOrdinalIgnoreCaseEqual $Act 'Recover')) { if ($s.PreserveMailbox) { 'shared mailbox kept in Exchange Online' } else { 'deprovisioned in Exchange Online (now a MailUser)' } }
+                                $what=if ((Test-PraOrdinalIgnoreCaseEqual $Act 'Recover')) { if ($s.PreserveMailbox) { 'shared mailbox kept in Exchange Online' } else { 'deprovisioned in Exchange Online (now a {0})' -f $(if ($s.DeprovisionedType) { $s.DeprovisionedType } else { 'MailUser' }) } }
                                     elseif ($s.Shared) { 'SharedMailbox ready, ' + ([string]$row.PermDetail -replace '; to grant=0; trustees missing in Exchange Online=0', '') }
                                     else { 'mailbox' + $(if ($s.License) { ' and licence' } else { '' }) + ' ready' }
                                 $null=Write-PraLog -Context $Context -Message ("{0}: {1}" -f $s.Upn, $what) -Level Success

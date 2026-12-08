@@ -835,6 +835,18 @@ function Get-PraCarriedIdentity {
     return $identity
 }
 
+function Test-PraCloudX500Missing {
+    <#
+        True for a user mailbox that the AD phase of a Recover restored without the X500 of its cloud mailbox: the value read in Exchange Online by the
+        cloud check is not in the proxyAddresses that phase restored, so the Entra Connect writeback did not bring it in time. The final restore
+        (Finalize, or phase Both) adds it. A shared mailbox gets it with its own final restore; a kept cloud mailbox is not touched.
+    #>
+    param($Row)
+    $value = [string](Get-PraValue $Row 'CloudX500' '')
+    if ([bool](Get-PraValue $Row 'DeproPending' $false) -or [bool](Get-PraValue $Row 'PreserveCloudMailbox' $false) -or -not $value -or -not (Test-PraCloudX500Value $value)) { return $false }
+    return -not (Test-PraOrdinalIn -IgnoreCase $value @(Get-PraValue $Row 'RestoredProxies' @()))
+}
+
 function Save-PraFinalizePackage {
     <#
     .SYNOPSIS
@@ -846,7 +858,11 @@ function Save-PraFinalizePackage {
     $proof = Import-PraProof $context $context.Proof.Path $context.Source 'Recover'
     $items = @(foreach ($row in $Rows) {
             if (-not (Test-PraOrdinalEqual $row.CloudStatus 'Success') -or $row.DeprovisionConfirmed -ne $true -or $row.ADVerified -ne $true) { throw 'Finalize package refused: AD proof or cloud deprovisioning not confirmed for every object.' }
-            [ordered]@{ ObjectGuid = $row.ObjectGuid; RestoreShared = [bool]$row.DeproPending; RestoreTag = [bool](Get-PraValue (Get-PraValue $row.BackupRec 'Retention' $null) 'Enabled' $false); CloudConfirmed = $true; DeprovisionConfirmed = $true }
+            $item = [ordered]@{ ObjectGuid = $row.ObjectGuid; RestoreShared = [bool]$row.DeproPending; RestoreTag = [bool](Get-PraValue (Get-PraValue $row.BackupRec 'Retention' $null) 'Enabled' $false); CloudConfirmed = $true; DeprovisionConfirmed = $true }
+            # The X500 of the deprovisioned cloud mailbox, read in Exchange Online: the AD server adds it when the Entra Connect writeback did not (shared mailboxes only).
+            $cloudX500 = [string](Get-PraValue $row 'CloudX500' '')
+            if ($cloudX500 -and (Test-PraCloudX500Value $cloudX500) -and ($item.RestoreShared -or (Test-PraCloudX500Missing $row))) { $item.CloudX500 = $cloudX500 }
+            $item
         })
     $packageId = [guid]::NewGuid().ToString('N')
     $directory = Join-Path $context.BackupFolder ('Finalize-' + $packageId)
@@ -907,7 +923,12 @@ function Get-PraFinalizeInput {
         $sourceEntry = Find-PraRecord $sourceIndex ([string]$item.ObjectGuid)
         if ($snapshotEntry.PreserveCloudMailbox -or ($item.RestoreShared -and (-not (Test-PraOrdinalEqual $proofEntry.Operation 'Deprovision') -or -not $sourceEntry.IsShared)) -or
             ($item.RestoreTag -and -not [bool](Get-PraValue (Get-PraValue $sourceEntry 'Retention' $null) 'Enabled' $false)) -or
-            (-not $item.RestoreShared -and -not $item.RestoreTag)) { throw 'Finalize package does not match the AD operations it proves.' }
+            (-not $item.RestoreShared -and -not $item.RestoreTag -and $null -eq (Get-PraValue $item 'CloudX500' $null))) { throw 'Finalize package does not match the AD operations it proves.' }
+        # Optional (a package written by an earlier version has none): the X500 of the cloud mailbox, for a shared mailbox to restore or for a user mailbox that
+        # the AD phase of the Recover restored (operation Recover in the proof).
+        $cloudX500 = Get-PraValue $item 'CloudX500' $null
+        if ($null -ne $cloudX500 -and ($cloudX500 -isnot [string] -or -not (Test-PraCloudX500Value $cloudX500) -or
+            (-not $item.RestoreShared -and (-not (Test-PraOrdinalEqual $proofEntry.Operation 'Recover') -or [bool]$sourceEntry.IsShared)))) { throw 'Finalize package: invalid cloud X500 address.' }
         $seen[$item.ObjectGuid] = $true
     }
     $itemByGuid = New-Object 'Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
@@ -2310,7 +2331,11 @@ try {
         $plans = @(foreach ($entry in $finalizeEntries) {
                 if ($entry.Item.RestoreShared) {
                     if (-not $entry.Record.IsShared) { throw 'Finalize package: shared mailbox restore requested for a user mailbox.' }
-                    $plan = New-PraPlan $context $entry.Record.ObjectGuid 'Recover' $entry.Record -RestoreRetention:$entry.Item.RestoreTag
+                    $plan = New-PraPlan $context $entry.Record.ObjectGuid 'Recover' $entry.Record -RestoreRetention:$entry.Item.RestoreTag -CloudX500 ([string](Get-PraValue $entry.Item 'CloudX500' ''))
+                }
+                elseif ($null -ne (Get-PraValue $entry.Item 'CloudX500' $null)) {
+                    # A user mailbox restored without the X500 of its cloud mailbox: the restore is computed again, with that address (and the tag when the package asks for it).
+                    $plan = New-PraPlan $context $entry.Record.ObjectGuid 'Recover' $entry.Record -RestoreRetention:$entry.Item.RestoreTag -CloudX500 ([string]$entry.Item.CloudX500)
                 }
                 else { $plan = New-PraPlan $context $entry.Record.ObjectGuid 'RestoreTag' $entry.Record }
                 Assert-PraFollowupState $context $plan $context.Proof
@@ -2678,6 +2703,11 @@ try {
                     $row.ADVerified = $true; $row.DeproPending = (Test-PraOrdinalEqual $verifiedRecord.Operation 'Deprovision'); $row.BackupPath = $context.Proof.Receipt.Path
                     $provenPlan = Find-PraRecord $plannedIndex ([string]$record.ObjectGuid)
                     $row.PreserveCloudMailbox = [bool]$provenPlan.PreserveCloudMailbox; $row.PreserveLicense = [bool]$provenPlan.PreserveLicense
+                    # The proxyAddresses that the AD phase of the Recover restored (a user mailbox): the cloud check tells from them whether the X500 of the cloud mailbox is missing on premises.
+                    if ((Test-PraOrdinalEqual $verifiedRecord.Operation 'Recover')) {
+                        $restored = Get-PraValue (Get-PraValue $provenPlan 'PlannedAttributes' $null) 'proxyAddresses' $null
+                        if ($null -ne $restored -and [bool](Get-PraValue $restored 'Present' $false)) { $row.RestoredProxies = [string[]]@(@(Get-PraValue $restored 'Value' @()) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ }) }
+                    }
                 }
                 $context.Rows.Add($row)
             }
@@ -2714,7 +2744,7 @@ try {
             Confirm-PraApply ("Complete {0} object(s) in Exchange Online (wait for the mailboxes, grant up to {1} shared mailbox permission(s))?" -f $cloudRows.Count, $grants)
         }
         elseif ($context.AllowMutation -and (Test-PraOrdinalIgnoreCaseEqual $effectivePhase 'Cloud') -and (Test-PraOrdinalIgnoreCaseEqual $Action 'Recover')) {
-            Confirm-PraApply ("Check the deprovisioning of {0} object(s) in Exchange Online, then package any final shared mailbox and tag restoration for the AD server?" -f $cloudRows.Count)
+            Confirm-PraApply ("Check the deprovisioning of {0} object(s) in Exchange Online, then package any final shared mailbox, tag and cloud X500 restoration for the AD server?" -f $cloudRows.Count)
         }
         if ($needCloudJournal) { Initialize-PraCloudJournal }
         Initialize-PraCloudAuthority
@@ -2824,7 +2854,11 @@ try {
                 }
                 $taggedSet = New-Object 'Collections.Generic.HashSet[object]' ([Collections.Generic.ReferenceEqualityComparer]::Instance)
                 foreach ($taggedRow in $tagged) { [void]$taggedSet.Add($taggedRow) }
-                $followup = @($cloudRows | Where-Object { -not $_.PreserveCloudMailbox -and ($_.DeproPending -or $taggedSet.Contains($_)) })
+                $missingX500 = @($cloudRows | Where-Object { Test-PraCloudX500Missing $_ })
+                if ($missingX500.Count) {
+                    Write-PraItem -Context $context -Status Warn -Text ('{0} user mailbox(es) came back on premises without the X500 address of their cloud mailbox (the Entra Connect writeback did not bring it): the final restore adds it, read in Exchange Online. Check the export errors of the AD connector in Entra Connect (permission-issue on proxyAddresses).' -f $missingX500.Count)
+                }
+                $followup = @($cloudRows | Where-Object { -not $_.PreserveCloudMailbox -and ($_.DeproPending -or $taggedSet.Contains($_) -or (Test-PraCloudX500Missing $_)) })
                 foreach ($row in $followup) { if (-not (Test-PraOrdinalEqual $row.CloudStatus 'Success') -or $row.DeprovisionConfirmed -ne $true -or $row.ADVerified -ne $true) { throw 'Cloud deprovisioning or AD proof not confirmed: restore and tag clean-up blocked.' } }
                 if (-not $followup.Count) { Write-PraItem -Context $context -Status Skip -Text 'Nothing left to restore.' }
                 elseif ((Test-PraOrdinalIgnoreCaseEqual $effectivePhase 'Cloud') -or $defer -or -not @(Get-Module -ListAvailable ActiveDirectory).Count) {
@@ -2837,8 +2871,10 @@ try {
                     Initialize-PraDirectory $context
                     Write-PraBatchOrigin -Source $context.Source -DomainRead
                     $plans = @(foreach ($row in $followup) {
-                            $operation = if ($row.DeproPending) { 'Recover' } else { 'RestoreTag' }
-                            $plan = New-PraPlan $context $row.ObjectGuid $operation $row.BackupRec -RestoreRetention
+                            $addX500 = ($row.DeproPending -or (Test-PraCloudX500Missing $row))
+                            $operation = if ($addX500) { 'Recover' } else { 'RestoreTag' }
+                            $cloudX500 = if ($addX500) { [string](Get-PraValue $row 'CloudX500' '') } else { '' }
+                            $plan = New-PraPlan $context $row.ObjectGuid $operation $row.BackupRec -RestoreRetention -CloudX500 $cloudX500
                             Assert-PraFollowupState $context $plan $context.Proof
                             $row.DeproPending = $false; $plan.Row = $row
                             $plan
