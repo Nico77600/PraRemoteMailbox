@@ -1,6 +1,6 @@
 # PRA Remote Mailbox
 
-When the on-premises Exchange servers are lost, gives every user a mailbox in Exchange Online and rolls everything back when Exchange is available again. PowerShell 7.6 engine, optional WPF window. Author: Nicolas Fabert. Version 3.3.1.
+When the on-premises Exchange servers are lost, gives every user a mailbox in Exchange Online and rolls everything back when Exchange is available again. PowerShell 7.6 engine, used through its console (a WPF window) or the command line. Author: Nicolas Fabert. Version 3.3.2.
 
 This folder contains everything needed to run the tool: `Invoke-PraRemoteMailbox.ps1`, its modules and WPF window, the configuration and CSV samples, the report template and the two guides (user guide and reference guide). Tests and build tools stay outside it, in the repository.
 
@@ -26,14 +26,23 @@ This folder contains everything needed to run the tool: `Invoke-PraRemoteMailbox
 
 ## Quick start
 
-```powershell
-notepad .\config\PraRemoteMailbox.config.psd1      # scope, licence group, routing domain, Entra Connect, tenant
+The console is the usual way to use the tool. In PowerShell 7.6, in this folder:
 
+```powershell
+Get-ChildItem . -Recurse -File -Force | Unblock-File   # once: Windows blocks downloaded files
+notepad .\config\PraRemoteMailbox.config.psd1           # scope, licence group, routing domain, Entra Connect, tenant
+pwsh -STA -File .\Invoke-PraRemoteMailbox.ps1 -Gui      # the console: Setup, Task, Verify, Run, Next steps
+```
+
+**The server cannot check the publisher's certificate** (no Internet, as on a server rebuilt after a disaster): PowerShell may refuse the script, or a PowerShell window may stay open on its own while the console waits. Start the console with `pwsh -ExecutionPolicy Bypass -STA -File .\Invoke-PraRemoteMailbox.ps1 -Gui`. The tool still checks its own signatures and every file at each start. A policy set by Group Policy wins over `-ExecutionPolicy`: see the [reference guide, chapter 5](docs/PraRemoteMailbox-Guide.md#execution-policy-publisher-trust-and-application-control).
+
+The same work from the command line (Preview unless `-Mode Apply`):
+
+```powershell
 .\Invoke-PraRemoteMailbox.ps1 -Action Convert -Identity jdupont@contoso.com   # preview: nothing is written
 .\Invoke-PraRemoteMailbox.ps1 -Action Convert -Mode Apply                     # backup, AD, sync, Exchange Online
 .\Invoke-PraRemoteMailbox.ps1 -Action Recover -Batch 1d5ac20b -Mode Apply     # roll a batch back
 .\Invoke-PraRemoteMailbox.ps1 -Action Check -Identity jdupont@contoso.com     # provisioned or not in Exchange Online
-pwsh -STA -File .\Invoke-PraRemoteMailbox.ps1 -Gui                            # optional WPF window
 ```
 
 Keep the `Backups` folder on a durable, protected volume: the backups are the only way back.
