@@ -4125,10 +4125,11 @@ Describe 'Whole main in an isolated PowerShell 7 process' {
         $run.ExitCode | Should -Be 0 -Because ('evidence case '+(Split-Path $runtime.Root -Leaf))
         $writes=@($run.Events | Select-Object -Skip $beforeEvents | Where-Object Operation -eq 'Set-ADUser')
         $writes.Count | Should -Be 2
-        $one=@($writes | Where-Object { @($_.Detail.Replace.proxyAddresses) -contains $cloudX500 })
+        $proxies={ param($w) $replace=$w.Detail.Replace; if ($replace -is [Collections.IDictionary]) { if ($replace.Contains('proxyAddresses')) { @($replace['proxyAddresses']) } } elseif ($replace.PSObject.Properties['proxyAddresses']) { @($replace.proxyAddresses) } }
+        $one=@($writes | Where-Object { @(& $proxies $_) -contains $cloudX500 })
         $one.Count | Should -Be 1 -Because 'only user1 carries the cloud X500 in the package'
         $one[0].Detail.Replace.extensionAttribute1 | Should -BeExactly 'OriginalTag-1'
-        @($writes | Where-Object { $_.Detail.Replace.extensionAttribute1 -ceq 'OriginalTag-2' -and $null -eq $_.Detail.Replace.proxyAddresses }).Count | Should -Be 1 -Because 'user2 gets only its tag back'
+        @($writes | Where-Object { $_.Detail.Replace.extensionAttribute1 -ceq 'OriginalTag-2' -and @(& $proxies $_).Count -eq 0 }).Count | Should -Be 1 -Because 'user2 gets only its tag back'
     }
     It 'refuses a Finalize package whose cloud X500 address is not an X500 DN, before any write' {
         $runtime=New-GateRuntime -Name 'main-finalize-cloudx500-bad'
