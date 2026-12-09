@@ -1,7 +1,7 @@
 ﻿---
 title: PRA Remote Mailbox
 subtitle: User guide
-version: 3.3.1
+version: 3.3.2
 author: Nicolas Fabert
 updated: 2026-12-02
 runtime: PowerShell 7.6 (engine and window)
@@ -152,6 +152,18 @@ Tick every box before you begin. If you cannot tick a box, stop and ask.
 - [ ] I know the **test person**: one real person who agrees to be moved first.
 - [ ] I know who to call if I am stuck. Name and phone number: ____________________
 
+### What each server needs
+
+Your administrator installs these programs once. The **Setup** page checks them with its lights.
+
+| What | Where | Why |
+|---|---|---|
+| **PowerShell 7.6** | Every server | The tool runs in it. The older Windows PowerShell 5.1 does not work. |
+| **RSAT ActiveDirectory** | The directory server | It talks to the company directory. |
+| **The cloud programs**: Exchange Online 3.10.1 or later, Microsoft Graph 2.41.1 or later | The cloud server | They talk to Microsoft 365. [Step 2](#2--put-the-tool-on-the-server) gives the commands. |
+| **Internet access to Microsoft 365** | The cloud server | The tool signs in and reads the mailboxes. |
+| **The tool folder, unblocked** | Every server | Windows blocks files that come from the Internet. [Step 2](#2--put-the-tool-on-the-server) unblocks them. |
+
 ### Ask your administrator for these rights
 
 You do not need to understand these lists. Give them to your administrator. There are two lists. The **quick list** works fast, but it gives more than the tool needs. The **exact list** gives only what the tool needs. The exact technical table is in the [reference guide, chapter 4](PraRemoteMailbox-Guide.md#permissions). The reference guide is the file `PraRemoteMailbox-Guide.html`, in the same `docs` folder as this guide.
@@ -208,6 +220,14 @@ You do this part **one time**. It is best to do it **before** the disaster, as a
 Get-ChildItem D:\PRA\PraRemoteMailbox -Recurse -File -Force | Unblock-File
 ```
 
+5. On the cloud server only, install the cloud programs. Copy these lines into the same window and press **Enter**:
+
+```powershell
+Install-Module ExchangeOnlineManagement -MinimumVersion 3.10.1 -Scope AllUsers -Force
+Install-Module Microsoft.Graph.Authentication -MinimumVersion 2.41.1 -Scope AllUsers -Force
+Install-Module Microsoft.Graph.Users -MinimumVersion 2.41.1 -Scope AllUsers -Force
+```
+
 **You should see:** the window comes back with a new empty line. No message means it worked.
 
 **If not:** if Windows says that `PowerShell 7` does not exist, ask your administrator to install it. It is a free program from Microsoft. Windows PowerShell 5.1 (the older program, with a dark blue window) does **not** work with this version.
@@ -242,6 +262,14 @@ Fill in these lines, between the quotes. Your administrator knows the values. Th
 ```powershell
 pwsh -STA -File D:\PRA\PraRemoteMailbox\Invoke-PraRemoteMailbox.ps1 -Gui
 ```
+
+**If PowerShell refuses the tool, or a black window stays open alone:** this server cannot check the certificate of the publisher. It happens without Internet, for example on a server rebuilt after a disaster. Close the console. Open it again with this line:
+
+```powershell
+pwsh -ExecutionPolicy Bypass -STA -File D:\PRA\PraRemoteMailbox\Invoke-PraRemoteMailbox.ps1 -Gui
+```
+
+`-ExecutionPolicy Bypass` counts only for this window and the windows it opens. Nothing changes on the server. The tool still checks its own signature and every file. If PowerShell still refuses, a company rule decides (a Group Policy). Stop and ask your administrator.
 
 **You should see:** the console opens. It starts on the **Setup** page. Look at the **lights**. A light is a small box with a mark. A **green check** means "this is ready". A **red cross** means "this is missing".
 
@@ -691,37 +719,31 @@ The tool writes **private data**. The backups hold every detail of every person 
 
 Find what you **see** in the left column. The middle column says what it **means**. The right column says what to **do**. If you are not sure, **stop and ask**.
 
+### When you open the console
+
 | I see this | It means | Do this |
 |---|---|---|
 | A **light is red** on **Setup** | A program or a way to sign in is missing on this server. | Read the red text. Ask your administrator to fix it. Press **Check again**. If the server only does one part, a red light for the other part is normal. |
+| PowerShell **refuses to run** the tool, or a **black window stays open alone** while the console waits | This server cannot check the certificate of the publisher of the tool. It happens without Internet, for example on a server rebuilt after a disaster. | Close the console. Open it again with the line of [step 4](#4--open-the-console), under *If PowerShell refuses the tool*. The tool still checks its own files. |
 | *Security.RequireProtectedFolders is on and … location(s) are not protected* | Your administrator asked the tool to stop when other people can change or read its folders, and they can. **Nothing was changed.** | Give the message to your administrator: it names the folders and the commands that close them. The run can start again once they are done. |
-| An orange line *The package differs from the originals kept on this server …* | The package that came back is not the same as the files this server kept when it sent them. It may have been changed on the way. The tool goes on, unless your administrator asked it to refuse. | Do not go on if you are not sure. Copy the package again from the other server. Read the **fingerprint** (twenty letters and digits, like *3FA9-C21B-07DE-55A0-91C4*) to the person on the other server by phone: it must be the same. |
-| *The AD proof does not match this Convert backup* (or *its backup*) | The backup or the package was changed after the other server made it, or it belongs to another batch. When this happens while a package is read, the tool takes back what it had unpacked. | Do not use these files. Copy the package again from the other server and compare the fingerprint. |
-| *Transfer package: the folder … already exists and is different from the package* | A folder of the same batch is already in the `Backups` folder and is not the package you gave. **Nothing was changed.** | Read the **Next steps**: they name the folder and give a `Move-Item` command that puts it aside (nothing is deleted). Run it, then run the same command again. |
-| *The fingerprint of this package is …, not the one given with -ExpectedFingerprint* | The package is not the one the other server announced. **Nothing was imported.** | Copy the package again from the other server. Ask what its fingerprint is. |
-| An orange line *… records another tenant than this run knows* (or *another domain*) | A file was made for another company account or another directory. | Stop and ask. You may be on the wrong server or the wrong settings file. |
-| An orange line *The batch changes the membership of the licence group …* | The batch names a licence group that is not the one in your settings file. | Stop and ask. Your administrator reads the group with the command in the message. |
-| An orange line *… has no .auth file* or *does NOT match* | Your administrator turned on the shared secret, and the file next to the package is missing or wrong. | Copy the `.auth` file with the package, **three files** together. If it still does not match, stop and ask. |
-| The **Next steps** say *A proof is dated in the future: the clocks of the two servers differ* | The time of the two servers is not the same. The tool refuses a proof that comes from the future. **Nothing was changed.** | Ask your administrator to give both servers the same time source. Then run the **Check** again on the cloud server. |
-| An orange line *The retention proof stood in for a live answer …* | The directory server could not ask Microsoft 365 itself, so it used the file of the cloud server. | Read it to your administrator. It is allowed, but a live answer is better. |
-| *Retention.RequireLiveCheck is on: …* | Your administrator asked that the directory server asks Microsoft 365 itself, and it could not. **Nothing was changed.** | Ask your administrator to set the sign-in of this server. |
 | An orange line *Folder permissions: …* | Other people can change or read a folder of the tool. The tool goes on. | Give the line to your administrator. It holds the command that closes the door. |
-| *The file '…' is protected and this run cannot read it* | Your administrator turned on the protection of the backups and packages. This server or this account does not have the key (a certificate, a key file or a passphrase). **Nothing was changed.** | Give the message to your administrator: it names the file and the key it needs. Do not copy the file again, it is not damaged. |
-| *The file '…' was changed or damaged (its authentication tag does not match)* | A protected file is not the one that was written. It is refused. | Copy the file again from the other server. If it stays the same, stop and ask. |
-| An orange line *N object(s) are likely to be refused by Active Directory when this is applied* | The Preview read the permissions of these people in the directory. Your account may be refused when it writes them. **Nothing was changed.** | Give the line to your administrator. It holds the command that shows the permissions of the first person. The run is not stopped: the real run stops at the first refusal. |
-| An orange line *N file(s) cannot be compared with the originals kept on this server* | The files of the package are protected and this server cannot open them. It cannot tell whether they are the same as the files it kept. They are **not** known to differ. | Ask your administrator to give this server the key. |
 | An orange line *No Windows event is written in this run …* | Your administrator did not yet register the place where the tool records each Apply in the Windows event log. The tool goes on. | Give the line to your administrator. It holds the command, to run once as administrator. |
-| An orange line *The chain of the journal … is broken* | The seal of the journal of a batch, if your administrator turned it on, does not match: a line was changed, cut or removed. The tool goes on, unless your administrator asked it to refuse. | Do not go on if you are unsure: give the line to your administrator. |
 | An orange line *Package integrity: the certificate chain of the publisher cannot be built* | This computer cannot check the certificate of the publisher (no Internet, as on an isolated server). The signature itself is valid, so the tool starts. The run also writes the warning in its log, its summary and its report. | Nothing to do. Your administrator can install the publisher certificate to remove the line. |
 | The button **Choose a task** is **grey** | A needed light is red, or the settings file is wrong. | Fix the red light. If a message talks about the settings file, open the file and look at the line named. |
 | The **sign-in window does not open** | The tool opens its own window for Microsoft. It may hide behind another window. | Look at the Windows taskbar for a black window named *PRA Remote Mailbox - cloud sign-in*. Click it. Sign in. Do not close it. |
 | *Microsoft Graph: found … The tool needs both in one same version 2.41.1 or later* | The Microsoft 365 programs on this server are too old, or not in the same version. **Nothing was changed.** | Ask your administrator to run the command written in the message. Press **Check again**. |
+| *A Microsoft Graph session already exists in this console* | A cloud session is already open in the same window. | Close all PowerShell windows. Open a new one. Start again. |
+
+### During a preview or a run
+
+| I see this | It means | Do this |
+|---|---|---|
+| An orange line *N object(s) are likely to be refused by Active Directory when this is applied* | The Preview read the permissions of these people in the directory. Your account may be refused when it writes them. **Nothing was changed.** | Give the line to your administrator. It holds the command that shows the permissions of the first person. The run is not stopped: the real run stops at the first refusal. |
 | *Nothing was changed in AD. This account cannot write to …* | The directory server refused your account. | Run the tool on that directory server, or with an account that has the rights. The **Next steps** give the command: run the **Preview** first, then the same command with `-Mode Apply`. The backup folder that was written is kept: it is not a batch to continue. |
 | *… Microsoft 365 did not answer (network)* | The connection to Microsoft 365 did not work for a moment. **Nothing was changed** by a Preview or a Check. | Press the button again, or run the command of the **Next steps** again when the connection works. If it comes back, ask your administrator to check the network. |
 | *Microsoft 365 is limiting or not answering this run …* or *… kept limiting the requests …* | Microsoft 365 slowed the tool down, or did not answer, for too long. The tool already tried again many times. **Nothing was changed** on the people it did not reach. What it did is kept. | Wait a few minutes. Run the command of the **Next steps** again. If it comes back every time, ask your administrator to raise the retry time in the settings file. |
 | *… is not the account synchronised from this Active Directory object* (or *… returned 2 accounts …*) | In the cloud, the e-mail address of this person belongs to **another** account. It can be an account made by hand, or a duplicate. The tool stopped for this person. It never works on the wrong account. **Nothing was changed on it.** | Ask your administrator to give one of the two accounts another address, or to remove the duplicate. Then run the same command again. |
 | *The domain controller … does not answer from this machine* | This server cannot reach the directory server. **Nothing was changed.** | Run the check on a server that reaches the directory server, or give the e-mail address of the mailbox instead of the account name. |
-| *A Microsoft Graph session already exists in this console* | A cloud session is already open in the same window. | Close all PowerShell windows. Open a new one. Start again. |
 | **The red button stays grey** on **Verify** | The preview is not done, or the word is not typed. | Press **Preview**. Type the word **CONVERT**, **RECOVER** or **FINALIZE**. Spaces and capitals do not matter. |
 | *N blocking* in red after **Preview** | The tool refuses some people. | Click the line. Read the reason. Remove the person from the list, or stop and ask. |
 | An **orange triangle** (warning) | The tool can go on, but you must read. | Read the text. If you understand it, go on. If not, stop and ask. |
@@ -732,7 +754,6 @@ Find what you **see** in the left column. The middle column says what it **means
 | A batch is marked **Partial: 3 of 10 converted** | The move stopped at its first error. Three people were moved and checked, the other seven were not moved. | Continue the batch to finish the three people. Move the others in a new move after the cause is fixed, or roll the whole batch back. Ask your administrator. |
 | *Recover stopped before any change: the retention policy does not hold …* | Before a rollback removes the cloud mailboxes, the tool checks that the retention policy holds them. It does not hold some of them, or the tool could not check. **Nothing was changed.** | Read the yellow lines of the Preview and the **Next steps**. Ask the person who looks after retention to fix the policy, then run the **Preview** again. To go on anyway, for one run, tick the box on the **Task** page. |
 | A yellow line says *… changed since this batch left them* | Some people were changed after the move (an address was added, or they were moved again). The rollback puts the saved values back over them. | Read the planned values of these people in the **Preview** before the real run. Nothing is blocked. |
-| A package line is red: **Invalid** | The file is damaged, comes from another environment, or its `.zip.sha256` file is not next to it. | Copy the `.zip` and the `.zip.sha256` files again, together in the same folder, without renaming them. Check that both servers have the same `Environment`. |
 | *Active Directory replication was NOT confirmed on …* | One directory server did not receive the change in time. | Read the **Next steps** page. It says to start the synchronisation again later. Ask your administrator. |
 | The result says **Pending** | A part remains. It is **not** an error. | Do what the **Next steps** page says. On two servers: carry the package to the other server. |
 | *Entra Connect sync will not be possible: …* | Before it changed anything, the tool tried the Entra Connect server with your account. The server refused your account, or did not answer. **Nothing was changed.** | Read the reason in the message. Ask your administrator to give your account the right it names, or to check the server name and the remote connection. Or ask to switch the sync off (`EntraConnect.Sync`) and to start the sync by hand after the move. Then start again. |
@@ -741,6 +762,28 @@ Find what you **see** in the left column. The middle column says what it **means
 | *… is already converted by batch …* | You started the move again for a person who is already moved. **Nothing was changed.** | Do not move this person again. To finish the batch (sync and package, the directory is not changed again), use the command given in the Next steps: `.\Invoke-PraRemoteMailbox.ps1 -Action Convert -Phase AD -Mode Apply -Batch <batch ID>`. |
 | An orange line says *X500 missing in Exchange Online* | The new mailbox is ready and works, but it does not have an old address of the person yet. An answer to a very **old message** could come back to the sender as an error until it appears. | It is not serious: the move is done. Ask your administrator to run a sync, then a **Check**. |
 | *Scope.Mode = OU requires Scope.SearchBase: no OU is set* | You started a move, and the settings file does not say which people to take. **Nothing was changed.** | Ask your administrator to fill the setting named in the message, or give one account. A cloud server never needs it. |
+
+### Packages, proofs and backups
+
+These lines are about the files that the tool writes and reads: the backups, and the packages carried between two servers.
+
+| I see this | It means | Do this |
+|---|---|---|
+| An orange line *The package differs from the originals kept on this server …* | The package that came back is not the same as the files this server kept when it sent them. It may have been changed on the way. The tool goes on, unless your administrator asked it to refuse. | Do not go on if you are not sure. Copy the package again from the other server. Read the **fingerprint** (twenty letters and digits, like *3FA9-C21B-07DE-55A0-91C4*) to the person on the other server by phone: it must be the same. |
+| *The AD proof does not match this Convert backup* (or *its backup*) | The backup or the package was changed after the other server made it, or it belongs to another batch. When this happens while a package is read, the tool takes back what it had unpacked. | Do not use these files. Copy the package again from the other server and compare the fingerprint. |
+| *Transfer package: the folder … already exists and is different from the package* | A folder of the same batch is already in the `Backups` folder and is not the package you gave. **Nothing was changed.** | Read the **Next steps**: they name the folder and give a `Move-Item` command that puts it aside (nothing is deleted). Run it, then run the same command again. |
+| *The fingerprint of this package is …, not the one given with -ExpectedFingerprint* | The package is not the one the other server announced. **Nothing was imported.** | Copy the package again from the other server. Ask what its fingerprint is. |
+| An orange line *… records another tenant than this run knows* (or *another domain*) | A file was made for another company account or another directory. | Stop and ask. You may be on the wrong server or the wrong settings file. |
+| An orange line *The batch changes the membership of the licence group …* | The batch names a licence group that is not the one in your settings file. | Stop and ask. Your administrator reads the group with the command in the message. |
+| An orange line *… has no .auth file* or *does NOT match* | Your administrator turned on the shared secret, and the file next to the package is missing or wrong. | Copy the `.auth` file with the package, **three files** together. If it still does not match, stop and ask. |
+| The **Next steps** say *A proof is dated in the future: the clocks of the two servers differ* | The time of the two servers is not the same. The tool refuses a proof that comes from the future. **Nothing was changed.** | Ask your administrator to give both servers the same time source. Then run the **Check** again on the cloud server. |
+| An orange line *The retention proof stood in for a live answer …* | The directory server could not ask Microsoft 365 itself, so it used the file of the cloud server. | Read it to your administrator. It is allowed, but a live answer is better. |
+| *Retention.RequireLiveCheck is on: …* | Your administrator asked that the directory server asks Microsoft 365 itself, and it could not. **Nothing was changed.** | Ask your administrator to set the sign-in of this server. |
+| *The file '…' is protected and this run cannot read it* | Your administrator turned on the protection of the backups and packages. This server or this account does not have the key (a certificate, a key file or a passphrase). **Nothing was changed.** | Give the message to your administrator: it names the file and the key it needs. Do not copy the file again, it is not damaged. |
+| *The file '…' was changed or damaged (its authentication tag does not match)* | A protected file is not the one that was written. It is refused. | Copy the file again from the other server. If it stays the same, stop and ask. |
+| An orange line *N file(s) cannot be compared with the originals kept on this server* | The files of the package are protected and this server cannot open them. It cannot tell whether they are the same as the files it kept. They are **not** known to differ. | Ask your administrator to give this server the key. |
+| An orange line *The chain of the journal … is broken* | The seal of the journal of a batch, if your administrator turned it on, does not match: a line was changed, cut or removed. The tool goes on, unless your administrator asked it to refuse. | Do not go on if you are unsure: give the line to your administrator. |
+| A package line is red: **Invalid** | The file is damaged, comes from another environment, or its `.zip.sha256` file is not next to it. | Copy the `.zip` and the `.zip.sha256` files again, together in the same folder, without renaming them. Check that both servers have the same `Environment`. |
 | Nothing in the list of batches or packages | The files are not on this server. | Copy the folder or the package here. Use **Import package…**. |
 
 ### If the Entra Connect sync failed

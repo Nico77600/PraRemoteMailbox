@@ -4,6 +4,16 @@ All notable changes of PRA Remote Mailbox. Author: Nicolas Fabert. Versions foll
 a MAJOR version changes the command line or the configuration file, a MINOR version adds a feature,
 a PATCH version fixes a defect. The backup formats have their own version (see the guide, annex D).
 
+## 3.3.2 — 2026-12-08
+
+### Fixed
+- Recover of a shared mailbox: Exchange Online can leave the deprovisioned object as a plain account (`User`, or `DisabledUser`) instead of a MailUser. The cloud check read only `Get-EXORecipient`, which does not list such an account, so it waited until its timeout and no final restore was ever packaged. For a shared mailbox, an absent mailbox with a `User`, `DisabledUser` or `MailUser` account, read with `Get-User -Filter`, now confirms the deprovisioning. A user mailbox must still come back as a MailUser.
+- Recover: the cloud check reads the `LegacyExchangeDN` of the deprovisioned cloud mailbox (best effort, with `Get-User`), and the final restore (Finalize, or phase Both) adds it on premises as an X500 address when the Entra Connect writeback did not bring it. A shared mailbox gets it with its own final restore; a user mailbox gets a final restore only when the address is missing from what the AD phase restored, with a warning about the writeback. Replies to messages sent from the cloud during the disaster then keep working when the hybrid writeback of Entra Connect does not reach the object. A Finalize package carries the value in the optional `CloudX500` field of its items; a package written by an earlier version is still read.
+
+### Changed
+- Documentation: the README, the package README and the guides start with the prerequisites and the console, the usual way to use the tool; the command line comes second. A new *Special cases* table in the README, and the user guide splits its troubleshooting table by moment (opening the console, a preview or a run, packages and backups).
+- Documentation: a server that cannot check the publisher's certificate (no Internet, as after a disaster) starts the console with `pwsh -ExecutionPolicy Bypass -STA -File .\Invoke-PraRemoteMailbox.ps1 -Gui`, so that no PowerShell window that the console opens is left waiting on its own. The tool still checks its own signatures and files at each start.
+
 ## 3.3.1 — 2026-12-02
 
 ### Fixed

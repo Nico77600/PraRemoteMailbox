@@ -6,7 +6,9 @@
 </p>
 
 <p align="center">
+  <a href="#before-you-start"><b>Before you start</b></a> &nbsp;&middot;&nbsp;
   <a href="#get-started"><b>Get started</b></a> &nbsp;&middot;&nbsp;
+  <a href="#special-cases"><b>Special cases</b></a> &nbsp;&middot;&nbsp;
   <a href="#how-it-works"><b>How it works</b></a> &nbsp;&middot;&nbsp;
   <a href="#convert-and-recover"><b>Convert and Recover</b></a> &nbsp;&middot;&nbsp;
   <a href="#console"><b>Console</b></a> &nbsp;&middot;&nbsp;
@@ -21,37 +23,23 @@
 </p>
 
 > [!TIP]
-> **Download the latest release.** Open the [latest release](https://github.com/Nico77600/PraRemoteMailbox/releases/latest) and download **`PraRemoteMailbox-3.3.1.zip`** under *Assets* (its SHA-256 is in the release notes). That ZIP is the signed tool, with the HTML guides. Do not use the **Source code** archives or the green **Code** button: they are a copy of the repository, not the release package.
-
-> [!IMPORTANT]
-> Files downloaded from the Internet may be blocked by Windows and fail to run. Before using this project, unblock every file in the downloaded folder:
->
-> ```powershell
-> Get-ChildItem "C:\Chemin\Du\Dossier" -Recurse -File -Force | Unblock-File
-> ```
->
-> Replace the example path with the folder where you downloaded or extracted this project.
->
-> The `Install-Module` commands in this documentation use `-Force`, so they also update or reinstall a module that is already installed. If an older version still conflicts, close every PowerShell window, open a new one (as administrator for `-Scope AllUsers`), run `Uninstall-Module <ModuleName> -AllVersions -Force`, then run the `Install-Module` command again.
-
-> [!IMPORTANT]
-> **PowerShell 7.6 is required (`pwsh.exe`).** Windows PowerShell 5.1 and PowerShell 7.5 or earlier are refused before any code runs; install PowerShell 7.6 LTS first (`winget install Microsoft.PowerShell`, or the MSI from https://aka.ms/powershell). The **2.2.x releases remain the Windows PowerShell 5.1 version** for servers that cannot have PowerShell 7; 2.2.x is no longer supported and receives no fix. Backups, proofs and Finalize packages written by older versions are still read and restore unchanged (the formats did not change, [reference guide](package/docs/PraRemoteMailbox-Guide.md) annex D).
-
-## Why
-
-In a hybrid organisation, a mailbox hosted on-premises is only a *mail user* for Exchange Online. If the on-premises Exchange servers are lost (ransomware, site loss, corrupted databases), these users have no mailbox at all — and a normal migration is impossible, because moving a mailbox needs the on-premises servers. As long as **Active Directory and Entra Connect** still work, the fastest way back to e-mail is to give each user a **new, empty mailbox in Exchange Online** and to recreate the access to the shared mailboxes. *PRA* stands for *Plan de Reprise d'Activité*, the disaster recovery plan. When Active Directory and Entra Connect are lost too (scenario 2), use [PRA Cloud Mailbox](https://github.com/Nico77600/PraCloudMailbox) instead: it gives the users and shared mailboxes an Exchange Online mailbox on their existing identity, from the cloud only, and rolls everything back once the infrastructure is rebuilt.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="package/docs/images/readme-why-dark.png">
-  <img alt="Three ideas: the mail servers of the company are lost; the tool gives each person a new, empty mailbox in the cloud; when the old servers work again, the tool puts everything back as the backup says" src="package/docs/images/readme-why-light.png">
-</picture>
-
-Done by hand, this means rewriting about ten Exchange attributes per object in Active Directory, for hundreds of objects, under stress — and keeping every original value to come back later: a wrong or lost value cannot be repaired without a backup. This tool does the conversion in a planned, verified and **reversible** way.
-
-**Author:** Nicolas Fabert · **Version:** 3.3.1, 2026-12-02 ([changelog](CHANGELOG.md)).
+> **Download the latest release.** Open the [latest release](https://github.com/Nico77600/PraRemoteMailbox/releases/latest) and download **`PraRemoteMailbox-3.3.2.zip`** under *Assets* (its SHA-256 is in the release notes). That ZIP is the signed tool, with the HTML guides. Do not use the **Source code** archives or the green **Code** button: they are a copy of the repository, not the release package.
 
 > [!CAUTION]
-> Convert creates **new, empty** mailboxes in Exchange Online: the content of the on-premises mailboxes is not moved. A Recover deprovisions the cloud mailboxes: export first what was received in the cloud during the disaster, or protect it with a retention policy (reference guide, chapter 6). Before it removes anything, a Recover checks that the retention policy holds the mailboxes and stops when it does not (`-AcceptRetentionRisk` accepts the risk for one run).
+> Convert creates **new, empty** mailboxes in Exchange Online: the content of the on-premises mailboxes is not moved. A Recover deprovisions the cloud mailboxes: export first what was received in the cloud during the disaster, or protect it with a retention policy. A Recover checks that retention first and stops when it does not hold.
+
+## Before you start
+
+| You need | Notes |
+|---|---|
+| **Active Directory and Entra Connect** that still work | Exchange on-premises may be down. Both lost too: use [PRA Cloud Mailbox](https://github.com/Nico77600/PraCloudMailbox). |
+| **PowerShell 7.6** (`pwsh.exe`) | `winget install Microsoft.PowerShell`. Windows PowerShell 5.1 and PowerShell 7.5 are refused. |
+| **The modules, for PowerShell 7** | RSAT `ActiveDirectory` on the AD server; `ExchangeOnlineManagement` 3.10.1+, `Microsoft.Graph.Authentication` and `Microsoft.Graph.Users` 2.41.1+ (one same version) on the cloud server. Commands in step 2 below. |
+| **Your rights** | No Domain Admin, no Global Administrator: see [Minimum permissions](#minimum-permissions). |
+| **A licence group** | It gives Exchange Online to the users. Shared mailboxes need no licence. |
+| **One server, or two** | One server that reaches Active Directory and Microsoft 365, or an AD server plus a **cloud server**: any Windows machine of yours with Internet access. |
+| **The release ZIP, unblocked** | Windows blocks downloaded files: unblock the whole folder (step 2). |
+| **A safe place for the backups** | A protected volume that survives the disaster. The backups are the only way back. |
 
 ## Get started
 
@@ -60,89 +48,101 @@ Done by hand, this means rewriting about ten Exchange attributes per object in A
   <img alt="The guided path. Set up once: 1 get your rights, 2 put the tool on the server, 3 fill in the settings file, 4 open the console. Then branch A, move mailboxes to the cloud: 5 try one mailbox, 6 move everyone, 7 read the report. Or branch B, go back: 5 roll back, 6 complete the rollback on two servers, 7 read the report" src="package/docs/images/readme-path-light.png">
 </picture>
 
-One path for everyone. Set the tool up once (**1 to 4**), then take branch **A** to move the mailboxes to the cloud, branch **B** to go back, or both. **Always try one mailbox first** (step 5). The commands use one example — the AD server `DC01`, the domain `contoso.com`, the tool in `D:\PRA\PraRemoteMailbox`, a test user `alice.vance@contoso.com`. Change only these names to yours. The [user guide](package/docs/PraRemoteMailbox-UserGuide.md) explains each step with a picture, what you should see and what to do if not, in plain words.
-
-### Set up once · 1 to 4
+The **console** is the normal way to use the tool. Set it up once (**1 to 4**), then follow the pages. The [user guide](package/docs/PraRemoteMailbox-UserGuide.md) explains each step with a picture, in plain words.
 
 ```powershell
-# 1 · Get your rights. Give the table "Requirements" below to your administrator (minimum rights, derived from the code).
+# 1 · Get your rights: give the table "Minimum permissions" below to your administrator.
 
-# 2 · On the server, in PowerShell 7.6 as administrator: put the tool in its folder and unblock it.
-#     Download PraRemoteMailbox-3.3.1.zip from the latest release (under Assets, not Source code) and extract it to D:\PRA\PraRemoteMailbox
+# 2 · As administrator, in PowerShell 7.6: extract the release ZIP to D:\PRA\PraRemoteMailbox, unblock it, install the modules
 Get-ChildItem D:\PRA\PraRemoteMailbox -Recurse -File -Force | Unblock-File
 Install-Module ExchangeOnlineManagement -MinimumVersion 3.10.1 -Scope AllUsers -Force
-Install-Module Microsoft.Graph.Authentication -MinimumVersion 2.41.1 -Scope AllUsers -Force     # one command per module: PowerShellGet refuses -MinimumVersion with several names
+Install-Module Microsoft.Graph.Authentication -MinimumVersion 2.41.1 -Scope AllUsers -Force   # one module per command
 Install-Module Microsoft.Graph.Users -MinimumVersion 2.41.1 -Scope AllUsers -Force
 
 # 3 · Fill in the settings: scope, licence group, routing domain, Entra Connect server, tenant
 notepad D:\PRA\PraRemoteMailbox\config\PraRemoteMailbox.config.psd1
 
-# 4 · Open the console: the lights on the first page, all green or grey
+# 4 · Open the console
 pwsh -STA -File D:\PRA\PraRemoteMailbox\Invoke-PraRemoteMailbox.ps1 -Gui
 ```
 
-<details>
-<summary><b>What you see</b> · the Setup page: one light per prerequisite; a red light says what is missing</summary>
-<br>
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="package/docs/images/console-setup-dark.png">
-  <img alt="The Setup page of the console: the environment, what this server can run, and the prerequisite lights, all green" src="package/docs/images/console-setup-light.png">
-</picture>
-</details>
+The server cannot check the certificate of the publisher, or a console window stays open alone? See [Special cases](#special-cases).
 
-### A · Move mailboxes to the cloud · 5 to 7
+**In the console**, five pages, from left to right:
 
-```powershell
-# 5 · Try ONE mailbox first. Preview (nothing is written), then Apply.
-cd D:\PRA\PraRemoteMailbox
-.\Invoke-PraRemoteMailbox.ps1 -Action Convert -Identity alice.vance@contoso.com
-.\Invoke-PraRemoteMailbox.ps1 -Action Convert -Identity alice.vance@contoso.com -Mode Apply
-
-# 6 · Move everyone: the scope of the settings file, on one server
-.\Invoke-PraRemoteMailbox.ps1 -Action Convert                  # preview
-.\Invoke-PraRemoteMailbox.ps1 -Action Convert -Mode Apply      # backup, AD, sync, Exchange Online
-#     Two servers (no single server reaches both Active Directory and Microsoft 365): on the AD server, then copy ONE zip file to the cloud server
-.\Invoke-PraRemoteMailbox.ps1 -Action Convert -Phase AD -Mode Apply
-.\Invoke-PraRemoteMailbox.ps1 -Action Convert -Phase Cloud -Batch 'PRA-PROD-Convert-490cc62e-for-Cloud.zip' -Mode Apply   # on the cloud server
-
-# 7 · Read the report: the Next steps page (or the summary) gives its path. Note the batch ID.
-```
-
-In the console, the same path is five pages: **Setup**, **Task** (*Move mailboxes to Exchange Online*, *Single identity (test)*), **Verify** (**Preview**, type the confirmation word, **Convert the mailboxes**), **Run** and **Next steps**.
+1. **Setup**: every light green or grey. A red light says what is missing.
+2. **Task**: choose **Move mailboxes to Exchange Online** (A) or **Roll back a conversion** (B). Start with **Single identity (test)**: one mailbox first, always.
+3. **Verify**: **Preview** (nothing is written), type the confirmation word, then the red button.
+4. **Run**: the steps, their waits and their warnings.
+5. **Next steps**: the result, the report, the batch ID to write down, and the next step. On two servers it names the one file to carry to the other server.
 
 <details>
-<summary><b>What you see</b> · Task, Verify, Run, Next steps for one test mailbox</summary>
+<summary><b>What you see</b> · Setup, Task, Verify, Run, Next steps for one test mailbox</summary>
 <br>
 <table>
   <tr>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="package/docs/images/console-setup-dark.png"><img alt="The Setup page of the console: the environment, what this server can run, and the prerequisite lights, all green" src="package/docs/images/console-setup-light.png"></picture><br><sub><b>Setup</b> &middot; one light per prerequisite</sub></td>
     <td width="50%" valign="top"><a href="package/docs/images/console-task-light.png"><img alt="The Task page: the card Move mailboxes to Exchange Online, the object source Single identity (test)" src="package/docs/images/console-task-light.png"></a><br><sub><b>Task</b> &middot; what to do, and on what: one test identity first</sub></td>
-    <td width="50%" valign="top"><a href="package/docs/images/console-verify-light.png"><img alt="The Verify page: one mailbox will be converted, nothing blocking; the confirmation word typed" src="package/docs/images/console-verify-light.png"></a><br><sub><b>Verify</b> &middot; the preview in plain words, then the confirmation word</sub></td>
   </tr>
   <tr>
-    <td width="50%" valign="top"><a href="package/docs/images/console-run-finished-light.png"><img alt="The Run page when the conversion is done: six green steps and the journey of the mailbox" src="package/docs/images/console-run-finished-light.png"></a><br><sub><b>Run</b> &middot; the steps, their waits and warnings, the journey of each mailbox</sub></td>
-    <td width="50%" valign="top"><a href="package/docs/images/console-next-light.png"><img alt="The Next steps page: the result, the batch, the buttons Open report and Open log" src="package/docs/images/console-next-light.png"></a><br><sub><b>Next steps</b> &middot; the result, the report, the next command</sub></td>
+    <td width="50%" valign="top"><a href="package/docs/images/console-verify-light.png"><img alt="The Verify page: one mailbox will be converted, nothing blocking; the confirmation word typed" src="package/docs/images/console-verify-light.png"></a><br><sub><b>Verify</b> &middot; the preview in plain words, then the confirmation word</sub></td>
+    <td width="50%" valign="top"><a href="package/docs/images/console-next-light.png"><img alt="The Next steps page: the result, the batch, the buttons Open report and Open log" src="package/docs/images/console-next-light.png"></a><br><sub><b>Next steps</b> &middot; the result, the report, the next step</sub></td>
   </tr>
 </table>
 </details>
 
-### B · Go back · 5 to 7
+<details>
+<summary><b>Command line</b> · the same path without the console (scripts, scheduled tasks)</summary>
 
 ```powershell
-# 5 · Roll back, when the old servers work again. Preview, then Apply, with the batch ID of the Convert.
-.\Invoke-PraRemoteMailbox.ps1 -Action Recover -Batch 490cc62e
-.\Invoke-PraRemoteMailbox.ps1 -Action Recover -Batch 490cc62e -Mode Apply
+cd D:\PRA\PraRemoteMailbox
+# A · Move: one mailbox first (Preview, then Apply), then the scope of the settings file
+.\Invoke-PraRemoteMailbox.ps1 -Action Convert -Identity alice.vance@contoso.com
+.\Invoke-PraRemoteMailbox.ps1 -Action Convert -Identity alice.vance@contoso.com -Mode Apply
+.\Invoke-PraRemoteMailbox.ps1 -Action Convert -Mode Apply
+#     Two servers: the AD part, then ONE zip file to carry to the cloud server
+.\Invoke-PraRemoteMailbox.ps1 -Action Convert -Phase AD -Mode Apply
+.\Invoke-PraRemoteMailbox.ps1 -Action Convert -Phase Cloud -Batch 'PRA-PROD-Convert-490cc62e-for-Cloud.zip' -Mode Apply
 
-# 6 · Two servers only: Recover on the AD server, then on the cloud server (it writes a Finalize package), then Finalize on the AD server
-#     Each package has its own ID: the one of the Convert batch is only used to pick the batch to roll back
+# B · Go back, with the batch ID of the Convert
+.\Invoke-PraRemoteMailbox.ps1 -Action Recover -Batch 490cc62e -Mode Apply
+#     Two servers: Recover on the AD server, then on the cloud server, then Finalize on the AD server (each package has its own ID)
 .\Invoke-PraRemoteMailbox.ps1 -Action Recover -Phase AD -Batch 490cc62e -Mode Apply
 .\Invoke-PraRemoteMailbox.ps1 -Action Recover -Phase Cloud -Batch 'PRA-PROD-Recover-5ad39f71-for-Cloud.zip' -Mode Apply
 .\Invoke-PraRemoteMailbox.ps1 -Action Finalize -Batch 'PRA-PROD-Finalize-b7d41a9c-for-AD.zip' -Mode Apply
 
-# 7 · Read the report; check a mailbox at any time
+# Check one mailbox at any time (read only)
 .\Invoke-PraRemoteMailbox.ps1 -Action Check -Identity alice.vance@contoso.com
 ```
 
-Keep the `Backups` folder on a durable, protected volume: the backups are the only way back. The environment values of the configuration are empty in this repository. The zip of each [release](https://github.com/Nico77600/PraRemoteMailbox/releases) contains only the files needed to run; `.\tools\New-PraPackage.ps1` builds the same package from the repository.
+Without `-Mode Apply` the tool only reads. Every Apply prints the batch ID and the exact next command.
+</details>
+
+## Special cases
+
+| Situation | What you see | What to do |
+|---|---|---|
+| **The server cannot check the certificate of the publisher**: no Internet, no root certificate or no revocation list, as on a server rebuilt after a disaster | PowerShell refuses the script, or a PowerShell window stays open on its own (an orphan window) while the console waits | Open the console with **`pwsh -ExecutionPolicy Bypass -STA -File D:\PRA\PraRemoteMailbox\Invoke-PraRemoteMailbox.ps1 -Gui`**. Bypass applies to this window and to the windows it opens, nothing else. The tool still checks its own signature and every file at each start, and refuses a changed file. |
+| The execution policy is set by **Group Policy** | `-ExecutionPolicy Bypass` changes nothing | Trust the publisher on the server, or ask for an exception: [reference guide, chapter 5](package/docs/PraRemoteMailbox-Guide.md#execution-policy-publisher-trust-and-application-control). |
+| **AllSigned**, with Internet | PowerShell asks whether to run software from this publisher | Add the publisher to the Trusted Publishers once, after checking the thumbprint ([SECURITY.md](SECURITY.md)). |
+| Files **still blocked** | *cannot be loaded*, or a security warning for each file | Unblock the whole folder again (step 2). |
+| An orange line *Package integrity: the certificate chain of the publisher cannot be built* | The tool starts anyway | Normal on an isolated server: the signature itself is valid. Installing the root certificate removes the line. |
+| The **sign-in window** does not appear | A run waits at the Microsoft sign-in | Look in the taskbar for the window *PRA Remote Mailbox - cloud sign-in*: the sign-in may be behind it. Or set `Exo.DisableWAM = $true` for a browser sign-in. |
+| **Two servers**: no server reaches both Active Directory and Microsoft 365 | The Setup page says **AD** or **Cloud** | Normal: run each part on its server and carry one zip file ([Two servers, one file](#two-servers-one-file)). |
+| **No one at the keyboard** (scheduled task) | No prompt can be answered | Certificate sign-in and `-Force`: [reference guide, chapter 7](package/docs/PraRemoteMailbox-Guide.md#7-unattended-execution). |
+
+## Why
+
+In a hybrid organisation, a mailbox hosted on-premises is only a *mail user* for Exchange Online. If the on-premises Exchange servers are lost (ransomware, site loss, corrupted databases), these users have no mailbox at all, and a normal migration is impossible: moving a mailbox needs the on-premises servers. As long as **Active Directory and Entra Connect** still work, the fastest way back to e-mail is a **new, empty mailbox in Exchange Online** for each user, and the access to the shared mailboxes recreated. *PRA* stands for *Plan de Reprise d'Activité*, the disaster recovery plan.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="package/docs/images/readme-why-dark.png">
+  <img alt="Three ideas: the mail servers of the company are lost; the tool gives each person a new, empty mailbox in the cloud; when the old servers work again, the tool puts everything back as the backup says" src="package/docs/images/readme-why-light.png">
+</picture>
+
+Done by hand, this means rewriting about ten Exchange attributes per object in Active Directory, for hundreds of objects, under stress, and keeping every original value to come back later. This tool does it in a planned, verified and **reversible** way.
+
+**Author:** Nicolas Fabert · **Version:** 3.3.2, 2026-12-08 ([changelog](CHANGELOG.md)).
 
 ## How it works
 
@@ -257,17 +257,6 @@ Derived from the code, not from habit: no Domain Admin, no Global Administrator.
 | Exchange Online, certificate | Application permission `Exchange.ManageAsApp` (admin consent) and the Entra role **Exchange Recipient Administrator** for the application; a CSP certificate in `CurrentUser\My` (reference guide, annex C) |
 
 To try the tool, the guide first lists broader rights that work quickly: they are never required, and they are to be reviewed after the rehearsal; the table above is the exact list for the real day. A few points depend on Microsoft services and are flagged for a lab check in the reference guide (*What the code cannot tell you*).
-
-## Quick start
-
-The short version of [Get started](#get-started), once the rights and the settings file are ready. PowerShell 7.6, as administrator, in the tool folder:
-
-```powershell
-cd D:\PRA\PraRemoteMailbox
-Get-ChildItem . -Recurse -File -Force | Unblock-File
-pwsh -STA -File .\Invoke-PraRemoteMailbox.ps1 -Gui                       # the console: Setup, Task, Verify, Run, Next steps
-.\Invoke-PraRemoteMailbox.ps1 -Action Convert -Identity alice.vance@contoso.com   # or the command line: one mailbox, preview only
-```
 
 ## Documentation
 
