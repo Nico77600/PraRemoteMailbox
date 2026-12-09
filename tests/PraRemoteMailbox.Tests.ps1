@@ -2938,8 +2938,9 @@ Export-ModuleMember -Function Get-EXOMailbox,Get-EXORecipient,Get-User,Get-MgUse
         }
     }
     It 'reads with Get-User the LegacyExchangeDN of a shared mailbox that came back as a MailUser, and passes on only an X.500 DN' -ForEach @(
-        @{Dn='/o=ExchangeLabs/ou=Gate/cn=Recipients/cn=shared';Expected='X500:/o=ExchangeLabs/ou=Gate/cn=Recipients/cn=shared'},@{Dn='';Expected=''},@{Dn='cn=not-x500';Expected=''},@{Dn=('/o=Gate/cn='+[char]7);Expected=''}) {
-        $global:PraGate.CloudRow.IsShared=$true; $global:PraGate.CloudDn=$Dn; $global:PraGate.ExpectedX500=$Expected
+        @{Dn='/o=ExchangeLabs/ou=Gate/cn=Recipients/cn=shared';Bel=$false;Expected='X500:/o=ExchangeLabs/ou=Gate/cn=Recipients/cn=shared'},@{Dn='';Bel=$false;Expected=''},@{Dn='cn=not-x500';Bel=$false;Expected=''},@{Dn='/o=Gate/cn=';Bel=$true;Expected=''}) {
+        # The control character is added here, not in the data: the NUnit report of the CI writes the data of a test, and XML cannot hold a BEL.
+        $global:PraGate.CloudRow.IsShared=$true; $global:PraGate.CloudDn=if ($Bel) { $Dn+[char]7 } else { $Dn }; $global:PraGate.ExpectedX500=$Expected
         InModuleScope PRA.Cloud {
             Mock Connect-PraCloudSession { param($Context) $Context['_PraCloudSession']=@{Graph=$false;Exo=$true;Subprocess=$false;Binding=@{TenantId='20000000-0000-0000-0000-000000000002';ConnectionId='30000000-0000-0000-0000-000000000003';ModuleLocation=$global:PraGate.CloudNetworkPath;ModulePath=$global:PraGate.CloudNetworkPath}} }
             Mock Close-PraCloudSession { }
