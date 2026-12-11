@@ -23,7 +23,7 @@
 </p>
 
 > [!TIP]
-> **Download the latest release.** Open the [latest release](https://github.com/Nico77600/PraRemoteMailbox/releases/latest) and download **`PraRemoteMailbox-3.3.2.zip`** under *Assets* (its SHA-256 is in the release notes). That ZIP is the signed tool, with the HTML guides. Do not use the **Source code** archives or the green **Code** button: they are a copy of the repository, not the release package.
+> **Download the latest release.** Open the [latest release](https://github.com/Nico77600/PraRemoteMailbox/releases/latest) and download **`PraRemoteMailbox-3.3.3.zip`** under *Assets* (its SHA-256 is in the release notes). That ZIP is the signed tool, with the HTML guides. Do not use the **Source code** archives or the green **Code** button: they are a copy of the repository, not the release package.
 
 > [!CAUTION]
 > Convert creates **new, empty** mailboxes in Exchange Online: the content of the on-premises mailboxes is not moved. A Recover deprovisions the cloud mailboxes: export first what was received in the cloud during the disaster, or protect it with a retention policy. A Recover checks that retention first and stops when it does not hold.
@@ -35,7 +35,7 @@
 | **Active Directory and Entra Connect** that still work | Exchange on-premises may be down. Both lost too: use [PRA Cloud Mailbox](https://github.com/Nico77600/PraCloudMailbox). |
 | **PowerShell 7.6** (`pwsh.exe`) | `winget install Microsoft.PowerShell`. Windows PowerShell 5.1 and PowerShell 7.5 are refused. |
 | **The modules, for PowerShell 7** | RSAT `ActiveDirectory` on the AD server; `ExchangeOnlineManagement` 3.10.1+, `Microsoft.Graph.Authentication` and `Microsoft.Graph.Users` 2.41.1+ (one same version) on the cloud server. Commands in step 2 below. |
-| **Your rights** | No Domain Admin, no Global Administrator: see [Minimum permissions](#minimum-permissions). |
+| **Your rights** | No Domain Admin, no Global Administrator: see *Minimum permissions* under [Requirements](#requirements). |
 | **A licence group** | It gives Exchange Online to the users. Shared mailboxes need no licence. |
 | **One server, or two** | One server that reaches Active Directory and Microsoft 365, or an AD server plus a **cloud server**: any Windows machine of yours with Internet access. |
 | **The release ZIP, unblocked** | Windows blocks downloaded files: unblock the whole folder (step 2). |
@@ -128,7 +128,7 @@ Without `-Mode Apply` the tool only reads. Every Apply prints the batch ID and t
 | Files **still blocked** | *cannot be loaded*, or a security warning for each file | Unblock the whole folder again (step 2). |
 | An orange line *Package integrity: the certificate chain of the publisher cannot be built* | The tool starts anyway | Normal on an isolated server: the signature itself is valid. Installing the root certificate removes the line. |
 | The **sign-in window** does not appear | A run waits at the Microsoft sign-in | Look in the taskbar for the window *PRA Remote Mailbox - cloud sign-in*: the sign-in may be behind it. Or set `Exo.DisableWAM = $true` for a browser sign-in. |
-| **Two servers**: no server reaches both Active Directory and Microsoft 365 | The Setup page says **AD** or **Cloud** | Normal: run each part on its server and carry one zip file ([Two servers, one file](#two-servers-one-file)). |
+| **Two servers**: no server reaches both Active Directory and Microsoft 365 | The Setup page says **AD** or **Cloud** | Normal: run each part on its server and carry one zip file (see *Two servers, one file* under [How it works](#how-it-works)). |
 | **No one at the keyboard** (scheduled task) | No prompt can be answered | Certificate sign-in and `-Force`: [reference guide, chapter 7](package/docs/PraRemoteMailbox-Guide.md#7-unattended-execution). |
 
 ## Why
@@ -142,7 +142,7 @@ In a hybrid organisation, a mailbox hosted on-premises is only a *mail user* for
 
 Done by hand, this means rewriting about ten Exchange attributes per object in Active Directory, for hundreds of objects, under stress, and keeping every original value to come back later. This tool does it in a planned, verified and **reversible** way.
 
-**Author:** Nicolas Fabert · **Version:** 3.3.2, 2026-12-08 ([changelog](CHANGELOG.md)).
+**Author:** Nicolas Fabert · **Version:** 3.3.3, 2026-12-11 ([changelog](CHANGELOG.md)).
 
 ## How it works
 
@@ -257,6 +257,16 @@ Derived from the code, not from habit: no Domain Admin, no Global Administrator.
 | Exchange Online, certificate | Application permission `Exchange.ManageAsApp` (admin consent) and the Entra role **Exchange Recipient Administrator** for the application; a CSP certificate in `CurrentUser\My` (reference guide, annex C) |
 
 To try the tool, the guide first lists broader rights that work quickly: they are never required, and they are to be reviewed after the rehearsal; the table above is the exact list for the real day. A few points depend on Microsoft services and are flagged for a lab check in the reference guide (*What the code cannot tell you*).
+
+## Quick start
+
+The short version of [Get started](#get-started), once the rights are given. PowerShell 7.6; one server, or the AD server and the cloud server.
+
+1. **Get the rights.** Give the table *Minimum permissions* under [Requirements](#requirements) to your administrator: no Domain Admin, no Global Administrator.
+2. **Put the tool on the server.** Download `PraRemoteMailbox-3.3.3.zip` from the [latest release](https://github.com/Nico77600/PraRemoteMailbox/releases/latest), extract it, unblock the folder, and install the modules for PowerShell 7 (the exact commands are in [Get started](#get-started)). On two servers, do it on both.
+3. **Fill in the settings file** `config\PraRemoteMailbox.config.psd1`: scope, licence group, routing domain, Entra Connect server, tenant.
+4. **Open the console** with `pwsh -STA -File .\Invoke-PraRemoteMailbox.ps1 -Gui` and make every light of the Setup page green. A server that cannot check the publisher's certificate: see [Special cases](#special-cases).
+5. **Try one mailbox first**: choose *Single identity (test)*, read the Preview, type the confirmation word, then run. Read the [report](#reports), then go on with the scope of the settings file, or choose *Roll back a conversion* to go back ([Convert and Recover](#convert-and-recover)).
 
 ## Documentation
 
