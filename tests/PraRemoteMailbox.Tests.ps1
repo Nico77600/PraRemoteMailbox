@@ -4576,7 +4576,7 @@ Export-ModuleMember -Function Show-PraGui
         [IO.File]::WriteAllText((Join-Path $runtime.Package 'module\PRA.Gui.psm1'),$stub,(New-Object Text.UTF8Encoding($true)))
         Set-PraFixtureHash -Root $runtime.Package -Relative 'module\PRA.Gui.psm1'
         $entry=Join-Path $runtime.Package 'Invoke-PraRemoteMailbox.ps1'
-        $exe=(Get-Command $Engine -CommandType Application -ErrorAction Stop).Source
+        $exe=Join-Path $PSHOME $Engine
         foreach ($mixed in @($false,$true)) {
             $info=New-Object Diagnostics.ProcessStartInfo
             $info.FileName=$exe
