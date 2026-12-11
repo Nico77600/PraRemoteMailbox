@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Repository tests for PRA Remote Mailbox 3.3.2 (offline: the workflows, the CI scripts, the pins and the tools of the repository; no AD, Exchange, Graph or network).
+    Repository tests for PRA Remote Mailbox 3.3.3 (offline: the workflows, the CI scripts, the pins and the tools of the repository; no AD, Exchange, Graph or network).
 .DESCRIPTION
     Keeps the repository machinery honest:
       - every `uses:` of every workflow is a full commit with an exact tag in its comment;
@@ -10,7 +10,7 @@
       - the tools that write the bill of materials and compare a ZIP with the committed source behave as they say.
 .NOTES
     Author  : Nicolas Fabert
-    Version : 3.3.2
+    Version : 3.3.3
 #>
 #Requires -Version 7.6
 
