@@ -2,7 +2,7 @@
 #  PRA Remote Mailbox - configuration file
 #  --------------------------------------------------------------------------
 #  Author  : Nicolas Fabert
-#  Version : 3.3.2
+#  Version : 3.3.3
 #
 #  This file is read by Invoke-PraRemoteMailbox.ps1. It is a PowerShell data
 #  file: text between quotes, $true / $false, numbers, and @( ) for lists.
@@ -268,7 +268,7 @@
     #                  modules are only warned about. The window has a checkbox for one run. OFF by default.
     #   AcceptedWriterSids : SIDs (S-1-5-...) that you accept as writers or readers, for example a group of your own administrators: they are not reported.
     #   AcceptedModuleFileHashes : SHA-256 values (64 hexadecimal characters, any letter case) of Microsoft.Graph.Authentication.Loader.dll, the one file of the Microsoft Graph
-    #                  modules that Microsoft publishes unsigned (no file of Exchange Online is concerned). The tool pins the one of Microsoft.Graph.Authentication 2.41.1 and 2.41.2.
+    #                  modules that Microsoft publishes unsigned (no file of Exchange Online is concerned). The tool pins the one of Microsoft.Graph.Authentication 2.41.1, 2.41.2 and 2.42.0.
     #                  With several Graph versions installed it takes the highest whose file is pinned or listed here. Only when none is, the error names the file and its
     #                  SHA-256: install a pinned version, or, after checking the file, put its SHA-256 here. A pinned version whose file differs is reinstalled, never listed. Empty by default.
     # ---------------------------------------------------------------------
