@@ -4,6 +4,13 @@ All notable changes of PRA Remote Mailbox. Author: Nicolas Fabert. Versions foll
 a MAJOR version changes the command line or the configuration file, a MINOR version adds a feature,
 a PATCH version fixes a defect. The backup formats have their own version (see the guide, annex D).
 
+## 3.3.3 — 2026-12-11
+
+### Changed
+- Microsoft Graph 2.42.0 is accepted by the check of the modules: the SHA-256 of its unsigned loader is pinned, like the ones of 2.41.1 and 2.41.2. The minimum versions do not change.
+- The README has a Quick start in five steps, and its links to *Minimum permissions* and *Two servers, one file* lead to the section that holds them.
+- The CI uses PowerShell 7.6.11 and Pester 6.3.0.
+
 ## 3.3.2 — 2026-12-08
 
 ### Fixed

@@ -4,11 +4,11 @@
     {
       "role": "primary",
       "line": "7.6",
-      "version": "7.6.10",
-      "dotNetRuntime": "10.0.15",
-      "sha256": "7D871531806EB1646264E4BBABD9F0C30C23355591BC756BB9909448C29AE166",
-      "source": "https://github.com/PowerShell/PowerShell/releases/tag/v7.6.10",
-      "hashSource": "https://github.com/PowerShell/PowerShell/releases/download/v7.6.10/hashes.sha256",
+      "version": "7.6.11",
+      "dotNetRuntime": "10.0.16",
+      "sha256": "6BE9B24D7675E053209E4C7A388F01524D95C8EB083523B45EE40523D91A463A",
+      "source": "https://github.com/PowerShell/PowerShell/releases/tag/v7.6.11",
+      "hashSource": "https://github.com/PowerShell/PowerShell/releases/download/v7.6.11/hashes.sha256",
       "supportEnds": "2028-11-14",
       "supportSource": "https://learn.microsoft.com/powershell/scripting/install/powershell-support-lifecycle"
     }
@@ -22,12 +22,12 @@
   "modules": [
     {
       "name": "Pester",
-      "version": "6.1.0",
-      "sha256": "0207A75EA09F81B27C1DED44898B2BB3C845BAFA02045BD64A39E26A53CA41B4",
-      "sha512Base64": "GK3Db7arrcdZ4Z/i/VMptAzZccIpftsTOR1fgVlMETmSFZkbsD759KhlxGhlyolj0K9/7axmlFo5iozx3ikM0A==",
-      "size": 420319,
-      "source": "https://www.powershellgallery.com/packages/Pester/6.1.0",
-      "hashSource": "https://www.powershellgallery.com/api/v2/Packages(Id='Pester',Version='6.1.0')"
+      "version": "6.3.0",
+      "sha256": "CB60972ACE947C6F4CA37B4D32FEF91B49BFC317BC3A66FDDF74D4193FC2A3A2",
+      "sha512Base64": "VKAsEEY8Hru40W9YncnNuNA7MCEuLWu1tcWYobwOl1bV5F5qKXOnJ4bGef08x16zhrKibK6LlFh8ZWxpEvxYHg==",
+      "size": 490587,
+      "source": "https://www.powershellgallery.com/packages/Pester/6.3.0",
+      "hashSource": "https://www.powershellgallery.com/api/v2/Packages(Id='Pester',Version='6.3.0')"
     },
     {
       "name": "PSScriptAnalyzer",

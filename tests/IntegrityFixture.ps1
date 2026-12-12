@@ -14,7 +14,7 @@
     claimed to be equivalent.
 .NOTES
     Author : Nicolas Fabert
-    Version: 3.3.2
+    Version: 3.3.3
 #>
 #Requires -Version 7.6
 

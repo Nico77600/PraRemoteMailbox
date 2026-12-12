@@ -12,7 +12,7 @@
     pwsh.exe -NoLogo -NoProfile -NonInteractive -File .\tests\Invoke-TestGate.ps1
 .NOTES
     Author : Nicolas Fabert
-    Version: 3.3.2
+    Version: 3.3.3
 #>
 #Requires -Version 7.6
 [CmdletBinding()]

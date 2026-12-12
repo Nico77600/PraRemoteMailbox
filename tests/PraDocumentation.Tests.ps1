@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Documentation tests for PRA Remote Mailbox 3.3.2 (offline; reads the repository files only: no AD, Exchange, Graph or network).
+    Documentation tests for PRA Remote Mailbox 3.3.3 (offline; reads the repository files only: no AD, Exchange, Graph or network).
 .DESCRIPTION
     Keeps the README, the user guide and the reference guide honest:
       - every picture they use exists, has an alternative text, is in the integrity inventory, and no picture is left unused;
@@ -11,7 +11,7 @@
       - the "Start here" part of the user guide keeps short sentences and common words (a simple readability measure).
 .NOTES
     Author  : Nicolas Fabert
-    Version : 3.3.2
+    Version : 3.3.3
 #>
 #Requires -Version 7.6
 
@@ -373,8 +373,8 @@ Describe 'Release 3.3.0 - the security guidance of the documents (repository fil
         $pin = Get-Content -LiteralPath (Join-Path $script:Repo '.github\ci-pins.json') -Raw | ConvertFrom-Json
         $script:Security | Should -Match ([regex]::Escape($pin.signingCertificate.thumbprint))
     }
-    It 'puts the 3.3.2 entry first in the change log, then the 3.3.1 entry, then the 3.3.0 entry that states the PowerShell 7.6 requirement before its lists' {
-        $script:Changelog | Should -Match '(?s)^# Changelog.*?\n## 3\.3\.2 — \d{4}-\d{2}-\d{2}\n\n### Fixed\n.*?\n## 3\.3\.1 — \d{4}-\d{2}-\d{2}\n\n### Fixed\n.*?\n## 3\.3\.0 — \d{4}-\d{2}-\d{2}\n\n\*\*PowerShell 7\.6 is now required\.\*\*.*?\n### Added\n.*?\n## 3\.2\.0 '
+    It 'puts the 3.3.3 entry first in the change log, then the 3.3.2 entry, then the 3.3.1 entry, then the 3.3.0 entry that states the PowerShell 7.6 requirement before its lists' {
+        $script:Changelog | Should -Match '(?s)^# Changelog.*?\n## 3\.3\.3 — \d{4}-\d{2}-\d{2}\n\n### Changed\n.*?\n## 3\.3\.2 — \d{4}-\d{2}-\d{2}\n\n### Fixed\n.*?\n## 3\.3\.1 — \d{4}-\d{2}-\d{2}\n\n### Fixed\n.*?\n## 3\.3\.0 — \d{4}-\d{2}-\d{2}\n\n\*\*PowerShell 7\.6 is now required\.\*\*.*?\n### Added\n.*?\n## 3\.2\.0 '
     }
     It 'carries no internal work item identifier in the public documents' {
         foreach ($name in $script:Public.Keys) {
