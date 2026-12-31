@@ -1,0 +1,1 @@
+{"id":"config","title":"Fill in the settings file","text":"A few lines: the environment, the licence group, the routing domain, the tenant.","ms":25133,"steps":[{"at":0,"t":"Open the settings file. Fill in these lines between the quotes. Your administrator knows the values.","ch":"One small file"}]}
