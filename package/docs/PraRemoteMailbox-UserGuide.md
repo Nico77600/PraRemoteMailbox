@@ -1,9 +1,9 @@
 ﻿---
 title: PRA Remote Mailbox
 subtitle: User guide
-version: 3.3.3
+version: 3.3.4
 author: Nicolas Fabert
-updated: 2026-12-11
+updated: 2027-01-01
 runtime: PowerShell 7.6 (engine and window)
 safety: Backup before every change
 ---
@@ -388,9 +388,9 @@ At one step the tool **waits**. It waits for the **synchronisation**: the direct
 
 ### 9 · Open the report
 
-**Do:** press **Open report**. A web page opens in your browser. It is the **report**: the list of everyone and what was done.
+**Do:** press **Open global report**. A web page opens in your browser. It is the **report**: the list of everyone and what was done.
 
-![The Next steps page. Number 1: the button Open report. Number 2: the button Open log](images/console-next-light.png)
+![The Next steps page. Number 1: the button Open global report. Number 2: the button Open log](images/console-next-light.png)
 
 **You should see:** the word **Success** and one line for your test person. [Chapter 6](#6-check-a-mailbox-and-read-the-report) explains the report.
 
@@ -438,7 +438,7 @@ Use this path **only after** Path 1 worked, and only if **one server** reaches b
 
 **Do:** press **What next? →**. The page shows a button **Open global report**. Press it.
 
-![The Next steps page of a move on one server. Number 1 marks the button for the report](images/console-next-global-light.png)
+![The Next steps page of a move on one server. Number 1 marks the button for the global report](images/console-next-global-light.png)
 
 **You should see:** the report. [Chapter 6](#6-check-a-mailbox-and-read-the-report) explains it. Write down the **batch ID** (eight letters and numbers, like `490cc62e`). It is the key to go back.
 
@@ -502,7 +502,7 @@ The list shows the work that is **still to do**. A line with an orange pill need
 
 ![The Verify page of the cloud server. Number 1 marks the box for the word CONVERT](images/console-verify-cloud-light.png)
 
-**You should see:** the **Run** page, then **Done**. Press **What next? →** and **Open report**. This report is the **global report**: it follows each person on the two servers.
+**You should see:** the **Run** page, then **Done**. Press **What next? →** and **Open global report**. This report is the **global report**: it follows each person on the two servers.
 
 ![The Run page of the cloud server at the end](images/console-run-cloud-light.png)
 
@@ -555,11 +555,11 @@ On a directory server of a two-server rollback, the pink pill at the bottom says
 
 ### 3 · Wait and read
 
-**Do:** wait for **Done**. This can take **up to an hour**. Then press **What next? →** and **Open report**.
+**Do:** wait for **Done**. This can take **up to an hour**. Then press **What next? →**. On one server, press **Open global report**. On the directory server of a two-server rollback, the page shows the package to copy. Its button says **Open report**: it opens the report of the directory part only.
 
 ![The Run page at the end of a rollback](images/console-run-rollback-light.png)
 
-![The Next steps page at the end of a rollback. Number 1 marks the button for the report](images/console-next-rollback-light.png)
+![The Next steps page at the end of a rollback on one server. Number 1 marks the button for the global report](images/console-next-rollback-light.png)
 
 **You should see:** each person with **Success**. People come back to the old servers when Exchange works again.
 
@@ -695,6 +695,8 @@ A **warning** is an orange word. It means "done, but read this". For example: *a
 
 ![A report with a warning on one person](images/report-phase-warning-light.png)
 
+The button on the **Next steps** page has two names. It says **Open report** when this run gave a package to another server: you open the report of this part only. It says **Open global report** when this run ended the work.
+
 On two servers, the **last** server writes a **global report**. It follows each person from the first server to the last one. For a move, the last server is the cloud server. For a rollback, it is the directory server after **Complete a rollback**. If no Finalize package was needed, it is the cloud server.
 
 ![The global report: the times of each server, then every person from end to end](images/report-global-light.png)
@@ -771,7 +773,9 @@ These lines are about the files that the tool writes and reads: the backups, and
 |---|---|---|
 | An orange line *The package differs from the originals kept on this server …* | The package that came back is not the same as the files this server kept when it sent them. It may have been changed on the way. The tool goes on, unless your administrator asked it to refuse. | Do not go on if you are not sure. Copy the package again from the other server. Read the **fingerprint** (twenty letters and digits, like *3FA9-C21B-07DE-55A0-91C4*) to the person on the other server by phone: it must be the same. |
 | *The AD proof does not match this Convert backup* (or *its backup*) | The backup or the package was changed after the other server made it, or it belongs to another batch. When this happens while a package is read, the tool takes back what it had unpacked. | Do not use these files. Copy the package again from the other server and compare the fingerprint. |
-| *Transfer package: the folder … already exists and is different from the package* | A folder of the same batch is already in the `Backups` folder and is not the package you gave. **Nothing was changed.** | Read the **Next steps**: they name the folder and give a `Move-Item` command that puts it aside (nothing is deleted). Run it, then run the same command again. |
+| *Transfer package: the folder … already exists and is different from the package* | A folder of the same batch is already in the `Backups` folder and is not the package you gave. It may come from an older package of the same batch that this server imported before. **Nothing was changed.** | Read the message and the **Next steps**: they name the folder and give a `Move-Item` command that puts it aside (nothing is deleted). Run it, then import the package again. The new package carries the whole batch. |
+| *Transfer package: the folder … could not be put in place: another program (often the antivirus) holds a file of it* | Another program kept a file of the package for about ten seconds. This is often the antivirus. **Nothing was imported.** | Run the same command again. If it comes back, ask your administrator to leave the `Backups` folder out of the live scan. |
+| *Transfer package: … already exists in the Outbox folder and is not replaced* | You finished a batch again. A file with the name of its package is in the `Outbox` folder. The tool cannot prove that it is the package of this batch. **Nothing was changed.** | Move that file, its `.sha256` file and its `.auth` file out of the `Outbox` folder. Keep them. Then run the same command again. |
 | *The fingerprint of this package is …, not the one given with -ExpectedFingerprint* | The package is not the one the other server announced. **Nothing was imported.** | Copy the package again from the other server. Ask what its fingerprint is. |
 | An orange line *… records another tenant than this run knows* (or *another domain*) | A file was made for another company account or another directory. | Stop and ask. You may be on the wrong server or the wrong settings file. |
 | An orange line *The batch changes the membership of the licence group …* | The batch names a licence group that is not the one in your settings file. | Stop and ask. Your administrator reads the group with the command in the message. |
@@ -813,6 +817,8 @@ If a batch has no package, or if you want to try the sync again from this server
 ![The Task page with a batch to finish. Number 1: Continue a batch. Number 2: the batch to finish. Number 3: the pink pill Phase: AD. Number 4: the button to continue](images/console-task-finish-light.png)
 
 The run does three things: it opens the batch, it runs the sync again, and it makes the package.
+
+The first run may already have made a package. The new package then takes its place, and the **Next steps** say so. If you already copied the first package to the cloud server, copy the new files there and replace the old ones. Never keep both.
 
 <!-- icon: book -->
 ## 8. Picture dictionary

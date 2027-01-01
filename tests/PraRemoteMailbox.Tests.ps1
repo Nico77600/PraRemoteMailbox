@@ -9,7 +9,7 @@
     No legacy Assert-MockCalled: counters are mutable objects.
 .NOTES
     Author : Nicolas Fabert
-    Version: 3.3.3
+    Version: 3.3.4
     Run it through tests\Invoke-TestGate.ps1 (evidence, PSScriptAnalyzer, mandatory tests).
 #>
 #Requires -Version 7.6
@@ -4987,7 +4987,7 @@ Describe 'Release 2.3.0 - Confirm-PraApply, command line quoting and the single 
         $version | Should -Match '^\d+\.\d+\.\d+$'
         # External anchors: the version is not only compared with the files that quote it. It must be the release that this tree is
         # (update this literal with the release) and the newest heading of the change log.
-        $version | Should -BeExactly '3.3.3'
+        $version | Should -BeExactly '3.3.4'
         $heading=[regex]::Match([IO.File]::ReadAllText((Join-Path $global:PraGate.Release 'CHANGELOG.md')),'(?m)^## (\d+\.\d+\.\d+)\b')
         $heading.Success | Should -BeTrue
         $heading.Groups[1].Value | Should -BeExactly $version -Because 'the first "## x.y.z" heading of CHANGELOG.md is the version of the tree'
@@ -5884,6 +5884,269 @@ Describe 'Release 3.0.0 - transfer package: verification, extraction and refusal
         $null = New-PraTransferPackage -Kind Convert -Environment LAB -BatchId 8547ab040273474ba2c720ade6240fc5 -Folders $folder -OutboxFolder $w.Outbox
         { New-PraTransferPackage -Kind Convert -Environment LAB -BatchId 8547ab040273474ba2c720ade6240fc5 -Folders $folder -OutboxFolder $w.Outbox } | Should -Throw '*already exists*'
         @(Get-ChildItem -LiteralPath $w.Outbox -Filter '*.tmp').Count | Should -Be 0
+    }
+    Context 'Release 3.3.4 - an older package of the same batch is replaced on request, and only when it is proved to be one' -Tag 'Release334' {
+        BeforeAll {
+            $script:RpId = '8547ab040273474ba2c720ade6240fc5'
+            function script:New-RpBatch($Work, [string]$Journal = 'first') {
+                New-TpFolder $Work.Source ('Batch-' + $script:RpId) @{ 'Convert-x.json' = (Get-TpBytes '{"a":1}'); 'Convert-x.json.sha256' = (Get-TpBytes 'abc'); ('Journal-' + $script:RpId + '.jsonl') = (Get-TpBytes $Journal) }
+            }
+            function script:New-RpPackage($Work, $Folder, [switch]$Replace, [string]$Kind = 'Convert', [string]$Environment = 'LAB', [string]$Id = $script:RpId, [string]$Outbox = '') {
+                if (-not $Outbox) { $Outbox = $Work.Outbox }
+                New-PraTransferPackage -Kind $Kind -Environment $Environment -BatchId $Id -Folders $Folder -OutboxFolder $Outbox -ToolVersion '3.3.3' -ReplaceOlder:$Replace
+            }
+            function script:Get-RpSnapshot($Work) { @(Get-ChildItem -LiteralPath $Work.Outbox -File -Force | Sort-Object Name | ForEach-Object { $_.Name + '=' + (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }) -join '|' }
+        }
+        It 'replaces the older package, its checksum file and its authenticity file by the new ones, and says what it replaced' {
+            $w = New-TpWork
+            $folder = New-RpBatch $w
+            $first = New-RpPackage $w $folder
+            [IO.File]::WriteAllText($first.Path + '.auth', '{"older":true}')
+            [IO.File]::WriteAllBytes((Join-Path $folder ('Journal-' + $script:RpId + '.jsonl')), (Get-TpBytes 'first, then the sync again'))
+            [IO.File]::WriteAllBytes((Join-Path $folder 'PhaseData-later.json'), (Get-TpBytes '{"phase":2}'))
+            $second = New-RpPackage $w $folder -Replace
+            $second.Path | Should -BeExactly $first.Path
+            $second.Sha256 | Should -Not -BeExactly $first.Sha256
+            $second.Replaced.Existed | Should -BeTrue
+            $second.Replaced.Sha256 | Should -BeExactly $first.Sha256
+            $second.Replaced.Fingerprint | Should -BeExactly $first.Fingerprint
+            $second.Replaced.AuthRemoved | Should -BeTrue
+            Test-Path -LiteralPath ($second.Path + '.auth') | Should -BeFalse -Because 'the older authenticity file describes another file'
+            [IO.File]::ReadAllText($second.Path + '.sha256') | Should -BeExactly (Get-FileHash -LiteralPath $second.Path -Algorithm SHA256).Hash.ToLowerInvariant()
+            (Get-PraTransferPackage -Path $second.Path -Environment LAB).Valid | Should -BeTrue
+            (Get-PraTransferPackage -Path $second.Path -Environment LAB).EntryCount | Should -Be 4
+            @(Get-ChildItem -LiteralPath $w.Outbox -Force | ForEach-Object Name | Sort-Object) -join '|' | Should -BeExactly ((@($second.Name, ($second.Name + '.sha256')) | Sort-Object) -join '|') -Because 'no temporary file is left'
+            $imported = Import-PraTransferPackage -Path $second.Path -BackupFolder $w.Backups -Environment LAB
+            $imported.Created.Count | Should -Be 1
+            [IO.File]::ReadAllText((Join-Path $w.Backups ('Batch-' + $script:RpId + '\Journal-' + $script:RpId + '.jsonl'))) | Should -BeExactly 'first, then the sync again'
+        }
+        It 'writes a package that nothing is at the name of, whether or not the replacement is asked for, and replaces nothing then' {
+            $w = New-TpWork
+            $folder = New-RpBatch $w
+            $plain = New-RpPackage $w $folder
+            $plain.Replaced | Should -BeNullOrEmpty
+            $w2 = New-TpWork
+            $asked = New-RpPackage $w2 (New-RpBatch $w2) -Replace
+            $asked.Replaced | Should -BeNullOrEmpty
+            (Get-PraTransferPackage -Path $asked.Path -Environment LAB).Valid | Should -BeTrue
+            @(Get-ChildItem -LiteralPath $w2.Outbox -Force).Count | Should -Be 2
+        }
+        It 'keeps refusing a package at the name when the replacement is not asked for, whoever wrote it' {
+            $w = New-TpWork
+            $folder = New-RpBatch $w
+            $null = New-RpPackage $w $folder
+            { New-RpPackage $w $folder } | Should -Throw '*already exists in the Outbox folder*'
+            Remove-Item -LiteralPath (Join-Path $w.Outbox ('PRA-LAB-Convert-8547ab04-for-Cloud.zip.sha256')) -Force
+            { New-RpPackage $w $folder } | Should -Throw '*already exists in the Outbox folder*'
+        }
+        It 'repairs what an interrupted run leaves at the name: <Case>' -ForEach @(
+            @{ Case = 'the package without its .sha256 file'; Setup = { param($p) Remove-Item -LiteralPath ($p.Path + '.sha256') -Force }; Refused = 'the .sha256 file next to the package is missing' }
+            @{ Case = 'the package with a .sha256 file of another package'; Setup = { param($p) [IO.File]::WriteAllText($p.Path + '.sha256', ('ab' * 32)) }; Refused = 'does not match its .sha256 file' }
+            @{ Case = 'a .sha256 file alone'; Setup = { param($p) Remove-Item -LiteralPath $p.Path -Force }; Refused = '' }
+        ) {
+            $w = New-TpWork
+            $folder = New-RpBatch $w
+            $first = New-RpPackage $w $folder
+            & $Setup $first
+            if ($Refused) {
+                $info = Get-PraTransferPackage -Path $first.Path -Environment LAB
+                $info.Valid | Should -BeFalse -Because 'the import never accepts a package whose checksum file is missing or wrong'
+                $info.Error | Should -BeLike ('*' + $Refused + '*')
+            }
+            [IO.File]::WriteAllBytes((Join-Path $folder ('Journal-' + $script:RpId + '.jsonl')), (Get-TpBytes 'second'))
+            $second = New-RpPackage $w $folder -Replace
+            (Get-PraTransferPackage -Path $second.Path -Environment LAB).Valid | Should -BeTrue
+            [IO.File]::ReadAllText($second.Path + '.sha256') | Should -BeExactly $second.Sha256
+            @(Get-ChildItem -LiteralPath $w.Outbox -Force).Count | Should -Be 2
+        }
+        It 'refuses to replace <Case>, changes nothing, and names the file and what to do' -ForEach @(
+            @{ Case = 'a package of another kind'; Why = 'it is a Recover package, not a Convert package'
+                Make = { param($w, $name) $other = New-TpWork; $made = New-PraTransferPackage -Kind Recover -Environment LAB -BatchId $script:RpId -Folders (New-RpBatch $other) -OutboxFolder $other.Outbox; Copy-Item -LiteralPath $made.Path -Destination (Join-Path $w.Outbox $name); Copy-Item -LiteralPath ($made.Path + '.sha256') -Destination (Join-Path $w.Outbox ($name + '.sha256')) } }
+            @{ Case = 'a package of another Environment'; Why = "it was made for Environment 'OTHER', not 'LAB'"
+                Make = { param($w, $name) $other = New-TpWork; $made = New-PraTransferPackage -Kind Convert -Environment OTHER -BatchId $script:RpId -Folders (New-RpBatch $other) -OutboxFolder $other.Outbox; Copy-Item -LiteralPath $made.Path -Destination (Join-Path $w.Outbox $name); Copy-Item -LiteralPath ($made.Path + '.sha256') -Destination (Join-Path $w.Outbox ($name + '.sha256')) } }
+            @{ Case = 'the package of another batch whose ID starts like this one'; Why = 'it is the package of another batch (8547ab04ffffffffffffffffffffffff)'
+                Make = { param($w, $name) $other = New-TpWork; $id = '8547ab04ffffffffffffffffffffffff'; $folder = New-TpFolder $other.Source ('Batch-' + $id) @{ 'Convert-y.json' = (Get-TpBytes '{"b":1}') }; $made = New-PraTransferPackage -Kind Convert -Environment LAB -BatchId $id -Folders $folder -OutboxFolder $other.Outbox; Copy-Item -LiteralPath $made.Path -Destination (Join-Path $w.Outbox $name); Copy-Item -LiteralPath ($made.Path + '.sha256') -Destination (Join-Path $w.Outbox ($name + '.sha256')) } }
+            @{ Case = 'a file that is not a package'; Why = 'it is not a transfer package that can be read and verified'
+                Make = { param($w, $name) [IO.File]::WriteAllBytes((Join-Path $w.Outbox $name), (Get-TpBytes 'not a zip file at all')); [IO.File]::WriteAllText((Join-Path $w.Outbox ($name + '.sha256')), ('cd' * 32)) } }
+            @{ Case = 'a damaged package'; Why = 'it is not a transfer package that can be read and verified'
+                Make = { param($w, $name) $other = New-TpWork; $made = New-PraTransferPackage -Kind Convert -Environment LAB -BatchId $script:RpId -Folders (New-RpBatch $other) -OutboxFolder $other.Outbox
+                    $bytes = [IO.File]::ReadAllBytes($made.Path); for ($i = 40; $i -lt $bytes.Length - 40; $i++) { $bytes[$i] = [byte](($bytes[$i] + 1) % 256) }
+                    [IO.File]::WriteAllBytes((Join-Path $w.Outbox $name), $bytes); [IO.File]::WriteAllText((Join-Path $w.Outbox ($name + '.sha256')), (Get-FileHash -LiteralPath (Join-Path $w.Outbox $name) -Algorithm SHA256).Hash.ToLowerInvariant()) } }
+        ) {
+            $w = New-TpWork
+            $folder = New-RpBatch $w
+            $name = 'PRA-LAB-Convert-8547ab04-for-Cloud.zip'
+            $null = New-Item -ItemType Directory -Path $w.Outbox -Force
+            & $Make $w $name
+            [IO.File]::WriteAllText((Join-Path $w.Outbox ($name + '.auth')), '{"older":true}')
+            $before = Get-RpSnapshot $w
+            $failure = $null
+            try { $null = New-RpPackage $w $folder -Replace } catch { $failure = $_.Exception.Message }
+            $failure | Should -Not -BeNullOrEmpty
+            $failure | Should -BeLike ('*' + (Join-Path $w.Outbox $name) + ' already exists in the Outbox folder and is not replaced: ' + $Why + '*')
+            $failure | Should -BeLike '*Nothing was changed*move*out of the Outbox folder*run the same command again*'
+            Get-RpSnapshot $w | Should -BeExactly $before
+        }
+        It 'leaves the older package, its checksum file and itself importable when the new one cannot take its place, and the same command run again then replaces it' {
+            $w = New-TpWork
+            $folder = New-RpBatch $w
+            $first = New-RpPackage $w $folder
+            [IO.File]::WriteAllBytes((Join-Path $folder ('Journal-' + $script:RpId + '.jsonl')), (Get-TpBytes 'second'))
+            $reader = New-Object IO.FileStream($first.Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            try {
+                { New-RpPackage $w $folder -Replace } | Should -Throw '*could not be replaced*The older package and its .sha256 file are still in the Outbox folder*run the same command again*'
+                (Get-PraTransferPackage -Path $first.Path -Environment LAB).Valid | Should -BeTrue -Because 'the older package is intact and its checksum file still matches'
+            } finally { $reader.Dispose() }
+            @(Get-ChildItem -LiteralPath $w.Outbox -Filter '*.tmp' -Force).Count | Should -Be 0
+            $second = New-RpPackage $w $folder -Replace
+            $second.Replaced.Sha256 | Should -BeExactly $first.Sha256
+            (Get-PraTransferPackage -Path $second.Path -Environment LAB).Valid | Should -BeTrue
+        }
+        It 'replaces a package written under the protection of the files at rest, and writes the new one protected as well' {
+            $w = New-TpWork
+            $folder = New-RpBatch $w
+            $keyFile = Join-Path $w.Root 'pra.key'; $null = New-PraAuthKeyFile -Path $keyFile
+            Enable-PraProtection (New-PraProtection -Mode Passphrase -KeyFile $keyFile)
+            try {
+                $first = New-RpPackage $w $folder
+                Test-PraProtectedFile -Path $first.Path | Should -BeTrue
+                [IO.File]::WriteAllBytes((Join-Path $folder ('Journal-' + $script:RpId + '.jsonl')), (Get-TpBytes 'second'))
+                $second = New-RpPackage $w $folder -Replace
+                $second.Replaced.Sha256 | Should -BeExactly $first.Sha256
+                Test-PraProtectedFile -Path $second.Path | Should -BeTrue
+                [IO.File]::ReadAllText($second.Path + '.sha256') | Should -BeExactly (Get-FileHash -LiteralPath $second.Path -Algorithm SHA256).Hash.ToLowerInvariant()
+                (Get-PraTransferPackage -Path $second.Path -Environment LAB).Valid | Should -BeTrue
+                $before = Get-RpSnapshot $w
+                Enable-PraProtection (New-PraProtection -Mode Off)
+                $failure = $null
+                try { $null = New-RpPackage $w $folder -Replace } catch { $failure = $_.Exception.Message }
+                $failure | Should -BeLike '*is not replaced: it is not a transfer package that can be read and verified*' -Because 'a package that this run cannot read is not proved to be the package of the batch'
+                Get-RpSnapshot $w | Should -BeExactly $before
+            } finally { Enable-PraProtection (New-PraProtection -Mode Off) }
+        }
+    }
+    Context 'Release 3.3.4 - a folder or a file that another program holds for a moment is moved again, for a bounded time and only for that reason' -Tag 'Release334' {
+        BeforeAll {
+            if (-not ('PraTestHolder' -as [type])) {
+                Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Threading;
+public class PraTestHolder : IDisposable {
+    FileSystemWatcher watcher; List<FileStream> held = new List<FileStream>(); object gate = new object(); int releaseAfter; Timer timer; bool done; int total;
+    public int Total { get { lock (gate) { return total; } } }
+    public PraTestHolder(string folder, int releaseAfterMilliseconds) {
+        releaseAfter = releaseAfterMilliseconds;
+        watcher = new FileSystemWatcher(folder); watcher.IncludeSubdirectories = true; watcher.NotifyFilter = NotifyFilters.FileName;
+        watcher.Created += OnCreated; watcher.EnableRaisingEvents = true;
+    }
+    void OnCreated(object sender, FileSystemEventArgs e) {
+        lock (gate) { if (done || held.Count > 0) return; }
+        for (int i = 0; i < 400; i++) {
+            try {
+                FileStream stream = new FileStream(e.FullPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                lock (gate) {
+                    if (done || held.Count > 0) { stream.Dispose(); return; }
+                    held.Add(stream); total++;
+                    if (releaseAfter > 0) timer = new Timer(delegate { Release(); }, null, releaseAfter, Timeout.Infinite);
+                }
+                return;
+            }
+            catch (IOException) { Thread.Sleep(5); }
+            catch (UnauthorizedAccessException) { Thread.Sleep(5); }
+        }
+    }
+    public void Release() { lock (gate) { done = true; foreach (FileStream stream in held) stream.Dispose(); held.Clear(); } }
+    public void Dispose() { Release(); watcher.Dispose(); }
+}
+public class PraTestRelease {
+    Timer timer;
+    public PraTestRelease(IDisposable target, int milliseconds) { timer = new Timer(delegate { target.Dispose(); }, null, milliseconds, Timeout.Infinite); }
+}
+'@
+            }
+            function script:Set-MoveRetryTime([int]$Milliseconds) { & (Get-Module PRA.Common) { param($m) $script:PraMoveRetry.TotalMilliseconds = $m } $Milliseconds }
+            function script:New-HeldImportPackage {
+                $w = New-TpWork
+                $id = [guid]::NewGuid().ToString('N')
+                $random = New-Object byte[] 3000000; [Random]::new(7).NextBytes($random)
+                $folder = New-TpFolder $w.Source ('Batch-' + $id) @{ 'a.json' = (Get-TpBytes '{"a":1}'); 'b.json' = (Get-TpBytes '{"b":2}'); 'raw.clixml' = $random }
+                $made = New-PraTransferPackage -Kind Convert -Environment LAB -BatchId $id -Folders $folder -OutboxFolder $w.Outbox
+                $into = Join-Path $w.Root 'Imp'; $null = New-Item -ItemType Directory -Path $into -Force
+                [pscustomobject]@{ Work = $w; Id = $id; Package = $made.Path; Into = $into; Folder = (Join-Path $into ('Batch-' + $id)); Source = $folder }
+            }
+        }
+        AfterEach { Set-MoveRetryTime 10000 }
+        It 'imports a package whose folder is held open for a moment: the move is tried again and succeeds, with the files unchanged' {
+            $p = New-HeldImportPackage
+            Set-MoveRetryTime 8000
+            $holder = New-Object PraTestHolder($p.Into, 700)
+            try {
+                $imported = Import-PraTransferPackage -Path $p.Package -BackupFolder $p.Into -Environment LAB
+                $holder.Total | Should -Be 1 -Because 'a file of the folder was held while the move was tried'
+            } finally { $holder.Dispose() }
+            $imported.Created.Count | Should -Be 1
+            foreach ($name in 'a.json', 'b.json', 'raw.clixml') { (Get-FileHash -LiteralPath (Join-Path $p.Folder $name)).Hash | Should -BeExactly (Get-FileHash -LiteralPath (Join-Path $p.Source $name)).Hash }
+            @(Get-ChildItem -LiteralPath $p.Into -Force -Filter '.importing-*').Count | Should -Be 0
+        }
+        It 'says plainly that another program holds a file when the folder stays held, leaves no batch folder, and leaves a staging folder that the next import sweeps' {
+            $p = New-HeldImportPackage
+            Set-MoveRetryTime 1500
+            $holder = New-Object PraTestHolder($p.Into, 0)
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $failure = $null
+            try { try { $null = Import-PraTransferPackage -Path $p.Package -BackupFolder $p.Into -Environment LAB } catch { $failure = $_.Exception.Message } }
+            finally { $holder.Dispose() }
+            $failure | Should -BeExactly ('Transfer package: the folder {0} could not be put in place: another program (often the antivirus) holds a file of it. Nothing was imported. Run the same command again.' -f $p.Folder)
+            $clock.Elapsed.TotalSeconds | Should -BeLessThan 12
+            Test-Path -LiteralPath $p.Folder | Should -BeFalse
+            foreach ($staging in @(Get-ChildItem -LiteralPath $p.Into -Force -Filter '.importing-*')) { [IO.Directory]::SetCreationTimeUtc($staging.FullName, [datetime]::UtcNow.AddHours(-1)) }
+            $again = Import-PraTransferPackage -Path $p.Package -BackupFolder $p.Into -Environment LAB
+            $again.Created.Count | Should -Be 1
+            @(Get-ChildItem -LiteralPath $p.Into -Force -Filter '.importing-*').Count | Should -Be 0 -Because 'the old staging folder of the failed import was swept'
+        }
+        It 'stops at once, and leaves it as it was, when the destination appears while the move is tried' {
+            $w = New-TpWork
+            $source = New-TpFolder $w.Root 'moving' @{ 'new.txt' = (Get-TpBytes 'new') }
+            $destination = New-TpFolder $w.Root 'there' @{ 'keep.txt' = (Get-TpBytes 'kept') }
+            Set-MoveRetryTime 5000
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            { & (Get-Module PRA.Common) { param($s, $d) Move-PraItemWithRetry -Source $s -Destination $d } $source $destination } | Should -Throw '*already exists: it is left as it is and nothing is moved onto it*'
+            $clock.Elapsed.TotalSeconds | Should -BeLessThan 2
+            [IO.File]::ReadAllText((Join-Path $destination 'keep.txt')) | Should -BeExactly 'kept'
+            @(Get-ChildItem -LiteralPath $destination).Count | Should -Be 1
+            Test-Path -LiteralPath (Join-Path $source 'new.txt') | Should -BeTrue
+        }
+        It 'does not try again for an error of another kind' {
+            $w = New-TpWork
+            Set-MoveRetryTime 5000
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            { & (Get-Module PRA.Common) { param($s, $d) Move-PraItemWithRetry -Source $s -Destination $d } (Join-Path $w.Root 'missing') (Join-Path $w.Root 'target') } | Should -Throw
+            $clock.Elapsed.TotalSeconds | Should -BeLessThan 2
+            & (Get-Module PRA.Common) { Test-PraMoveRetryable -Exception ([IO.DirectoryNotFoundException]::new('x')) } | Should -BeFalse
+            & (Get-Module PRA.Common) { Test-PraMoveRetryable -Exception ([ArgumentException]::new('x')) } | Should -BeFalse
+            & (Get-Module PRA.Common) { Test-PraMoveRetryable -Exception ([UnauthorizedAccessException]::new('x')) } | Should -BeTrue
+            & (Get-Module PRA.Common) { Test-PraMoveRetryable -Exception ([IO.IOException]::new('x', [int]-2147024864)) } | Should -BeTrue -Because 'a sharing violation'
+            & (Get-Module PRA.Common) { Test-PraMoveRetryable -Exception ([IO.IOException]::new('x', [int]-2147024863)) } | Should -BeTrue -Because 'a lock violation'
+            & (Get-Module PRA.Common) { Test-PraMoveRetryable -Exception ([IO.IOException]::new('x', [int]-2147024891)) } | Should -BeTrue -Because 'access denied'
+        }
+        It 'replaces a file that is held for a moment, and gives the last failure when it stays held' {
+            $w = New-TpWork
+            $new = Join-Path $w.Root 'new.bin'; $old = Join-Path $w.Root 'old.bin'
+            [IO.File]::WriteAllText($new, 'new'); [IO.File]::WriteAllText($old, 'old')
+            Set-MoveRetryTime 6000
+            $reader = New-Object IO.FileStream($old, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            $release = New-Object PraTestRelease($reader, 600)
+            try { & (Get-Module PRA.Common) { param($s, $d) Move-PraItemWithRetry -Source $s -Destination $d -File -Overwrite } $new $old } finally { $reader.Dispose() }
+            [IO.File]::ReadAllText($old) | Should -BeExactly 'new'
+            [IO.File]::WriteAllText($new, 'newer')
+            Set-MoveRetryTime 800
+            $reader = New-Object IO.FileStream($old, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            try { { & (Get-Module PRA.Common) { param($s, $d) Move-PraItemWithRetry -Source $s -Destination $d -File -Overwrite } $new $old } | Should -Throw } finally { $reader.Dispose() }
+            [IO.File]::ReadAllText($old) | Should -BeExactly 'new'
+            Test-Path -LiteralPath $new | Should -BeTrue
+        }
     }
     It 'refuses to pack a folder with a sub-folder or a file name outside the whitelist, and leaves no partial package' {
         $w = New-TpWork
@@ -7911,6 +8174,209 @@ Describe 'Release 3.1.2 - Entra Connect sync through the real main: stop before 
     }
 }
 
+
+Describe 'Release 3.3.4 - finishing a batch again replaces the package that the first run wrote, with its checksum and authenticity files (real main, synthetic AD, synthetic Entra Connect, no network)' -Tag 'Release334' {
+    BeforeAll {
+        Import-Module (Join-Path $global:PraGate.Package 'module\PRA.Common.psm1') -Force -Global
+        function script:Use-FinishSync($Runtime, [string]$Mode) {
+            $Runtime.State.RemoteSync = $Mode
+            [IO.File]::WriteAllText($Runtime.StatePath, [Management.Automation.PSSerializer]::Serialize($Runtime.State, 35))
+        }
+        function script:Enable-FinishSync($Runtime) {
+            Set-GateConfigText $Runtime { param($t) $t.Replace('EntraConnect=@{Sync=$false;Server='''';', 'EntraConnect=@{Sync=$true;Server=''SRV-SYNC01'';') }
+        }
+        function script:Get-FinishHash([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
+        function script:Get-FinishFlat($Run) { (($Run.Output + ' ' + (@($Run.MainResult.NextSteps) -join ' ') + ' ' + (@($Run.MainResult.Warnings | ForEach-Object { [string]$_.Message }) -join ' ')) -replace '\s+', ' ') }
+        function script:Get-FinishManifest([string]$Path) {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $archive = [IO.Compression.ZipFile]::OpenRead($Path)
+            try { $reader = New-Object IO.StreamReader($archive.GetEntry('transfer.json').Open()); try { $reader.ReadToEnd() | ConvertFrom-Json -DateKind String } finally { $reader.Dispose() } } finally { $archive.Dispose() }
+        }
+        function script:Set-FinishDomainController($Runtime, [bool]$Readable) {
+            $controller = if ($Readable) { 'dc01.gate.invalid' } else { '' }
+            Set-GateConfigText $Runtime { param($t) $t -replace "DomainController='[^']*'", "DomainController='$controller'" }
+        }
+        $tokens = $null; $errors = $null
+        $entryAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $global:PraGate.Package 'Invoke-PraRemoteMailbox.ps1'), [ref]$tokens, [ref]$errors)
+        $script:FinishIdentityFunctions = (@('Get-PraPackageIdentity', 'Get-PraCarriedIdentity', 'Get-PraBatchIdentity') | ForEach-Object {
+                $name = $_
+                $entryAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true)[0].Extent.Text
+            }) -join "`n"
+    }
+    It 'a batch finished after a failed sync replaces its first package: the run ends with the new package, its checksum file matches, AD is not written again, and the operator is told' {
+        $runtime = New-GateRuntime -Name 'finish-replace'
+        Enable-FinishSync $runtime; Use-FinishSync $runtime 'OkThenFail'
+        $first = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath} -TimeoutSeconds 120
+        $first.ExitCode | Should -Be 2 -Because ($first.Output + $first.Error)
+        $zip = [string]$first.MainResult.TransferPackage
+        Test-Path -LiteralPath $zip -PathType Leaf | Should -BeTrue -Because 'the package is written although the sync failed, on purpose'
+        $first.MainResult.TransferPackageReplaced | Should -BeFalse
+        $firstHash = Get-FinishHash $zip
+        $writes = @(Get-GateWrites $runtime).Count
+        $short = [string]$first.MainResult.BatchId
+        Use-FinishSync $runtime 'Ok'
+        $second = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=$short} -TimeoutSeconds 120
+        $second.ExitCode | Should -Be 2 -Because ($second.Output + $second.Error)
+        $second.Output | Should -Not -Match 'could not be created'
+        $second.Output | Should -Not -Match 'already exists in the Outbox folder'
+        [string]$second.MainResult.TransferPackage | Should -BeExactly $zip
+        $secondHash = Get-FinishHash $zip
+        $secondHash | Should -Not -BeExactly $firstHash -Because 'the second package carries the later phase data'
+        [IO.File]::ReadAllText($zip + '.sha256') | Should -BeExactly $secondHash
+        $info = Get-PraTransferPackage -Path $zip -Environment SYNTHETIC_GATE
+        $info.Valid | Should -BeTrue -Because $info.Error
+        @(Get-ChildItem -LiteralPath (Split-Path $zip -Parent) -Force | ForEach-Object Name | Sort-Object) -join '|' | Should -BeExactly ((@([IO.Path]::GetFileName($zip), ([IO.Path]::GetFileName($zip) + '.sha256')) | Sort-Object) -join '|')
+        $second.MainResult.TransferPackageReplaced | Should -BeTrue
+        $flat = Get-FinishFlat $second
+        $flat | Should -Match 'This package replaces the one that an earlier run wrote for this batch'
+        $flat | Should -Match 'A copy of the earlier package that is already on the cloud server must be replaced by this one'
+        @($second.MainResult.NextSteps)[0] | Should -Match '^This package replaces the one that this server wrote earlier for this batch\. If a copy of the earlier package is already on the cloud server .*replace every one of those files.*never keep both'
+        ($second.MainResult.NextSteps -join "`n") | Should -Match 'Copy these two files, together in the same folder, to the cloud server \(anywhere\): .*for-Cloud\.zip and .*for-Cloud\.zip\.sha256\. Then run there:'
+        @(Get-GateWrites $runtime).Count | Should -Be $writes -Because 'AD is not changed again'
+        # A third run goes the same way: the package of the second run is the older one now.
+        Use-FinishSync $runtime 'Ok'
+        $third = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=$short} -TimeoutSeconds 120
+        $third.ExitCode | Should -Be 2 -Because ($third.Output + $third.Error)
+        $third.MainResult.TransferPackageReplaced | Should -BeTrue
+        [IO.File]::ReadAllText($zip + '.sha256') | Should -BeExactly (Get-FinishHash $zip)
+    }
+    It 'the package of the second run is the one that the cloud server imports: its folder holds the journal of the second run' {
+        $runtime = New-GateRuntime -Name 'finish-import'
+        Enable-FinishSync $runtime; Use-FinishSync $runtime 'OkThenFail'
+        $first = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath} -TimeoutSeconds 120
+        $first.ExitCode | Should -Be 2 -Because ($first.Output + $first.Error)
+        $zip = [string]$first.MainResult.TransferPackage
+        $keptFirst = Join-Path $runtime.Root 'first-package'; $null = New-Item -ItemType Directory -Path $keptFirst
+        Copy-Item -LiteralPath $zip, ($zip + '.sha256') -Destination $keptFirst
+        Use-FinishSync $runtime 'Ok'
+        $second = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=[string]$first.MainResult.BatchId} -TimeoutSeconds 120
+        $second.ExitCode | Should -Be 2 -Because ($second.Output + $second.Error)
+        $cloud = New-GateRuntime -Name 'finish-import-cloud'
+        $drop = Join-Path $cloud.Root 'dropped'; $null = New-Item -ItemType Directory -Path $drop
+        Copy-Item -LiteralPath $zip, ($zip + '.sha256') -Destination $drop
+        $imported = Import-PraTransferPackage -Path (Join-Path $drop ([IO.Path]::GetFileName($zip))) -BackupFolder $cloud.State.BackupFolder -Environment SYNTHETIC_GATE
+        $imported.Created.Count | Should -Be 1
+        $journal = @(Get-ChildItem -LiteralPath $imported.Folders[0] -Filter 'Journal-*.jsonl')[0].FullName
+        @(Get-Content -LiteralPath $journal | ForEach-Object { $_ | ConvertFrom-Json -DateKind String } | Where-Object { $_.Operation -ceq 'ADSync' -and $_.Status -ceq 'Completed' }).Count | Should -Be 1 -Because 'the package that came last is the one with the completed sync'
+        # A cloud server that already imported the first package refuses the second one and says what to do.
+        $older = New-GateRuntime -Name 'finish-import-older'
+        $null = Import-PraTransferPackage -Path (Join-Path $keptFirst ([IO.Path]::GetFileName($zip))) -BackupFolder $older.State.BackupFolder -Environment SYNTHETIC_GATE
+        $refused = Invoke-GateProcess $older @{Action='Convert';Phase='Cloud';Mode='Apply';Force=$true;ConfigPath=$older.ConfigPath;Batch=(Join-Path $drop ([IO.Path]::GetFileName($zip)))} -TimeoutSeconds 120
+        $refused.ExitCode | Should -Be 1 -Because ($refused.Output + $refused.Error)
+        $text = Get-FinishFlat $refused
+        $text | Should -Match 'already exists and is different from the package: refused \(nothing was changed\)'
+        $text | Should -Match 'older package of the same batch that this server already imported'
+        $text | Should -Match 'move it aside'
+        $text | Should -Match 'Move-Item -LiteralPath'
+    }
+    It 'turning the shared secret off for the second run removes the older .auth file; leaving it on writes a new one for the new package' {
+        $runtime = New-GateRuntime -Name 'finish-auth'
+        $key = Join-Path $runtime.Root 'pra.key'; $null = New-PraAuthKeyFile -Path $key
+        Enable-FinishSync $runtime; Use-FinishSync $runtime 'OkThenFail'
+        Set-GateConfigText $runtime { param($t) $t.Replace("Execution=@{Phase='Both'}", "Execution=@{Phase='Both'}`r`n Transfer=@{Authenticate=`$true;KeyFile='$key'}") }
+        $first = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath} -TimeoutSeconds 120
+        $first.ExitCode | Should -Be 2 -Because ($first.Output + $first.Error)
+        $zip = [string]$first.MainResult.TransferPackage
+        Test-Path -LiteralPath ($zip + '.auth') | Should -BeTrue
+        $short = [string]$first.MainResult.BatchId
+        Use-FinishSync $runtime 'Ok'
+        $second = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=$short} -TimeoutSeconds 120
+        $second.ExitCode | Should -Be 2 -Because ($second.Output + $second.Error)
+        $header = [IO.File]::ReadAllText($zip + '.auth') | ConvertFrom-Json -DateKind String
+        $header.FileSha256 | Should -BeExactly (Get-FinishHash $zip) -Because 'the authenticity file follows the new package'
+        $second.MainResult.NextSteps -join ' ' | Should -Match 'Copy these three files, together in the same folder'
+        Set-GateConfigText $runtime { param($t) $t.Replace('Transfer=@{Authenticate=$true;', 'Transfer=@{Authenticate=$false;') }
+        $third = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=$short} -TimeoutSeconds 120
+        $third.ExitCode | Should -Be 2 -Because ($third.Output + $third.Error)
+        Test-Path -LiteralPath ($zip + '.auth') | Should -BeFalse -Because 'an authenticity file of another package must not stay next to the new one'
+        (Get-FinishFlat $third) | Should -Match 'its \.auth file was removed'
+        $third.MainResult.NextSteps -join ' ' | Should -Match 'Copy these two files, together in the same folder'
+    }
+    It 'refuses to replace what is not the package of this batch, ends with the plain next steps, and leaves the file as it was' {
+        $runtime = New-GateRuntime -Name 'finish-foreign'
+        Enable-FinishSync $runtime; Use-FinishSync $runtime 'OkThenFail'
+        $first = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath} -TimeoutSeconds 120
+        $first.ExitCode | Should -Be 2 -Because ($first.Output + $first.Error)
+        $zip = [string]$first.MainResult.TransferPackage
+        [IO.File]::WriteAllBytes($zip, [Text.Encoding]::UTF8.GetBytes('this is not a package'))
+        $hash = Get-FinishHash $zip
+        [IO.File]::WriteAllText($zip + '.sha256', $hash)
+        Use-FinishSync $runtime 'Ok'
+        $second = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=[string]$first.MainResult.BatchId} -TimeoutSeconds 120
+        $second.ExitCode | Should -Be 2 -Because 'the batch is finished and the objects wait for the next part; only the package could not be written'
+        $text = Get-FinishFlat $second
+        $text | Should -Match 'The transfer package could not be created'
+        $text | Should -Match 'already exists in the Outbox folder and is not replaced: it is not a transfer package that can be read and verified'
+        $text | Should -Match 'Nothing was changed\. If you did not put it there on purpose, move'
+        Get-FinishHash $zip | Should -BeExactly $hash
+        $second.MainResult.TransferPackageReplaced | Should -BeFalse
+        @($second.MainResult.NextSteps)[0] | Should -Match '^Copy the folder .* to the Backups folder of the cloud server, then run there:'
+    }
+    It 'with the protection of the files at rest on, the replacement is the same: the new package is protected, checked, and its checksum file matches' {
+        $runtime = New-GateRuntime -Name 'finish-protect'
+        $keyFile = Join-Path $runtime.Root 'pra.key'; $null = New-PraAuthKeyFile -Path $keyFile
+        Enable-FinishSync $runtime; Use-FinishSync $runtime 'OkThenFail'
+        Set-GateConfigText $runtime { param($text) ($text -replace "Storage=@\{[^}]*\}", "Storage=@{BackupFolder='$($runtime.State.BackupFolder)';ForbiddenBackupRoots=@();Protect='Passphrase';KeyFile='$keyFile'}") }
+        $first = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath} -TimeoutSeconds 120
+        $first.ExitCode | Should -Be 2 -Because ($first.Output + $first.Error)
+        $zip = [string]$first.MainResult.TransferPackage
+        Test-PraProtectedFile -Path $zip | Should -BeTrue
+        $firstHash = Get-FinishHash $zip
+        Use-FinishSync $runtime 'Ok'
+        $second = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=[string]$first.MainResult.BatchId} -TimeoutSeconds 120
+        $second.ExitCode | Should -Be 2 -Because ($second.Output + $second.Error)
+        $second.MainResult.TransferPackageReplaced | Should -BeTrue
+        Test-PraProtectedFile -Path $zip | Should -BeTrue
+        $secondHash = Get-FinishHash $zip
+        $secondHash | Should -Not -BeExactly $firstHash
+        [IO.File]::ReadAllText($zip + '.sha256') | Should -BeExactly $secondHash
+        Enable-PraProtection (New-PraProtection -Mode Passphrase -KeyFile $keyFile)
+        try { $info = Get-PraTransferPackage -Path $zip -Environment SYNTHETIC_GATE } finally { Enable-PraProtection (New-PraProtection -Mode Off) }
+        $info.Valid | Should -BeTrue -Because $info.Error
+        (Get-FinishFlat $second) | Should -Match 'This package replaces the one that an earlier run wrote for this batch'
+    }
+    It 'the package that replaces the older one records the same tenant and domain as the older one, whether this run can read the domain or not (<Case>)' -ForEach @(
+        @{ Case = 'the domain is readable'; Readable = $true }
+        @{ Case = 'the domain is not readable: the domain controller is empty'; Readable = $false }) {
+        $runtime = New-GateRuntime -Name 'finish-identity'
+        Enable-FinishSync $runtime; Use-FinishSync $runtime 'OkThenFail'
+        Set-FinishDomainController $runtime $true
+        $first = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath} -Certificate -TimeoutSeconds 120
+        $first.ExitCode | Should -Be 2 -Because ($first.Output + $first.Error)
+        $zip = [string]$first.MainResult.TransferPackage
+        $older = Get-FinishManifest $zip
+        $older.TenantId | Should -BeExactly '11111111-2222-3333-4444-555555555555'
+        $older.DomainSid | Should -BeExactly 'S-1-5-21-100-200-300'
+        $older.DomainDnsRoot | Should -BeExactly 'gate.invalid'
+        Use-FinishSync $runtime 'Ok'
+        Set-FinishDomainController $runtime $Readable
+        $second = Invoke-GateProcess $runtime @{Action='Convert';Phase='AD';Mode='Apply';Force=$true;ConfigPath=$runtime.ConfigPath;Batch=[string]$first.MainResult.BatchId} -Certificate -TimeoutSeconds 120
+        $second.ExitCode | Should -Be 2 -Because ($second.Output + $second.Error)
+        $second.MainResult.TransferPackageReplaced | Should -BeTrue
+        $newer = Get-FinishManifest $zip
+        $newer.TenantId | Should -BeExactly $older.TenantId
+        $newer.DomainSid | Should -BeExactly $older.DomainSid
+        $newer.DomainDnsRoot | Should -BeExactly $older.DomainDnsRoot
+    }
+    It 'records in the package the tenant and the domain of the batch that the run loaded, from one record, and leaves the domain of the run and of the imported package for a batch that records none (<Case>)' -ForEach @(
+        @{ Case = 'the batch records both keys, the run reads others'; Batch = @{ TenantId = '11111111-2222-3333-4444-555555555555'; DomainSid = 'S-1-5-21-1-2-3'; DomainDnsRoot = 'batch.invalid' }; Run = @{ Tenant = '99999999-2222-3333-4444-555555555555'; Sid = 'S-1-5-21-9-9-9'; Root = 'run.invalid' }; Package = $null; Expected = '99999999-2222-3333-4444-555555555555|S-1-5-21-1-2-3|batch.invalid' }
+        @{ Case = 'the batch records the SID only, the run reads the DNS name only: the DNS name of the run is not mixed in'; Batch = @{ DomainSid = 'S-1-5-21-1-2-3' }; Run = @{ Root = 'run.invalid' }; Package = $null; Expected = '|S-1-5-21-1-2-3|' }
+        @{ Case = 'the batch records the DNS name only, the run reads the SID only'; Batch = @{ DomainDnsRoot = 'BATCH.invalid' }; Run = @{ Sid = 'S-1-5-21-9-9-9' }; Package = $null; Expected = '||batch.invalid' }
+        @{ Case = 'the batch records the domain, the run reads nothing'; Batch = @{ DomainSid = 's-1-5-21-1-2-3'; DomainDnsRoot = 'batch.invalid' }; Run = @{}; Package = $null; Expected = '|S-1-5-21-1-2-3|batch.invalid' }
+        @{ Case = 'the batch records the domain, the run reads nothing, the imported package records another one: the batch wins'; Batch = @{ DomainSid = 'S-1-5-21-1-2-3'; DomainDnsRoot = 'batch.invalid' }; Run = @{}; Package = @{ DomainSid = 'S-1-5-21-7-7-7'; DomainDnsRoot = 'package.invalid' }; Expected = '|S-1-5-21-1-2-3|batch.invalid' }
+        @{ Case = 'the batch records no domain (an older version), the run reads it'; Batch = @{ TenantId = '11111111-2222-3333-4444-555555555555' }; Run = @{ Sid = 'S-1-5-21-9-9-9'; Root = 'run.invalid' }; Package = $null; Expected = '11111111-2222-3333-4444-555555555555|S-1-5-21-9-9-9|run.invalid' }
+        @{ Case = 'the batch records no domain, the run reads none, the imported package records one'; Batch = @{}; Run = @{}; Package = @{ DomainSid = 'S-1-5-21-7-7-7'; DomainDnsRoot = 'package.invalid' }; Expected = '|S-1-5-21-7-7-7|package.invalid' }
+        @{ Case = 'the batch records no domain, the run reads none, no package: no domain, and the tenant of the batch'; Batch = @{ TenantId = '11111111-2222-3333-4444-555555555555' }; Run = @{}; Package = $null; Expected = '11111111-2222-3333-4444-555555555555||' }
+        @{ Case = 'the values of the batch that do not have the shape of a SID, of a DNS name or of a tenant are not recorded'; Batch = @{ TenantId = 'not a guid'; DomainSid = 'S-1-5-21-1'; DomainDnsRoot = 'bad name!' }; Run = @{ Sid = 'S-1-5-21-9-9-9'; Root = 'run.invalid' }; Package = $null; Expected = '|S-1-5-21-9-9-9|run.invalid' }) {
+        $batchData = [pscustomobject]$Batch
+        $context = @{ Config = @{ Cloud = @{ TenantId = [string]$Run['Tenant'] } }; Source = @{ Data = $batchData }; DomainSid = [string]$Run['Sid']; DomainDnsRoot = [string]$Run['Root'] }
+        if ($null -ne $Package) { $context.PackageIdentity = $Package }
+        . ([scriptblock]::Create($script:FinishIdentityFunctions))
+        $identity = Get-PraBatchIdentity
+        ('{0}|{1}|{2}' -f [string]$identity['TenantId'], [string]$identity['DomainSid'], [string]$identity['DomainDnsRoot']) | Should -BeExactly $Expected
+        @($identity.Keys | Where-Object { -not [string]$identity[$_] }).Count | Should -Be 0 -Because 'a key whose value is not known is left out'
+    }
+}
 
 Describe 'Release 3.1.2 - cloud module versions, hand-over exit code, refused write, missing -Action' -Tag 'Release312' {
     BeforeEach { $global:PraGateT312 = @{ Avail = @(); Loaded = @() } }
@@ -21196,7 +21662,8 @@ Describe 'Release 3.3.0 - the entry script: a package that is refused at its loa
         ($refused.MainResult.Issues.Message -join ' ') | Should -Match 'already exists and is different from the package: refused \(nothing was changed\)'
         $next = @($refused.MainResult.NextSteps)
         $next[0] | Should -BeLike ('The folder ' + $leftover + ' is already in the backup folder and is not the package you gave*Nothing was changed.')
-        $next[1] | Should -BeLike 'Look at it first. If you did not put it there on purpose, move it aside (nothing is deleted*'
+        $next[0] | Should -BeLike '*from an older package of the same batch that this server already imported (the other server writes a new package when it finishes a batch again, and the new one replaces the older one), or from a copy made by hand.*'
+        $next[1] | Should -BeExactly 'Look at it first. If it is the older package of this batch, or you did not put it there on purpose, move it aside (nothing is deleted: keep it as evidence; the package you gave carries the whole batch), then run the same command again:'
         $next[2] | Should -Match ('^Move-Item -LiteralPath ''' + [regex]::Escape($leftover) + ''' -Destination ''' + [regex]::Escape((Join-Path $backups ('Refused-Finalize-' + $id + '-'))) + '\d{14}''$')
         $next[3] | Should -Match ('^\.\\Invoke-PraRemoteMailbox\.ps1 -Action Finalize -Mode Apply -Batch ''' + [regex]::Escape($good) + '''')
         [IO.File]::ReadAllText((Join-Path $leftover 'from-a-refused-import.json')) | Should -BeExactly 'x'

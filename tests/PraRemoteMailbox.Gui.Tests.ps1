@@ -1840,6 +1840,273 @@ try {
     }
 }
 
+Describe 'Release 3.3.4 - the console finishes a Convert batch whose AD part is done, all the way: batch type, guard, command line, preview, apply, result (synthetic batch, no engine)' -Tag 'Release334' {
+    It 'asks for a Convert batch when a Convert in the AD phase is given a batch, and for none otherwise' -TestCases @(
+        @{Phase='AD';WithBatch=$true;Type='Convert'}
+        @{Phase='AD';WithBatch=$false;Type=''}
+        @{Phase='Both';WithBatch=$true;Type=''}
+        @{Phase='Both';WithBatch=$false;Type=''}
+        @{Phase='Cloud';WithBatch=$true;Type='Convert'}
+        @{Phase='Cloud';WithBatch=$false;Type='Convert'}
+    ) {
+        param($Phase,$WithBatch,$Type)
+        Get-PraGuiBatchType 'Convert' $Phase -WithBatch:$WithBatch | Should -BeExactly $Type
+        Get-PraGuiBatchType 'Recover' 'AD' -WithBatch:$WithBatch | Should -BeExactly 'Convert'
+        Get-PraGuiBatchType 'Finalize' 'AD' -WithBatch:$WithBatch | Should -BeExactly 'RecoverFinalize'
+    }
+    It 'guards the files of the batch to finish: the batch, its proof and its other files, found by path, folder or ID, and refuses another kind of batch' {
+        $runtime=New-GuiTestRoot
+        $convert=New-GuiTestBatch $runtime
+        $recover=New-GuiTestBatch $runtime 'Recover'
+        foreach($value in @($convert.Path,$convert.Folder,$convert.Id.Substring(0,8),$convert.Id)) {
+            $request=New-PraGuiRequest -Action Convert -Mode Preview -Phase AD -Batch $value -Finish $true
+            Get-PraGuiGuard $runtime.Root $runtime.Config $request | Should -Match '^[0-9a-f]{64}$'
+        }
+        $request=New-PraGuiRequest -Action Convert -Mode Apply -Phase AD -Batch $convert.Path -Finish $true
+        $before=Get-PraGuiGuard $runtime.Root $runtime.Config $request
+        Get-PraGuiGuard $runtime.Root $runtime.Config $request | Should -BeExactly $before
+        Write-GuiTestFile (Join-Path $convert.Folder 'raw.data.clixml') '<ChangedSyntheticData />'
+        $changedFile=Get-PraGuiGuard $runtime.Root $runtime.Config $request
+        $changedFile | Should -Not -BeExactly $before
+        $proof=[IO.File]::ReadAllText($convert.Proof)|ConvertFrom-Json -DateKind String
+        $proof|Add-Member -NotePropertyName SyntheticChange -NotePropertyValue 'content'
+        Write-GuiTestJson $convert.Proof $proof
+        Get-PraGuiGuard $runtime.Root $runtime.Config $request | Should -Not -BeExactly $changedFile
+        { Get-PraGuiGuard $runtime.Root $runtime.Config (New-PraGuiRequest -Action Convert -Mode Preview -Phase AD -Batch $recover.Path -Finish $true) } | Should -Throw '*Expected Convert*'
+        { Get-PraGuiGuard $runtime.Root $runtime.Config (New-PraGuiRequest -Action Convert -Mode Preview -Phase AD -Batch (Join-Path $runtime.Root 'Backups\missing.json') -Finish $true) } | Should -Throw
+        $modified=New-PraGuiRequest -Action Convert -Mode Preview -Phase AD -Batch $convert.Path -Finish $true
+        $modified['Phase']='Both'
+        { Get-PraGuiGuard $runtime.Root $runtime.Config $modified } | Should -Throw '*does not take a batch*' -Because 'Convert Both never takes a batch'
+        { New-PraGuiRequest -Action Convert -Phase AD -Batch $convert.Path } | Should -Throw '*must not receive a batch*'
+        { New-PraGuiRequest -Action Convert -Phase Both -Batch $convert.Path -Finish $true } | Should -Throw '*needs a Convert batch and the AD phase*'
+    }
+    It 'does not read or require the scope CSV of the configuration to finish a batch, which the engine does not read either, and still guards it for a new conversion' {
+        $runtime=New-GuiTestRoot
+        Write-GuiTestFile $runtime.Config "@{Environment='GuiSynthetic'; Scope=@{Mode='Csv';CsvPath='.\scope-of-the-other-server.csv'};Licensing=@{Enabled=`$false};EntraConnect=@{Sync=`$false}}"
+        $convert=New-GuiTestBatch $runtime
+        Get-PraGuiGuard $runtime.Root $runtime.Config (New-PraGuiRequest -Action Convert -Mode Preview -Phase AD -Batch $convert.Path -Finish $true) | Should -Match '^[0-9a-f]{64}$'
+        { Get-PraGuiGuard $runtime.Root $runtime.Config (New-PraGuiRequest -Action Convert -Mode Preview -Phase AD) } | Should -Throw
+    }
+    It 'builds the command line of the finish, without selection, limit or cloud sign-in, and accepts the results of its Preview and its Apply' {
+        $runtime=New-GuiTestRoot
+        $convert=New-GuiTestBatch $runtime
+        foreach($mode in @('Preview','Apply')) {
+            $request=New-PraGuiRequest -Action Convert -Mode $mode -Phase AD -Batch $convert.Path -Finish $true
+            $command=Get-PraGuiCommand $runtime.Root $runtime.Config $request
+            $text=$command.Tokens -join ' '
+            $text | Should -Match ('-Action Convert -Mode '+$mode+' ')
+            $text | Should -Match ('-Phase AD -Batch '+[regex]::Escape($convert.Path))
+            $text | Should -Match '-MaxObjects 0'
+            $text | Should -Not -Match '-Identity|-SearchBase|-CsvPath|-Group'
+            ($command.Tokens -contains '-Force') | Should -Be ($mode -eq 'Apply')
+            $command.NeedsCloudWindow | Should -BeFalse
+        }
+        $preview=New-PraGuiRequest -Action Convert -Mode Preview -Phase AD -Batch $convert.Path -Finish $true
+        Test-PraGuiPreview (New-GuiTestResult $preview) $preview 0 | Should -BeTrue
+        $apply=New-PraGuiRequest -Action Convert -Mode Apply -Phase AD -Batch $convert.Path -Finish $true
+        $handOff=New-GuiTestResult $apply -ExitCode 2 -Planned 0 -Pending 1
+        Test-PraGuiResult $handOff $apply 2 | Should -BeTrue
+        Test-PraGuiResult (New-GuiTestResult $apply -Planned 0 -Success 1) $apply 0 | Should -BeTrue
+        Test-PraGuiResult (New-GuiTestResult $apply) $apply 0 | Should -BeFalse -Because 'an Apply that leaves planned objects did not do them'
+    }
+    It 'goes from the list of batches to the next steps in the console: the row, the request, the guard, the preview, the apply, the result and the package to carry' {
+        $runtime = New-GuiTestRoot
+        Write-GuiTestFile (Join-Path $runtime.Root 'Invoke-PraRemoteMailbox.ps1') @'
+param($Action,$Mode,$ConfigPath,$BaseConfigPath,$Scope,$Phase,$Identity,$MaxObjects,$SearchBase,$CsvPath,$Group,$Batch,$Expect,[switch]$Once,[switch]$Force)
+$ErrorActionPreference='Stop'
+function Ev($h){ [IO.File]::AppendAllText($env:PRA_EVENT_FILE,(($h|ConvertTo-Json -Depth 6 -Compress)+"`n"),(New-Object Text.UTF8Encoding($false))) }
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot ('args-'+$Mode+'.json')),([ordered]@{Action=$Action;Mode=$Mode;Phase=$Phase;Batch=$Batch;Identity=$Identity;SearchBase=$SearchBase;CsvPath=$CsvPath;Group=$Group;MaxObjects=$MaxObjects;Force=[bool]$Force}|ConvertTo-Json))
+if($Action -cne 'Convert' -or $Phase -cne 'AD' -or -not $Batch){ throw 'Synthetic engine: only the finish of a Convert batch is played here.' }
+if($Mode -ceq 'Apply' -and -not $Force){ throw 'Synthetic Apply requires GUI-confirmed Force' }
+$titles=@('Loading the batch of the AD phase','Entra Connect synchronisation','Creating the transfer package')
+$apply=($Mode -ceq 'Apply')
+$row=[pscustomobject]@{ObjectGuid='11111111-1111-1111-1111-111111111111';SamAccountName='synthetic';UserPrincipalName='synthetic@example.invalid';Action=$Action;IsShared=$false;ADApplied=$true;ADVerified=$true;CloudStatus='N/A';FinalStatus=$(if($apply){'Pending'}else{'Planned'});Detail='AD changes made and verified by an earlier run of this batch; they are not changed again.';BackupPath='';Warnings=''}
+$csv=Join-Path $PSScriptRoot ('synthetic-'+$Mode+'.csv'); $row|Export-Csv -LiteralPath $csv -Delimiter ';' -NoTypeInformation -Encoding UTF8
+Ev @{kind='start';title='Synthetic finish';action=$Action;mode=$Mode;phase=$Phase}
+Ev @{kind='plan';steps=@(for($i=0;$i -lt 3;$i++){@{id='s'+($i+1);label=$titles[$i];count=$null}})}
+for($i=0;$i -lt 3;$i++){
+ $id='s'+($i+1)
+ Ev @{kind='step';index=$i+1;total=3;id=$id;title=$titles[$i];state='running';startedUtc=[datetime]::UtcNow.ToString('o');endedUtc=$null}
+ Ev @{kind='item';stepId=$id;status='Ok';text='synthetic item';identity='11111111-1111-1111-1111-111111111111';name='synthetic';detail=''}
+ Ev @{kind='step';index=$i+1;total=3;id=$id;title=$titles[$i];state='ok';startedUtc=[datetime]::UtcNow.ToString('o');endedUtc=[datetime]::UtcNow.ToString('o')}
+}
+$package=''
+$steps=@()
+if($apply){
+ $package=Join-Path $PSScriptRoot 'PRA-GuiSynthetic-Convert-12345678-for-Cloud.zip'
+ [IO.File]::WriteAllBytes($package,[byte[]](1..200))
+ $steps=@('AD is changed and verified. The Entra Connect sync did not run: this account has no right on SRV-SYNC01.','Run a delta sync on SRV-SYNC01 (Start-ADSyncSyncCycle -PolicyType Delta) or wait for the next automatic cycle (about 30 minutes).','Copy these two files, together in the same folder, to the cloud server (anywhere): x.zip and x.zip.sha256. Then run there:','.\Invoke-PraRemoteMailbox.ps1 -Action Convert -Phase Cloud -Mode Apply -Batch ''PRA-GuiSynthetic-Convert-12345678-for-Cloud.zip''')
+} else { $steps=@('.\Invoke-PraRemoteMailbox.ps1 -Action Convert -Phase AD -Mode Apply -Batch 12345678') }
+Ev @{kind='summary';title='Synthetic summary';status='Ok';values=@{Planned=$(if($apply){0}else{1});Pending=$(if($apply){1}else{0})}}
+Ev @{kind='result';status=$(if($apply){'Pending'}else{'Planned'});exitCode=$(if($apply){2}else{0});action=$Action;mode=$Mode;phase=$Phase;success=0;error=0;pending=$(if($apply){1}else{0});skipped=0;planned=$(if($apply){0}else{1});total=1;issues=@();nextSteps=$steps;batchId='12345678';csvReport=$csv;logFile='';htmlReport='';globalReport='';backupFiles=@();stateFiles=@();transferPackage=$package;transferPackageKind=$(if($package){'Convert'}else{''});transferPackageReplaced=[bool]$package;configOverrides=@()}
+exit $(if($apply){2}else{0})
+'@
+        $syncFailed = New-GuiTestBatch -Runtime $runtime
+        Write-GuiTestFile (Join-Path $syncFailed.Folder ('Journal-' + $syncFailed.Id + '.jsonl')) ("{`"RunId`":`"r`",`"Operation`":`"ADSync`",`"Status`":`"Started`"}`r`n{`"RunId`":`"r`",`"Operation`":`"ADSync`",`"Status`":`"Failed`"}`r`n")
+        $probe = Join-Path $runtime.Root 'wpf-probe-finish-all.ps1'
+        Write-GuiTestFile $probe @'
+param($Common,$Gui,$Root,$Config,$FailedId)
+$ErrorActionPreference='Stop'
+Import-Module $Common -Force
+Import-Module $Gui -Force
+function Pump([int]$Milliseconds=60){
+ $frame=New-Object Windows.Threading.DispatcherFrame
+ $pump=New-Object Windows.Threading.DispatcherTimer
+ $pump.Interval=[timespan]::FromMilliseconds($Milliseconds);$pump.Tag=$frame
+ $pump.Add_Tick({param($s)$s.Tag.Continue=$false;$s.Stop()})
+ $pump.Start();[Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+function Wait-Run($Window){
+ $deadline=[datetime]::UtcNow.AddSeconds(40)
+ while($Window.Run -and [datetime]::UtcNow -lt $deadline){ Pump 50 }
+ if($Window.Run){throw 'Synthetic child timed out'}
+}
+function Click($Window,[string]$Name){ $Window.Controls[$Name].RaiseEvent((New-Object Windows.RoutedEventArgs ([Windows.Controls.Button]::ClickEvent))) }
+function Args-Of([string]$Mode){ [IO.File]::ReadAllText((Join-Path $Root ('args-'+$Mode+'.json')))|ConvertFrom-Json }
+$detect={ param($Request) [pscustomobject]@{ Lights=@([ordered]@{Name='RSAT ActiveDirectory';Status='Ok';Detail='synthetic'}); AD=$true; Cloud=$true; Role='Both' } }
+$g=New-PraGuiWindow -Root $Root -ConfigPath $Config -Version 'Synthetic' -PrerequisiteProbe $detect
+$g.Form.Show()
+try {
+ $c=$g.Controls
+ Click $g 'BtnNext'
+ $c.T_Convert.IsChecked=$true; Pump 80
+ $c.Mode_Continue.IsChecked=$true; Pump 80
+ Click $g 'BtnReload'; Pump 80
+ # The list of batches: the row to finish, and what the window asks of it.
+ $row=@($g.BatchRows | Where-Object { $_.BatchId -ceq $FailedId })[0]
+ if(-not $row -or -not $row.Finish -or -not $row.Selectable -or $row.State -cne 'AD part done, sync did not run: finish it here'){throw ('Finish row: '+($row|ConvertTo-Json -Compress -Depth 3))}
+ $c.BatchList.SelectedItem=$row; Pump 80
+ if($c.PhasePillText.Text -cne 'Phase: AD'){throw ('Phase pill: '+$c.PhasePillText.Text)}
+ if($c.PhaseText.Text -cnotmatch 'Active Directory is NOT changed again'){throw ('Phase text: '+$c.PhaseText.Text)}
+ $request=& (Get-Module PRA.Gui) { Get-PraGuiWindowRequest 'Preview' }
+ if($request.Phase -cne 'AD' -or $request.Action -cne 'Convert' -or -not $request.Batch.EndsWith('.json') -or $request.Identity -or $request.SearchBase -or $request.CsvPath -or $request.Group){throw ('Finish request: '+($request|ConvertTo-Json -Compress))}
+ $guard=Get-PraGuiGuard $Root $Config $request
+ if($guard -cnotmatch '^[0-9a-f]{64}$'){throw ('Guard of the finish request: '+$guard)}
+ # The command line that the window shows and starts.
+ if($c.CmdLine.Text -cnotmatch "'-Phase' 'AD'" -or $c.CmdLine.Text -cnotmatch "'-Batch' '[^']+\.json'"){throw ('Command line: '+$c.CmdLine.Text)}
+ Click $g 'BtnNext'
+ if($g.Page -ne 3){throw 'Verify page not reached'}
+ if((@($c.PlanList.Items | ForEach-Object Title) -join '|') -cne 'Loading the batch of the AD phase|Entra Connect synchronisation|Creating the transfer package'){throw 'Finish plan'}
+ # Preview: the engine is started with the finish arguments, and its result authorises the Apply.
+ Click $g 'BtnPreview'
+ if(-not $g.Run -or $g.Run.Request.Mode -cne 'Preview'){throw 'Preview did not start the child'}
+ Wait-Run $g
+ if(-not $g.Pending){throw ('Preview not authorised: '+$c.SumText.Text+' / '+$g.PreviewError)}
+ $preview=Args-Of 'Preview'
+ if($preview.Action -cne 'Convert' -or $preview.Phase -cne 'AD' -or -not ([string]$preview.Batch).EndsWith('.json') -or $preview.Force -or $preview.Identity -or $preview.SearchBase -or $preview.CsvPath -or $preview.Group -or [int]$preview.MaxObjects -ne 0){throw ('Preview arguments: '+($preview|ConvertTo-Json -Compress))}
+ if($c.VerList.Items.Count -ne 1){throw 'The grid is not filled by the Preview report'}
+ if($g.Model.Steps.Count -ne 3 -or @($g.Model.Steps | Where-Object Status -ne 'Ok').Count){throw 'The steps of the Preview did not end Ok'}
+ # Confirmation, then Apply: only after the Preview and the typed word.
+ $c.ConfirmBox.Text='conver'; Pump 350
+ if($c.BtnNext.IsEnabled){throw 'A wrong word enabled the Apply'}
+ $c.ConfirmBox.Text='convert'; Pump 350
+ if(-not $c.BtnNext.IsEnabled){throw 'The word did not enable the Apply'}
+ Click $g 'BtnNext'
+ if(-not $g.Run -or $g.Run.Request.Mode -cne 'Apply' -or $g.Page -ne 4){throw 'Apply did not start on the Run page'}
+ Wait-Run $g
+ $apply=Args-Of 'Apply'
+ if(-not $apply.Force -or $apply.Phase -cne 'AD' -or $apply.Batch -cne $preview.Batch){throw ('Apply arguments: '+($apply|ConvertTo-Json -Compress))}
+ if(-not $g.LastRun.Valid -or $g.LastRun.ExitCode -ne 2){throw ('The result of the Apply is not accepted: '+$g.LastRun.Issue+' / '+$g.LastRun.ExitCode)}
+ if($g.Pending){throw 'An Apply must not leave an authorisation'}
+ # Next steps: the sync first, the package to carry and the one it replaces.
+ Click $g 'BtnNext'
+ if($g.Page -ne 5){throw 'Next steps not reached'}
+ if($c.NextTitle.Text -cne 'The Active Directory part is done, but the sync did not start'){throw ('Next title: '+$c.NextTitle.Text)}
+ if($c.PackageBox.Visibility -ne 'Visible' -or $c.PkgName.Text -cnotmatch 'for-Cloud\.zip$'){throw 'The package to carry is not shown'}
+ $rows=@($g.NextRows | ForEach-Object Text)
+ if($rows[0] -cnotmatch '^AD is changed and verified\. The Entra Connect sync did not run'){throw ('Step 1: '+$rows[0])}
+ if(@($rows | Where-Object { $_ -cmatch '^This package replaces the one that this server wrote earlier for this batch' }).Count -ne 1){throw ('The replaced package is not told: '+($rows -join ' || '))}
+ if(@($rows | Where-Object { $_ -cmatch '^Copy the two files PRA-GuiSynthetic-Convert-12345678-for-Cloud\.zip and .*\.sha256 to the cloud server' }).Count -ne 1){throw ('Copy step: '+($rows -join ' || '))}
+ if($c.NextCmdBox.Visibility -ne 'Visible' -or $c.NextCmd.Text -cnotmatch '-Phase Cloud'){throw 'The command for the cloud server is not shown'}
+ if($c.BtnReport.Content -cne 'Open report'){throw ('The report button of a run that hands a package over reads: '+$c.BtnReport.Content)}
+} finally { $g.Form.Close() }
+[Console]::WriteLine('FINISH-ALL-PASS')
+'@
+        $tokens = @('-NoProfile', '-NonInteractive', '-STA', '-File', $probe, '-Common', $script:GuiCommon, '-Gui', $script:GuiModule, '-Root', $runtime.Root, '-Config', $runtime.Config, '-FailedId', $syncFailed.Id)
+        $info = New-Object Diagnostics.ProcessStartInfo
+        $info.FileName = (Join-Path $PSHOME 'pwsh.exe'); $info.Arguments = (@($tokens | ForEach-Object { ConvertTo-PraGuiNativeArgument $_ }) -join ' ')
+        $info.UseShellExecute = $false; $info.CreateNoWindow = $true; $info.RedirectStandardOutput = $true; $info.RedirectStandardError = $true
+        $process = [Diagnostics.Process]::Start($info)
+        $out = $process.StandardOutput.ReadToEndAsync(); $err = $process.StandardError.ReadToEndAsync()
+        try {
+            $process.WaitForExit(180000) | Should -BeTrue
+            $process.ExitCode | Should -Be 0 -Because ($out.Result + $err.Result)
+            $out.Result | Should -Match 'FINISH-ALL-PASS'
+        } finally { $process.Dispose() }
+    }
+}
+
+Describe 'Release 3.3.4 - the main buttons keep the brand colour under the mouse and pressed, in the light and the dark theme (production Gui module, synthetic window)' -Tag 'Release334' {
+    It 'overrides every colour that the native accent button takes in its normal, mouse-over and pressed states, readable in both themes, and leaves the disabled state to the native theme' {
+        $runtime = New-GuiTestRoot
+        $probe = Join-Path $runtime.Root 'wpf-probe-accent.ps1'
+        Write-GuiTestFile $probe @'
+param($Common,$Gui,$Root,$Config)
+$ErrorActionPreference='Stop'
+Import-Module $Common -Force
+Import-Module $Gui -Force
+function Get-Luminance([Windows.Media.Color]$Color){
+ $parts=foreach($value in @($Color.R,$Color.G,$Color.B)){ $c=$value/255.0; if($c -le 0.03928){$c/12.92}else{[Math]::Pow(($c+0.055)/1.055,2.4)} }
+ return 0.2126*$parts[0]+0.7152*$parts[1]+0.0722*$parts[2]
+}
+function Get-Contrast([Windows.Media.Color]$A,[Windows.Media.Color]$B){
+ $x=Get-Luminance $A; $y=Get-Luminance $B
+ return ([Math]::Max($x,$y)+0.05)/([Math]::Min($x,$y)+0.05)
+}
+$detect={ param($Request) [pscustomobject]@{ Lights=@([ordered]@{Name='RSAT ActiveDirectory';Status='Ok';Detail='synthetic'}); AD=$true; Cloud=$true; Role='Both' } }
+$brand=@{ Light='#FFB11F4B'; Dark='#FFFD8EA1' }
+foreach($theme in 'Light','Dark'){
+ $g=New-PraGuiWindow -Root $Root -ConfigPath $Config -Version 'Synthetic' -Theme $theme -PrerequisiteProbe $detect
+ $g.Form.Show()
+ try {
+  $resources=$g.Form.Resources
+  # What the native accent button asks for in its three states, read from its own template.
+  $nativeStyle=[Windows.Markup.XamlWriter]::Save($g.Form.FindResource('AccentButtonStyle'))
+  $asked=@([regex]::Matches($nativeStyle,'ResourceKey="(AccentButton(?:Background|BorderBrush|Foreground)(?:PointerOver|Pressed|Disabled)?)"') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+  if($asked.Count -lt 12){throw ($theme+': the native accent button asks for fewer colours than expected: '+($asked -join ','))}
+  foreach($key in $asked){
+   $disabled=$key.EndsWith('Disabled')
+   if($disabled -and $resources.Contains($key)){throw ($theme+': the disabled colour '+$key+' must stay the native one')}
+   if(-not $disabled -and -not $resources.Contains($key)){throw ($theme+': '+$key+' is not set by the window: the native blue of Windows would show')}
+   if(-not $disabled -and $resources[$key] -isnot [Windows.Media.SolidColorBrush]){throw ($theme+': '+$key+' is not a solid brush')}
+  }
+  $native=[Windows.Application]::Current.Resources
+  $state=@{}
+  foreach($suffix in '','PointerOver','Pressed'){
+   $back=$resources['AccentButtonBackground'+$suffix].Color; $edge=$resources['AccentButtonBorderBrush'+$suffix].Color; $text=$resources['AccentButtonForeground'+$suffix].Color
+   if($back -ne $edge){throw ($theme+' '+$suffix+': the border is not the colour of the button')}
+   if((Get-Contrast $text $back) -lt 4.5){throw ($theme+' '+$suffix+': the text is hard to read on the button: '+(Get-Contrast $text $back))}
+   $state[$suffix]=$back
+  }
+  if($state[''].ToString() -ne $brand[$theme]){throw ($theme+': the normal colour is not the brand colour: '+$state[''])}
+  if($state['PointerOver'] -eq $state[''] -or $state['Pressed'] -eq $state[''] -or $state['Pressed'] -eq $state['PointerOver']){throw ($theme+': the states do not differ')}
+  foreach($suffix in 'PointerOver','Pressed'){
+   $blue=$native['AccentButtonBackground'+$suffix]
+   if($blue -is [Windows.Media.SolidColorBrush] -and $blue.Color -eq $state[$suffix]){throw ($theme+' '+$suffix+': the colour is the native accent colour')}
+  }
+  # The button of the window resolves the same colours (the style is the native one, the colours come from the window).
+  foreach($suffix in 'PointerOver','Pressed'){
+   $found=$g.Controls.BtnNext.TryFindResource('AccentButtonBackground'+$suffix)
+   if($found.Color -ne $state[$suffix]){throw ($theme+' '+$suffix+': the main button does not resolve the colour of the window')}
+  }
+ } finally { $g.Form.Close() }
+}
+[Console]::WriteLine('ACCENT-PASS')
+'@
+        $tokens = @('-NoProfile', '-NonInteractive', '-STA', '-File', $probe, '-Common', $script:GuiCommon, '-Gui', $script:GuiModule, '-Root', $runtime.Root, '-Config', $runtime.Config)
+        $info = New-Object Diagnostics.ProcessStartInfo
+        $info.FileName = (Join-Path $PSHOME 'pwsh.exe'); $info.Arguments = (@($tokens | ForEach-Object { ConvertTo-PraGuiNativeArgument $_ }) -join ' ')
+        $info.UseShellExecute = $false; $info.CreateNoWindow = $true; $info.RedirectStandardOutput = $true; $info.RedirectStandardError = $true
+        $process = [Diagnostics.Process]::Start($info)
+        $out = $process.StandardOutput.ReadToEndAsync(); $err = $process.StandardError.ReadToEndAsync()
+        try {
+            $process.WaitForExit(120000) | Should -BeTrue
+            $process.ExitCode | Should -Be 0 -Because ($out.Result + $err.Result)
+            $out.Result | Should -Match 'ACCENT-PASS'
+        } finally { $process.Dispose() }
+    }
+}
+
 Describe 'Release 3.1.3 - the console takes the members of an AD group (mocked probe, no engine, no network)' -Tag 'Release313g' {
     It 'passes -Group only to Convert AD/Both, as data, and refuses it with another source' {
         foreach ($phase in @('AD', 'Both')) {

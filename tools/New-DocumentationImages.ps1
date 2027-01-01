@@ -30,7 +30,7 @@
 
 .NOTES
     Author  : Nicolas Fabert
-    Version : 3.3.3
+    Version : 3.3.4
     Part of : PRA Remote Mailbox (repository tool, not in the package). Needs PowerShell 7.6, Microsoft Edge, Windows (WPF).
 #>
 #Requires -Version 7.6
