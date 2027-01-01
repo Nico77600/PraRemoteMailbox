@@ -7,7 +7,7 @@
     Local metadata is indicative; the engine remains the authority for all backup/proof checks.
 .NOTES
     Author  : Nicolas Fabert
-    Version : 3.3.3
+    Version : 3.3.4
 #>
 #Requires -Version 7.6
 Set-StrictMode -Version Latest
@@ -200,9 +200,10 @@ function Get-PraGuiValue {
 }
 
 function Get-PraGuiBatchType {
-    param([string]$Action, [string]$Phase)
+    <# The type of batch that a request needs. A Convert in the AD phase needs one only when a batch is given (the finish of a batch whose directory part is done). #>
+    param([string]$Action, [string]$Phase, [switch]$WithBatch)
     switch ($Action) {
-        'Convert' { if ((Test-GuiOrdinal $Phase 'Cloud' -IgnoreCase)) { return 'Convert' }; return '' }
+        'Convert' { if ((Test-GuiOrdinal $Phase 'Cloud' -IgnoreCase) -or ($WithBatch -and (Test-GuiOrdinal $Phase 'AD' -IgnoreCase))) { return 'Convert' }; return '' }
         'Recover' { if ((Test-GuiOrdinal $Phase 'Cloud' -IgnoreCase)) { return 'Recover' }; return 'Convert' }
         'Finalize' { return 'RecoverFinalize' }
         'Check' { return 'Convert' }
@@ -542,7 +543,7 @@ function Get-PraGuiGuard {
         foreach ($file in @(Get-ChildItem -LiteralPath $moduleFolder -Recurse -File -ErrorAction Stop |
             Where-Object { Test-GuiOrdinalIn $_.Extension @('.psm1','.psd1','.ps1','.dll','.xaml') -IgnoreCase })) { $files.Add($file.FullName) }
     }
-    $usesScopeCsv = (Test-GuiOrdinal $state.Config.Scope.Mode 'Csv' -IgnoreCase) -and (Test-GuiOrdinal $Request.Action 'Convert' -IgnoreCase) -and (Test-GuiOrdinalIn $Request.Phase @('AD','Both') -IgnoreCase) -and -not $Request.Identity
+    $usesScopeCsv = (Test-GuiOrdinal $state.Config.Scope.Mode 'Csv' -IgnoreCase) -and (Test-GuiOrdinal $Request.Action 'Convert' -IgnoreCase) -and (Test-GuiOrdinalIn $Request.Phase @('AD','Both') -IgnoreCase) -and -not $Request.Identity -and -not $Request.Batch
     if ($usesScopeCsv -and $state.Config.Scope.CsvPath) {
         $files.Add([string]$state.Config.Scope.CsvPath)
         $null=@(Read-PraTargetCsv -Path $state.Config.Scope.CsvPath)
@@ -550,7 +551,9 @@ function Get-PraGuiGuard {
     if ((Test-GuiOrdinal ([string](Get-PraGuiValue $state.Config.SharedMailbox 'PermissionSource' '')) 'Csv' -IgnoreCase) -and $state.Config.SharedMailbox.CsvPath) {
         $files.Add([string]$state.Config.SharedMailbox.CsvPath)
     }
-    $batch = Resolve-PraGuiBatch $Request.Batch (Get-PraGuiBatchType $Request.Action $Request.Phase) $state
+    $batchType = Get-PraGuiBatchType $Request.Action $Request.Phase -WithBatch:([bool]$Request.Batch)
+    if ($Request.Batch -and -not $batchType) { throw 'This request does not take a batch.' }
+    $batch = Resolve-PraGuiBatch $Request.Batch $batchType $state
     if ($batch) {
         foreach ($file in @(Get-ChildItem -LiteralPath $batch.Folder -Recurse -File -ErrorAction Stop)) { $files.Add($file.FullName) }
         foreach ($copy in $batch.CopyPaths) {
@@ -937,7 +940,12 @@ function Set-PraGuiTheme {
         PraCritical=@('#DC2626','#F87171'); PraSuccess=@('#16A34A','#4ADE80'); PraCaution=@('#B45309','#FBBF24')
         PraInfoBg=@('#F0EEEA','#2E2E2E'); PraSuccessBg=@('#EAF7EE','#334ADE80'); PraCautionBg=@('#FFF7E8','#33FBBF24'); PraCriticalBg=@('#FDECEC','#33F87171')
         PraTrack=@('#E6E3DE','#4A4A4A')
-        AccentFillColorDefaultBrush=@('#B11F4B','#FD8EA1'); AccentButtonBackground=@('#B11F4B','#FD8EA1'); AccentButtonBorderBrush=@('#B11F4B','#FD8EA1')
+        AccentFillColorDefaultBrush=@('#B11F4B','#FD8EA1')
+        # The main buttons keep the brand colour in every state: a little darker under the mouse and pressed in the light theme, a little lighter and then dimmer in the dark theme.
+        # The text is the colour on the brand in every state but disabled (the disabled keys keep the values of the native theme).
+        AccentButtonBackground=@('#B11F4B','#FD8EA1'); AccentButtonBackgroundPointerOver=@('#9C1A41','#FFA3B3'); AccentButtonBackgroundPressed=@('#82153A','#E57A8E')
+        AccentButtonBorderBrush=@('#B11F4B','#FD8EA1'); AccentButtonBorderBrushPointerOver=@('#9C1A41','#FFA3B3'); AccentButtonBorderBrushPressed=@('#82153A','#E57A8E')
+        AccentButtonForeground=@('#FFFFFF','#1B1B1B'); AccentButtonForegroundPointerOver=@('#FFFFFF','#1B1B1B'); AccentButtonForegroundPressed=@('#FFFFFF','#1B1B1B')
     }
     $fallback=@{
         ApplicationBackgroundBrush=@('#F7F4EF','#202020'); CardBackgroundFillColorDefaultBrush=@('#FFFFFF','#2B2B2B'); CardStrokeColorDefaultBrush=@('#DEDEDE','#3D3D3D')
@@ -3383,6 +3391,10 @@ function Update-PraGuiNext {
         }
         $stepNumber=0
         foreach ($line in $syncLines) { $stepNumber++; Add-PraGuiNextStep $stepNumber ([string]$line) }
+        if ([bool](Get-PraGuiValue $r 'transferPackageReplaced' $false)) {
+            $stepNumber++
+            Add-PraGuiNextStep $stepNumber "This package replaces the one that this server wrote earlier for this batch. If a copy of the earlier package is already on the $target server ($packageLeaf, its .sha256 file and its .auth file), replace every one of those files with the new ones, and never keep both. If the $target server already imported the earlier package, the import of this one stops on the folder of the batch that it already holds: the message says where that folder is; move it aside, then import the package again."
+        }
         $sentIdentity=[string](Get-PraGuiValue $r 'transferPackageIdentity' ''); $sentScope=[string](Get-PraGuiValue $r 'transferPackageScope' '')
         if ($sentIdentity -or $sentScope) {
             $stepNumber++
@@ -4006,8 +4018,8 @@ Export-ModuleMember -Function Show-PraGui,Remove-PraGuiOldLog,New-PraGuiWindow,N
 # SIG # Begin signature block
 # MIImKgYJKoZIhvcNAQcCoIImGzCCJhcCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCD4IGVroaNgxMrC
-# AFR3Lb0oiSr29clF3GCugLI4qJ8qHKCCDW8wggZyMIIEWqADAgECAghkM1HTxzif
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCD1eSA1bEAJRxYt
+# zEPVw6npRNWeMGNDfaixQoAWaaYYSqCCDW8wggZyMIIEWqADAgECAghkM1HTxzif
 # CDANBgkqhkiG9w0BAQsFADB8MQswCQYDVQQGEwJVUzEOMAwGA1UECAwFVGV4YXMx
 # EDAOBgNVBAcMB0hvdXN0b24xGDAWBgNVBAoMD1NTTCBDb3Jwb3JhdGlvbjExMC8G
 # A1UEAwwoU1NMLmNvbSBSb290IENlcnRpZmljYXRpb24gQXV0aG9yaXR5IFJTQTAe
@@ -4084,23 +4096,23 @@ Export-ModuleMember -Function Show-PraGui,Remove-PraGuiOldLog,New-PraGuiWindow,N
 # A1UEAwwrU1NMLmNvbSBDb2RlIFNpZ25pbmcgSW50ZXJtZWRpYXRlIENBIFJTQSBS
 # MQIQBof4ljXihJpmCqqt2mhAWzANBglghkgBZQMEAgEFAKCBhDAYBgorBgEEAYI3
 # AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEEMBwGCisG
-# AQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDlywIk0q6j
-# 7uWJHrroHlMaylvXg351EKTnrTzYahWE4DANBgkqhkiG9w0BAQEFAASCAgA1QkiE
-# P16i4J4CFs3rWEd1vrCeqp5Hs37ebYTNRwXp46fVaTNLZ2HOCBCRnqw1j1bUk6qU
-# c7CYZwyQJde1qMgoH9JN0cpvJzGchnK8fIPSC6i8Y8P2CWIRj+GgTXDRidVCOxWU
-# d2Ed/2LvcMdGIOSiRjcRPVMaQ52DJcSSsb8NHzWtckHQyyjYFrAHTMV4XGA29XzJ
-# EZDuCDHHJwtYnuE/g+LmpOEeje754xOxYFtlkqnz4Kk6fShk8ZQEkz2tt32g/yS1
-# wV8WDwc6W2ouuexJNQpAugDebP5YgVRssxZPK4s6AaEojvfSpqfjBdEh+M9Y8N6p
-# mMma+iHOxsp85v7vXTWpFax/5evOqKw/VaYsJ0DqnqCYQlnJ8tFr3n6l3I9ty42i
-# 2G0StCrdgnosZLfsmz/s1vXjI6sVeUFp0GeYPAkM3qkk9zuZO485oL3qWxT2QFNj
-# dyvd9a5KqYfZfY6grxI6OLh2CvH4zcn1gZO5R9kLUiR+jzbhgxIQVxB8FUGGj+0j
-# YvwUPZmiUoabGJklqVGpyCKkISq35ZN8WmPpISUDJoXlXqvcOXCFKQl7qaItkY15
-# KH35+XUpLyy5xHxiZmTc+Ivnnvsalwkq13ZHOC8jkAPTAMO3CI7NyDa4itsVMHSq
-# 763q683HG/eak4/FwTG5UON5baZfk5Sqtt9KlaGCFM4wghTKBgorBgEEAYI3AwMB
+# AQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCWYmfvbHh8
+# a1eE88BYDXgbqrb7jNaLou0q8SmaTQfkijANBgkqhkiG9w0BAQEFAASCAgBVEQEI
+# emGhD2atgyjGTs93j93jdXhSdlyxVNACCxtA+aRbWWgVGLYKt8hgzUkq3+k+6XOp
+# DjqmCymGflgbQ6V53eKvt8Qz+pQo5JJxyZW8ibqFh5HqG5Wdlt1KEPoVZSPtxvux
+# fCsAtdy0uctcgPjD41OxWfAAvw/ErV6GtnsH8Ba8cXY7rbfGQGHEc9Lxqn1GAuDq
+# vVmSMaeyX2B2H12batmJMoBxrPXnLPTyM/Z3WyYravdcw6ScdB8MI07X92VcjI2W
+# y2d7zP6eWYVvyYo5R7hMrszRr7hCqLLBwfSbycLHWC4QtWZYAl6zF9olBUpUAedO
+# wbworp5PfgsWOLayPtDHKz8dsjEQVMzdR36DnDqk9FtrkiERlZvYdzWGoHPey24W
+# p1Mw3JbBIah7rJ5FWIsevX7oqWvYnwjiglJTgcUa4iZ8om378wQytvSe7Ubh5h6s
+# Z9KFjzTrKb50g02utikYfdLMPu/PChGkWspyDTTv0uNAnMPm5i0U5xUmnDCb2eYH
+# 5xrKrDFly6imm4KntFdnHEbwXZ9AANG2xnVYKAf0RjjBe0NmxY4pYHuspL22lJ3m
+# Vmiwd1dznnbyAMzzYK71NTHC3sFFy9CuVhbwYgQPAyVbkfbY15AgqYq+zeNDjtVG
+# SlZUSqiT+x6xpAdAfMWi8o67v9DN1O4PGP2UZaGCFM4wghTKBgorBgEEAYI3AwMB
 # MYIUujCCFLYGCSqGSIb3DQEHAqCCFKcwghSjAgEDMQ0wCwYJYIZIAWUDBAIBMIGJ
 # BgsqhkiG9w0BCRABBKB6BHgwdgIBAQYMKwYBBAGCqTABAwYBMDEwDQYJYIZIAWUD
-# BAIBBQAEIJA1WmiDfvi9mM0kftNCjl+1LfGyMpizL2OWinl9oYHZAggzFKWApkl9
-# 5RgPMjAyNjEyMTEyMTQ4MDNaMAMCAQECEGkI3Y+vJqZ0ah12y9mjhqKgghGnMIIE
+# BAIBBQAEIAili1/TfmrqhublSDjV071sFp26akfq4kF+tRcwWwxPAggz7T0+lf/d
+# uBgPMjAyNzAxMDExMTQ5MThaMAMCAQECEGmidU43sxvjAlz7lsH9zXigghGnMIIE
 # 8zCCAtugAwIBAgIQVEP4N71a7hgBhHK4XNqO4zANBgkqhkiG9w0BAQsFADByMQsw
 # CQYDVQQGEwJVUzEOMAwGA1UECAwFVGV4YXMxEDAOBgNVBAcMB0hvdXN0b24xETAP
 # BgNVBAoMCFNTTCBDb3JwMS4wLAYDVQQDDCVTU0wuY29tIFRpbWVzdGFtcGluZyBJ
@@ -4199,13 +4211,13 @@ Export-ModuleMember -Function Show-PraGui,Remove-PraGuiOldLog,New-PraGuiWindow,N
 # czEQMA4GA1UEBwwHSG91c3RvbjERMA8GA1UECgwIU1NMIENvcnAxLjAsBgNVBAMM
 # JVNTTC5jb20gVGltZXN0YW1waW5nIElzc3VpbmcgUlNBIENBIDICEFRD+De9Wu4Y
 # AYRyuFzajuMwCwYJYIZIAWUDBAIBoIIBYDAaBgkqhkiG9w0BCQMxDQYLKoZIhvcN
-# AQkQAQQwHAYJKoZIhvcNAQkFMQ8XDTI2MTIxMTIxNDgwM1owKAYJKoZIhvcNAQk0
-# MRswGTALBglghkgBZQMEAgGhCgYIKoZIzj0EAwIwLwYJKoZIhvcNAQkEMSIEIGZ7
-# 777vtDFlQa3AGN72Lpa1SACN5Bit91LzliUVLzhMMIHIBgsqhkiG9w0BCRACLzGB
+# AQkQAQQwHAYJKoZIhvcNAQkFMQ8XDTI3MDEwMTExNDkxOFowKAYJKoZIhvcNAQk0
+# MRswGTALBglghkgBZQMEAgGhCgYIKoZIzj0EAwIwLwYJKoZIhvcNAQkEMSIEINcL
+# u3to3CkUO0LgF0udINHbIpV7y8grEp9hDfKbakP0MIHIBgsqhkiG9w0BCRACLzGB
 # uDCBtTCBsjCBrwQgV0/qF6r6XnxqK5sIyZixc15FCzhzykTmokygkw5j87AwgYow
 # dqR0MHIxCzAJBgNVBAYTAlVTMQ4wDAYDVQQIDAVUZXhhczEQMA4GA1UEBwwHSG91
 # c3RvbjERMA8GA1UECgwIU1NMIENvcnAxLjAsBgNVBAMMJVNTTC5jb20gVGltZXN0
 # YW1waW5nIElzc3VpbmcgUlNBIENBIDICEFRD+De9Wu4YAYRyuFzajuMwCgYIKoZI
-# zj0EAwIERzBFAiAQqq/oxiTRskm5+esMeWASEvlxLxOwk1w9NUev13SDygIhAOpk
-# m02zKpAsdS4QJdlMsHPsVkNihXg3uarRWo19P9X6
+# zj0EAwIERzBFAiBallRXu8HT+3tZ3baed8y2pGl6jX/uU5gecBYiAb+2kQIhAN3e
+# 8V1lpjiJ4ZMX/xQJVhNB3EorTc73t2Pt8q30gdsG
 # SIG # End signature block

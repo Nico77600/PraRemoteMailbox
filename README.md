@@ -28,7 +28,7 @@
 </p>
 
 > [!TIP]
-> **Download the latest release.** Open the [latest release](https://github.com/Nico77600/PraRemoteMailbox/releases/latest) and download **`PraRemoteMailbox-3.3.3.zip`** under *Assets* (its SHA-256 is in the release notes). That ZIP is the signed tool, with the HTML guides. Do not use the **Source code** archives or the green **Code** button: they are a copy of the repository, not the release package.
+> **Download the latest release.** Open the [latest release](https://github.com/Nico77600/PraRemoteMailbox/releases/latest) and download **`PraRemoteMailbox-3.3.4.zip`** under *Assets* (its SHA-256 is in the release notes). That ZIP is the signed tool, with the HTML guides. Do not use the **Source code** archives or the green **Code** button: they are a copy of the repository, not the release package.
 
 > [!CAUTION]
 > Convert creates **new, empty** mailboxes in Exchange Online: the content of the on-premises mailboxes is not moved. A Recover deprovisions the cloud mailboxes: export first what was received in the cloud during the disaster, or protect it with a retention policy. A Recover checks that retention first and stops when it does not hold.
@@ -91,7 +91,7 @@ The server cannot check the certificate of the publisher, or a console window st
   </tr>
   <tr>
     <td width="50%" valign="top"><a href="package/docs/images/console-verify-light.png"><img alt="The Verify page: one mailbox will be converted, nothing blocking; the confirmation word typed" src="package/docs/images/console-verify-light.png"></a><br><sub><b>Verify</b> &middot; the preview in plain words, then the confirmation word</sub></td>
-    <td width="50%" valign="top"><a href="package/docs/images/console-next-light.png"><img alt="The Next steps page: the result, the batch, the buttons Open report and Open log" src="package/docs/images/console-next-light.png"></a><br><sub><b>Next steps</b> &middot; the result, the report, the next step</sub></td>
+    <td width="50%" valign="top"><a href="package/docs/images/console-next-light.png"><img alt="The Next steps page: the result, the batch, the buttons Open global report and Open log" src="package/docs/images/console-next-light.png"></a><br><sub><b>Next steps</b> &middot; the result, the report, the next step</sub></td>
   </tr>
 </table>
 </details>
@@ -147,7 +147,7 @@ In a hybrid organisation, a mailbox hosted on-premises is only a *mail user* for
 
 Done by hand, this means rewriting about ten Exchange attributes per object in Active Directory, for hundreds of objects, under stress, and keeping every original value to come back later. This tool does it in a planned, verified and **reversible** way.
 
-**Author:** Nicolas Fabert · **Version:** 3.3.3, 2026-12-11 ([changelog](CHANGELOG.md)).
+**Author:** Nicolas Fabert · **Version:** 3.3.4, 2027-01-01 ([changelog](CHANGELOG.md)).
 
 ## How it works
 
@@ -268,7 +268,7 @@ To try the tool, the guide first lists broader rights that work quickly: they ar
 The short version of [Get started](#get-started), once the rights are given. PowerShell 7.6; one server, or the AD server and the cloud server.
 
 1. **Get the rights.** Give the table *Minimum permissions* under [Requirements](#requirements) to your administrator: no Domain Admin, no Global Administrator.
-2. **Put the tool on the server.** Download `PraRemoteMailbox-3.3.3.zip` from the [latest release](https://github.com/Nico77600/PraRemoteMailbox/releases/latest), extract it, unblock the folder, and install the modules for PowerShell 7 (the exact commands are in [Get started](#get-started)). On two servers, do it on both.
+2. **Put the tool on the server.** Download `PraRemoteMailbox-3.3.4.zip` from the [latest release](https://github.com/Nico77600/PraRemoteMailbox/releases/latest), extract it, unblock the folder, and install the modules for PowerShell 7 (the exact commands are in [Get started](#get-started)). On two servers, do it on both.
 3. **Fill in the settings file** `config\PraRemoteMailbox.config.psd1`: scope, licence group, routing domain, Entra Connect server, tenant.
 4. **Open the console** with `pwsh -STA -File .\Invoke-PraRemoteMailbox.ps1 -Gui` and make every light of the Setup page green. A server that cannot check the publisher's certificate: see [Special cases](#special-cases).
 5. **Try one mailbox first**: choose *Single identity (test)*, read the Preview, type the confirmation word, then run. Read the [report](#reports), then go on with the scope of the settings file, or choose *Roll back a conversion* to go back ([Convert and Recover](#convert-and-recover)).

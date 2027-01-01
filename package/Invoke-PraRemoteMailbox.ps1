@@ -180,7 +180,7 @@
 
 .NOTES
     Author     : Nicolas Fabert
-    Version    : 3.3.3
+    Version    : 3.3.4
     Requires   : PowerShell 7.6 or later (pwsh.exe; Windows PowerShell 5.1 is refused), RSAT ActiveDirectory,
                  ExchangeOnlineManagement 3.10.1+, Microsoft.Graph.Authentication and Microsoft.Graph.Users 2.41.1+ in one same
                  version (cloud part), ADSync (sync; through the Windows PowerShell compatibility layer when local).
@@ -835,6 +835,18 @@ function Get-PraCarriedIdentity {
     return $identity
 }
 
+function Get-PraBatchIdentity {
+    <# The tenant and the domain that the package of a batch that this run finishes records. The domain is the one that the verified batch this run loaded records, both keys from that one record; a batch that records none leaves the domain of Get-PraCarriedIdentity. The tenant is the one that this run knows, else the one of the batch. The values of the batch are checked as Get-PraRunIdentity checks them. #>
+    $identity = Get-PraCarriedIdentity
+    $recorded = Get-PraRunIdentity -Context @{ Config = @{ Cloud = @{ TenantId = [string](Get-PraValue $context.Source.Data 'TenantId' '') } }; DomainSid = [string](Get-PraValue $context.Source.Data 'DomainSid' ''); DomainDnsRoot = [string](Get-PraValue $context.Source.Data 'DomainDnsRoot' '') }
+    $domain = if ($recorded.Contains('DomainSid') -or $recorded.Contains('DomainDnsRoot')) { $recorded } else { $identity }
+    $result = [ordered]@{}
+    if ($identity.Contains('TenantId')) { $result['TenantId'] = $identity['TenantId'] }
+    elseif ($recorded.Contains('TenantId')) { $result['TenantId'] = $recorded['TenantId'] }
+    foreach ($key in @('DomainSid', 'DomainDnsRoot')) { if ($domain.Contains($key)) { $result[$key] = $domain[$key] } }
+    return $result
+}
+
 function Test-PraCloudX500Missing {
     <#
         True for a user mailbox that the AD phase of a Recover restored without the X500 of its cloud mailbox: the value read in Exchange Online by the
@@ -1203,9 +1215,11 @@ function Publish-PraTransferPackage {
         Hand-off: writes the ONE transfer package (ZIP + .sha256, in <Storage.BackupFolder>\Outbox) that the other server imports, and sets the
         next steps. The batch folders stay the source of truth; if the package cannot be written the run keeps its result, a warning explains it
         and the next steps fall back to the copy of the folders.
+        -ReplaceOlder: a package of this very batch that an earlier run left in the Outbox folder is replaced by this one (see New-PraTransferPackage); used only by the run that finishes a batch again.
+        -BatchIdentity: the package records the tenant and the domain of the batch that this run loaded (see Get-PraBatchIdentity), not only what this run read; used by the same run.
     #>
     param([Parameter(Mandatory)][string]$Kind, [Parameter(Mandatory)][string]$BatchId, [Parameter(Mandatory)][string[]]$Folders,
-        [Parameter(Mandatory)][string]$NextAction, [string]$NextPhase = '', [Parameter(Mandatory)][string[]]$FallbackSteps)
+        [Parameter(Mandatory)][string]$NextAction, [string]$NextPhase = '', [Parameter(Mandatory)][string[]]$FallbackSteps, [switch]$ReplaceOlder, [switch]$BatchIdentity)
     $targetName = if ((Test-PraOrdinalIgnoreCaseEqual $Kind 'Finalize')) { 'AD' } else { 'cloud' }
     $context.CurrentOperation = 'Create-TransferPackage'; $context.CurrentIdentity = ''
     # A hand-over means that the batch is only half done: the objects are Pending (exit code 2, "done, next step required"), whether the package could be written or not.
@@ -1238,16 +1252,24 @@ function Publish-PraTransferPackage {
         else { $selectedScope = if ($selectedIdentity -or -not (Test-PraSelectionNarrows)) { '' } else { Get-PraSelectionScope } }
         $selection = @{ Identity = $selectedIdentity; Scope = $selectedScope }
         $package = New-PraTransferPackage -Kind $Kind -Environment $context.Config.Environment -BatchId $BatchId -Folders $Folders `
-            -OutboxFolder (Join-Path $context.BackupFolder 'Outbox') -NextCommand $(if ($command.Length -le 1000) { $command } else { '' }) -ToolVersion $context.Version -Identity $(if (Test-PraOrdinalEqual $Kind 'Finalize') { Get-PraCarriedIdentity } else { Get-PraRunIdentity -Context $context }) -Selection $selection
+            -OutboxFolder (Join-Path $context.BackupFolder 'Outbox') -NextCommand $(if ($command.Length -le 1000) { $command } else { '' }) -ToolVersion $context.Version -Identity $(if (Test-PraOrdinalEqual $Kind 'Finalize') { Get-PraCarriedIdentity } elseif ($BatchIdentity) { Get-PraBatchIdentity } else { Get-PraRunIdentity -Context $context }) -Selection $selection -ReplaceOlder:$ReplaceOlder
         $context.TransferPackage = $package.Path; $context.TransferPackageKind = $Kind; $context.TransferPackageFingerprint = [string]$package.Fingerprint
         $context.TransferPackageIdentity = [string]$selection.Identity; $context.TransferPackageScope = [string]$selection.Scope
+        $replaced = $package.Replaced
+        $context.TransferPackageReplaced = ($null -ne $replaced -and [bool]$replaced.Existed)
         Write-PraItem -Context $context -Status Ok -Icon Batch -Text ('Transfer package {0} written ({1}, checksums verified)' -f $package.Name, (Format-PraByteSize $package.SizeBytes)) -Detail $package.Path
+        if ($context.TransferPackageReplaced) {
+            Write-PraItem -Context $context -Status Warn -Icon Batch -Text ('This package replaces the one that an earlier run wrote for this batch in the same place (the earlier one: fingerprint {0}, written {1}{2}). A copy of the earlier package that is already on the {3} server must be replaced by this one: use only this one.' -f $(if ($replaced.Fingerprint) { $replaced.Fingerprint } else { 'unknown' }), $(if ($replaced.CreatedUtc) { $replaced.CreatedUtc } else { 'at an unknown time' }), $(if ($replaced.AuthRemoved) { '; its .auth file was removed' } else { '' }), $targetName)
+        }
         Write-PraItem -Context $context -Status Info -Icon Batch -Text ('Package fingerprint {0} (the start of its SHA-256). Read it to the operator of the {1} server by another channel than the one the package travels on: there, -ExpectedFingerprint {0} makes the import refuse any other package.' -f $package.Fingerprint, $targetName)
         $authFile = Write-PraAuthFile -Path $package.Path -FileKind ('Package:' + $Kind) -BatchId ([string]$package.BatchId) -CreatedUtc ([string]$package.CreatedUtc) -Sha256 ([string]$package.Sha256) -What 'transfer package'
         $copyText = if ($authFile) { 'Copy these three files, together in the same folder, to the {0} server (anywhere): {1}, {2} and {3}. Then run there:' -f $targetName, $package.Path, $package.Sidecar, $authFile }
             else { 'Copy these two files, together in the same folder, to the {0} server (anywhere): {1} and {2}. Then run there:' -f $targetName, $package.Path, $package.Sidecar }
         $verifyText = 'The fingerprint of this package is {0}. Read it to the operator of the {1} server by another channel than the one the package travels on; there, add -ExpectedFingerprint so that the import refuses any other package:' -f $package.Fingerprint, $targetName
         $context.NextSteps = @($copyText, $command, $verifyText, ($command + ' -ExpectedFingerprint ' + $package.Fingerprint))
+        if ($context.TransferPackageReplaced) {
+            $context.NextSteps = @(('This package replaces the one that this server wrote earlier for this batch. If a copy of the earlier package is already on the {0} server (the .zip, its .sha256 file and its .auth file), replace every one of those files with the new ones below, and never keep both. If the {0} server already imported the earlier package, its import of this one stops on the folder of the batch that it already holds: the message of that import gives the command that moves the folder aside, then the same command runs again.' -f $targetName)) + @($context.NextSteps)
+        }
     }
     catch {
         Write-PraLog -Context $context -Message ('The transfer package could not be created ({0}). The folders are complete: copy them by hand as indicated below.' -f $_.Exception.Message) -Level Warning
@@ -1275,8 +1297,8 @@ function Get-PraLeftoverFolderStep {
     param([Parameter(Mandatory)][string]$Root, [Parameter(Mandatory)][string]$Name, [string]$Mode, [string]$Phase)
     $folder = Join-Path $Root $Name
     $aside = Join-Path $Root ('Refused-{0}-{1}' -f $Name, [DateTime]::UtcNow.ToString('yyyyMMddHHmmss', [Globalization.CultureInfo]::InvariantCulture))
-    return @(('The folder {0} is already in the backup folder and is not the package you gave: it comes from an earlier import that was refused or stopped, from another package of the same batch, or from a copy made by hand. Nothing was changed.' -f $folder),
-        'Look at it first. If you did not put it there on purpose, move it aside (nothing is deleted: keep it as evidence), then run the same command again:',
+    return @(('The folder {0} is already in the backup folder and is not the package you gave: it comes from an earlier import that was refused or stopped, from an older package of the same batch that this server already imported (the other server writes a new package when it finishes a batch again, and the new one replaces the older one), or from a copy made by hand. Nothing was changed.' -f $folder),
+        'Look at it first. If it is the older package of this batch, or you did not put it there on purpose, move it aside (nothing is deleted: keep it as evidence; the package you gave carries the whole batch), then run the same command again:',
         ('Move-Item -LiteralPath {0} -Destination {1}' -f (ConvertTo-PraLiteral $folder), (ConvertTo-PraLiteral $aside)),
         (Get-PraCommandLine -ActionName $Action -PhaseName $(if ($Phase) { $Phase } else { '' }) -ModeName $Mode -BatchId $script:PackageArgument -KeepFilters))
 }
@@ -2422,7 +2444,7 @@ try {
             Write-PraStep -Context $context -Title 'Entra Connect synchronisation' -Icon Sync
             Invoke-PraSync $context -Resume
             Write-PraStep -Context $context -Title 'Creating the transfer package' -Icon Batch
-            Publish-PraTransferPackage -Kind 'Convert' -BatchId ([string]$context.Source.Data.BatchId) -Folders @($batchFolder) -NextAction 'Convert' -NextPhase 'Cloud' `
+            Publish-PraTransferPackage -Kind 'Convert' -BatchId ([string]$context.Source.Data.BatchId) -Folders @($batchFolder) -NextAction 'Convert' -NextPhase 'Cloud' -ReplaceOlder -BatchIdentity `
                 -FallbackSteps @("Copy the folder $batchFolder to the Backups folder of the cloud server, then run there:",
                     (Get-PraCommandLine -ActionName 'Convert' -PhaseName 'Cloud' -BatchId $context.BatchId -KeepSelection -OtherServer))
         }
@@ -3033,10 +3055,10 @@ finally {
 }
 
 # SIG # Begin signature block
-# MIImKQYJKoZIhvcNAQcCoIImGjCCJhYCAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# MIImKgYJKoZIhvcNAQcCoIImGzCCJhcCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCB4ZevC6Z2EU7/g
-# WlKSrFMwVSamy0ArttcHturIVje4r6CCDW8wggZyMIIEWqADAgECAghkM1HTxzif
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCA0siUTCq1/j813
+# pxOREGRisVEsaqbnXk26os+kYJuFN6CCDW8wggZyMIIEWqADAgECAghkM1HTxzif
 # CDANBgkqhkiG9w0BAQsFADB8MQswCQYDVQQGEwJVUzEOMAwGA1UECAwFVGV4YXMx
 # EDAOBgNVBAcMB0hvdXN0b24xGDAWBgNVBAoMD1NTTCBDb3Jwb3JhdGlvbjExMC8G
 # A1UEAwwoU1NMLmNvbSBSb290IENlcnRpZmljYXRpb24gQXV0aG9yaXR5IFJTQTAe
@@ -3108,28 +3130,28 @@ finally {
 # ULeH38N0Vr83psiJVuBSxQyt5nRVrpYz7FACq5gtXELkyViq/rGOlJKaRrgQ6WWq
 # eoIXqKhVFAdP/jAEm2M8ezoVYsUgPyKY2OcuecV9coulAcxUIUydx6qYiOfsGj5u
 # Dy7l4aYjvB771wkUMzUQwxzcDYXJtMMTaWRe6n9EemR67jc73u5CJyFg3PfA5WR1
-# wZislcdCZuS6MYIYEDCCGAwCAQEwgYwweDELMAkGA1UEBhMCVVMxDjAMBgNVBAgM
+# wZislcdCZuS6MYIYETCCGA0CAQEwgYwweDELMAkGA1UEBhMCVVMxDjAMBgNVBAgM
 # BVRleGFzMRAwDgYDVQQHDAdIb3VzdG9uMREwDwYDVQQKDAhTU0wgQ29ycDE0MDIG
 # A1UEAwwrU1NMLmNvbSBDb2RlIFNpZ25pbmcgSW50ZXJtZWRpYXRlIENBIFJTQSBS
 # MQIQBof4ljXihJpmCqqt2mhAWzANBglghkgBZQMEAgEFAKCBhDAYBgorBgEEAYI3
 # AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEEMBwGCisG
-# AQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCALdoygNQC/
-# otfAGQ4gzO7Ozs/j5ahxoXp7Vy/Of12cPDANBgkqhkiG9w0BAQEFAASCAgB+33/v
-# Tax53z9jo7YCkJ2EYDnURArYDLSm45WqMEr8P5mLLLhu49655VBzxr/LwVDZb0jS
-# yrJt06rKZ+hRSyckysijexjN3krYHW/HbtcwDDHqjYMCjfApu8MOTNMBKxrRfk7j
-# 97+eGs0s66XtbBe8a0wwY8mij08cCS/H7BwLu+CPPLkeDxMPFF3S25JrXLiBQS4t
-# o+0BJBao179j6VRudhGLvmIYvmCI4NDvcUXlz9aES1B6tH1fqlN5ml1Td49oeC3Q
-# +uh3c6JDdfXdL07V2ECJunYiVHDuwm0OFAXxCpOZRRmuaU5Bo15D/gpPCtO2G3S6
-# CEn+/P5NXBcX8SahYxG8L9+ixJTpNvwSJU/zdFKO1wFyUDyQ2PJWuvJ4iJDJ7Nwb
-# 1bK4yD22BfdPbZZ325f67lQy6R78gcP1ZE9g0uddEuO2vfObh3jnBYrz+WHIc8LV
-# 0iqYOs6MuLx72Rxb2LiOMSkduMkrf4W1EQuq3wBAnGZmvTojRFYNE2mP+YS0kBYi
-# 7NJL8Kf2esLNwLceva2DQEZR2mq9tmzQ6SDORjaiWjMdpN2YnQWawjyu9NkizT2H
-# +V5dx3In5T5NDoa+kOVxY+IwV/9iV5vXG2czKflATMsrusiZbY5N/DEX8II47XXU
-# K0P/4FOmzKO9OgMjP3ekkymvgTTouc6TxZ5MV6GCFM0wghTJBgorBgEEAYI3AwMB
-# MYIUuTCCFLUGCSqGSIb3DQEHAqCCFKYwghSiAgEDMQ0wCwYJYIZIAWUDBAIBMIGJ
+# AQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCZsdyJ7UBy
+# 4t1f5PaKc9PPnQS/oNOIAow6FtPAEzapSjANBgkqhkiG9w0BAQEFAASCAgBxEAkI
+# xWBvxshF9tR5/AH2dXfrZBTt7EVoOkGP9as8MFL+mw2l3fyucrqZUECs+LiCB5CS
+# cmM6QG8xKmFouMeoC5eUaARzWVt44g8TIpR3wlDwYOnP5c96HJffzJ1KF5kxaiqV
+# n22sRvLwUBYSOYYGLM9MZAI+ErgY8SLhcRHV503KKJueL8f3nKqksKjaQYheqPjA
+# SzlQUO11+cPIR2VIVIzvbbzwAEfo+GO57aHNUaBNb+3V2P6KsN+Y1pN79VryGHWy
+# 8/fFcdIW9reEGXXNfwpbNrSUzJxYGiNsiTsGNnT45hLKnhQTSLByFeCJdYBZQapy
+# 9845NxNI15/GKWwydK/Y/YZwarP4FfM8mTs3/uzf/vWwprtoUD1yDQiKkQkxWmjc
+# qHGdlUySVQpTtVNoV+Rd460BaUIxOxLGc7REStE7VglhmirJQ5Do3ECFkp8VIoIC
+# ZCcq0+mcNo7zp0+QePS2W510/u1R3L2nfGslAn2rsqu13JWUA+43W7fjwF39EIJx
+# PY0AfCzGF2b1Ea4CASnH9OO8coSl8pw3rKdaEpHVEiB6cQ1Qlu0waSZBrLQShReB
+# iTyqJRE0e+0rndSbhCr6plZcG12bkBABtm9xfYDsaQMX6oqdpAw1WvkQ494lefIS
+# 6JSY1eWEBcJewIUoTGV3bbgyn6V98FxI7paMN6GCFM4wghTKBgorBgEEAYI3AwMB
+# MYIUujCCFLYGCSqGSIb3DQEHAqCCFKcwghSjAgEDMQ0wCwYJYIZIAWUDBAIBMIGJ
 # BgsqhkiG9w0BCRABBKB6BHgwdgIBAQYMKwYBBAGCqTABAwYBMDEwDQYJYIZIAWUD
-# BAIBBQAEIDBcokIEFfbPh2C1kUYV16F9+75NZYFTvaoxTdiVx6KxAgh/qUg9R3ds
-# ahgPMjAyNjEyMTEyMTQ3NDJaMAMCAQECEAfYOepgEJtrBiXla9UgLGSgghGnMIIE
+# BAIBBQAEIAH/6jX7IlM1i7KRUngm/rO7HbFSkDWgELZEV3DTjdmlAghf9q1+Dgpr
+# MBgPMjAyNzAxMDExMTQ5MDBaMAMCAQECEBsDgD6hNiX5jDOpPn5TW8mgghGnMIIE
 # 8zCCAtugAwIBAgIQVEP4N71a7hgBhHK4XNqO4zANBgkqhkiG9w0BAQsFADByMQsw
 # CQYDVQQGEwJVUzEOMAwGA1UECAwFVGV4YXMxEDAOBgNVBAcMB0hvdXN0b24xETAP
 # BgNVBAoMCFNTTCBDb3JwMS4wLAYDVQQDDCVTU0wuY29tIFRpbWVzdGFtcGluZyBJ
@@ -3224,17 +3246,17 @@ finally {
 # rDMtXndUg3qhJL4pA3ZUlo7w5lM5ml+A7ijr/3Gk2v4QRoDeE2ShmTXdHgtqo8L/
 # fT119mYcETycE2NYGRXsBl3N0rzDsHRr8P3TrprqhRrX04iS0P7eQ+lDxgS3yhGn
 # 3OzWGhDt9Gf2x1qe0/qdhFAVOkXxzMZz4Uat6xsAfzX0+/m8GEKW5Ojw/HY+kLvV
-# wzSPOzGCAlUwggJRAgEBMIGGMHIxCzAJBgNVBAYTAlVTMQ4wDAYDVQQIDAVUZXhh
+# wzSPOzGCAlYwggJSAgEBMIGGMHIxCzAJBgNVBAYTAlVTMQ4wDAYDVQQIDAVUZXhh
 # czEQMA4GA1UEBwwHSG91c3RvbjERMA8GA1UECgwIU1NMIENvcnAxLjAsBgNVBAMM
 # JVNTTC5jb20gVGltZXN0YW1waW5nIElzc3VpbmcgUlNBIENBIDICEFRD+De9Wu4Y
 # AYRyuFzajuMwCwYJYIZIAWUDBAIBoIIBYDAaBgkqhkiG9w0BCQMxDQYLKoZIhvcN
-# AQkQAQQwHAYJKoZIhvcNAQkFMQ8XDTI2MTIxMTIxNDc0MlowKAYJKoZIhvcNAQk0
-# MRswGTALBglghkgBZQMEAgGhCgYIKoZIzj0EAwIwLwYJKoZIhvcNAQkEMSIEIGnS
-# iXYW7iaA8kpi/XcEleRT4kOavoxfKoaeUdxj/mekMIHIBgsqhkiG9w0BCRACLzGB
+# AQkQAQQwHAYJKoZIhvcNAQkFMQ8XDTI3MDEwMTExNDkwMFowKAYJKoZIhvcNAQk0
+# MRswGTALBglghkgBZQMEAgGhCgYIKoZIzj0EAwIwLwYJKoZIhvcNAQkEMSIEIJOP
+# whAOT6lwKOyJxY098GSbJc6r8Qj1fqahe2NBRzyIMIHIBgsqhkiG9w0BCRACLzGB
 # uDCBtTCBsjCBrwQgV0/qF6r6XnxqK5sIyZixc15FCzhzykTmokygkw5j87AwgYow
 # dqR0MHIxCzAJBgNVBAYTAlVTMQ4wDAYDVQQIDAVUZXhhczEQMA4GA1UEBwwHSG91
 # c3RvbjERMA8GA1UECgwIU1NMIENvcnAxLjAsBgNVBAMMJVNTTC5jb20gVGltZXN0
 # YW1waW5nIElzc3VpbmcgUlNBIENBIDICEFRD+De9Wu4YAYRyuFzajuMwCgYIKoZI
-# zj0EAwIERjBEAiBNEbWuxHf9sOlNMwghAWuN8O3CPT/900aXO+wvFouZUgIgf2bv
-# s8WihGROZwgXiZnX12hIb608/UEWRgqyMxxl3as=
+# zj0EAwIERzBFAiBo4uA8RJBqnmuQeiip6YofV1oqVwH3mOzi/pnTVW3OjQIhAIUH
+# KpurUuwN/AuLXiVFpsa2yoeI7Ha/cjXvGYbJ05TW
 # SIG # End signature block

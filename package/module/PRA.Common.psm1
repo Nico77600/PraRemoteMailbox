@@ -18,7 +18,7 @@
 
 .NOTES
     Author  : Nicolas Fabert
-    Version : 3.3.3
+    Version : 3.3.4
     History : see CHANGELOG.md
 #>
 #Requires -Version 7.6
@@ -181,7 +181,7 @@ $ErrorActionPreference = 'Stop'
 # window, run context, report, audit). The literal comments "Version : x.y.z" of the file headers cannot be
 # computed (the signature and the manifest hash the exact bytes): they are listed in the guide, annex D, and
 # checked against this value by the tests. tools\New-PraPackage.ps1 reads the version from this line.
-$script:ToolVersion = '3.3.3'
+$script:ToolVersion = '3.3.4'
 $script:TranscriptOwner = $null
 $script:PraNativePath = $null
 $script:PraNativeProcess = $null
@@ -1071,7 +1071,7 @@ function Write-PraBanner {
         Title card at the start of an execution:
 
           ╭────────────────────────────────────────────────────────────────────────────╮
-          │  ♦  PRA Remote Mailbox                           v3.3.3 · Nicolas Fabert   │
+          │  ♦  PRA Remote Mailbox                           v3.3.4 · Nicolas Fabert   │
           │     Hybrid Exchange disaster recovery · on-premises mailboxes → Exchange O │
           ╰────────────────────────────────────────────────────────────────────────────╯
                ►  Action     Convert · Preview (nothing is changed)
@@ -2414,7 +2414,7 @@ function Complete-PraRun {
         Warnings = [object[]]@(@(Get-PraValue $Context 'WarningList' @()) | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
         GlobalHtmlReport = [string]$globalReport.Html; GlobalCsvReport = [string]$globalReport.Csv; GlobalEventsCsvReport = [string]$globalReport.EventsCsv; GlobalIssuesCsvReport = [string]$globalReport.IssuesCsv
         TransferPackage = [string](Get-PraValue $Context 'TransferPackage' ''); TransferPackageKind = [string](Get-PraValue $Context 'TransferPackageKind' '')
-        TransferPackageIdentity = [string](Get-PraValue $Context 'TransferPackageIdentity' ''); TransferPackageScope = [string](Get-PraValue $Context 'TransferPackageScope' '')
+        TransferPackageIdentity = [string](Get-PraValue $Context 'TransferPackageIdentity' ''); TransferPackageScope = [string](Get-PraValue $Context 'TransferPackageScope' ''); TransferPackageReplaced = [bool](Get-PraValue $Context 'TransferPackageReplaced' $false)
         ConfigOverrides = [string[]]@(@(Get-PraValue $Context 'ConfigOverrides' @()) | ForEach-Object { $_ } | Where-Object { $_ })
     }
     Write-PraEvent -Kind result -Data @{ status = $result.Status; exitCode = $result.ExitCode
@@ -2425,7 +2425,7 @@ function Complete-PraRun {
         logFile = $result.LogFile; csvReport = $result.CsvReport; htmlReport = $result.HtmlReport; globalReport = $result.GlobalHtmlReport; globalCsvReport = $result.GlobalCsvReport; globalEventsCsvReport = $result.GlobalEventsCsvReport; globalIssuesCsvReport = $result.GlobalIssuesCsvReport
         warnings = $result.WarningCount; backupFiles = @($result.BackupFiles); stateFiles = @($result.StateFiles)
         issues = @($result.Issues | ForEach-Object { [string](Get-PraValue $_ 'Message' ([string]$_)) })
-        transferPackage = $result.TransferPackage; transferPackageKind = $result.TransferPackageKind; transferPackageIdentity = $result.TransferPackageIdentity; transferPackageScope = $result.TransferPackageScope; configOverrides = @($result.ConfigOverrides) }
+        transferPackage = $result.TransferPackage; transferPackageKind = $result.TransferPackageKind; transferPackageIdentity = $result.TransferPackageIdentity; transferPackageScope = $result.TransferPackageScope; transferPackageReplaced = $result.TransferPackageReplaced; configOverrides = @($result.ConfigOverrides) }
     try { Write-PraApplyEnded -Context $Context -Result $result }
     catch { try { Write-PraLog -Context $Context -Level Detail -Message ('Windows event of the end of the Apply not written ({0}).' -f $_.Exception.GetType().Name) } catch { $null = $_ } }
     return $result
@@ -2515,6 +2515,64 @@ function Read-PraBoundedEntry {
         return $memory.ToArray()
     }
     finally { $source.Dispose(); $memory.Dispose() }
+}
+
+$script:PraMoveRetry = @{ MaxAttempts = [int]10; TotalMilliseconds = [int]10000 }
+
+function Test-PraMoveRetryable {
+    <# True when a failed move may succeed a moment later: access denied (UnauthorizedAccessException, or HResult 0x80070005), sharing violation (0x80070020) or lock violation (0x80070021) on the inner exception. Decided by type and HResult only, never by the text of a message. #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)][Exception]$Exception)
+    $inner = $Exception
+    while ($null -ne $inner.InnerException -and $inner -isnot [UnauthorizedAccessException] -and $inner -isnot [IO.IOException]) { $inner = $inner.InnerException }
+    if ($inner -is [UnauthorizedAccessException]) { return $true }
+    if ($inner -isnot [IO.IOException]) { return $false }
+    $code = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$inner.HResult), 0)
+    return ($code -eq [uint32]2147942405 -or $code -eq [uint32]2147942432 -or $code -eq [uint32]2147942433)
+}
+
+function Move-PraItemWithRetry {
+    <#
+    .SYNOPSIS
+        Moves a folder (or, with -File, a file) and tries again for a short, bounded time when another program holds something of it (an antivirus scanning a file just written).
+    .DESCRIPTION
+        At most $script:PraMoveRetry.MaxAttempts attempts, with growing waits, and never longer than $script:PraMoveRetry.TotalMilliseconds in all. Only a failure that Test-PraMoveRetryable accepts is tried again; any other failure is thrown at once.
+        Without -Overwrite the destination is looked at before every attempt: when it exists the move stops at once and the destination is left exactly as it is (nothing is merged, replaced or deleted).
+        After the last attempt it throws -FailureMessage, or the last failure when none is given.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Source, [Parameter(Mandatory)][string]$Destination, [switch]$File, [switch]$Overwrite, [string]$FailureMessage = '')
+    $limit = $script:PraMoveRetry
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $attempt = 0
+    while ($true) {
+        $attempt++
+        if (-not $Overwrite -and ([IO.Directory]::Exists($Destination) -or [IO.File]::Exists($Destination))) { throw ('The destination {0} already exists: it is left as it is and nothing is moved onto it.' -f $Destination) }
+        try {
+            if ($File) { [IO.File]::Move($Source, $Destination, [bool]$Overwrite) } else { [IO.Directory]::Move($Source, $Destination) }
+            return
+        }
+        catch {
+            $failure = $_
+            if (-not (Test-PraMoveRetryable -Exception $failure.Exception)) { throw $failure }
+            $wait = [Math]::Min(1500, 100 * [Math]::Pow(2, $attempt - 1))
+            $wait = [Math]::Min($wait, $limit.TotalMilliseconds - $clock.ElapsedMilliseconds)
+            if ($attempt -ge $limit.MaxAttempts -or $wait -le 0) {
+                if ($FailureMessage) { throw $FailureMessage }
+                throw $failure
+            }
+            Start-Sleep -Milliseconds ([int]$wait)
+        }
+    }
+}
+
+function Get-PraImportDifferenceMessage {
+    <# The refusal of an import whose batch folder is already in the backup folder and is not the package, with the way forward: what the folder may be and what to do with it. #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string]$Folder, [Parameter(Mandatory)][string]$Path)
+    return ('Transfer package: the folder {0} already exists and is different from the package: refused (nothing was changed). The folder is {1}. It may come from an import that stopped, or from an older package of the same batch that this server imported before (the server that wrote the packages replaces the older one when it finishes the batch again). Look at it; if it is not needed, move it aside (do not delete it: keep it as evidence), then import the package again.' -f $Folder, $Path)
 }
 
 function Invoke-PraTransferPackage {
@@ -2670,17 +2728,17 @@ function Invoke-PraTransferPackage {
             foreach ($entry in $inFolder) { [void]$listedNames.Add(([string]$entry.FullName).Substring($folder.Length + 1)) }
             $unlisted = @([IO.Directory]::GetFiles($target) | Where-Object { $leaf = [IO.Path]::GetFileName($_); -not $listedNames.Contains($leaf) -and (-not (Test-PraBatchSideFile $leaf) -or ([IO.File]::GetAttributes($_) -band [IO.FileAttributes]::ReparsePoint)) })
             if ([IO.Directory]::GetDirectories($target).Length -or $unlisted.Count) {
-                throw ("Transfer package: the folder {0} already exists and is different from the package: refused (nothing was changed)." -f $folder)
+                throw (Get-PraImportDifferenceMessage -Folder $folder -Path $target)
             }
             foreach ($entry in $inFolder) {
                 $diskPath = [IO.Path]::Combine($target, ([string]$entry.FullName).Substring($folder.Length + 1))
-                if (-not [IO.File]::Exists($diskPath)) { throw ("Transfer package: the folder {0} already exists and is different from the package: refused (nothing was changed)." -f $folder) }
+                if (-not [IO.File]::Exists($diskPath)) { throw (Get-PraImportDifferenceMessage -Folder $folder -Path $target) }
                 $diskStream = [IO.File]::Open($diskPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
                 try {
                     $diskHash = if ($diskStream.Length -eq [long]$entry.Length) { Get-PraStreamSha256 $diskStream } else { '' }
                 } finally { $diskStream.Dispose() }
                 if (-not [string]::Equals($diskHash, [string]$expected[[string]$entry.FullName].Sha256, [StringComparison]::Ordinal)) {
-                    throw ("Transfer package: the folder {0} already exists and is different from the package: refused (nothing was changed)." -f $folder)
+                    throw (Get-PraImportDifferenceMessage -Folder $folder -Path $target)
                 }
             }
             $existing.Add($target)
@@ -2726,7 +2784,7 @@ function Invoke-PraTransferPackage {
             }
             foreach ($folder in $toCreate) {
                 $finalPath = [IO.Path]::GetFullPath([IO.Path]::Combine($root, $folder))
-                [IO.Directory]::Move([IO.Path]::Combine($stagingRoot, $folder), $finalPath)
+                Move-PraItemWithRetry -Source ([IO.Path]::Combine($stagingRoot, $folder)) -Destination $finalPath -FailureMessage ('Transfer package: the folder {0} could not be put in place: another program (often the antivirus) holds a file of it. Nothing was imported. Run the same command again.' -f $finalPath)
                 $created.Add($finalPath); $createdPaths.Add($finalPath)
             }
         }
@@ -3302,16 +3360,43 @@ function Undo-PraImport {
     return [pscustomobject]@{ Removed = [string[]]$removed.ToArray(); RemovedFolder = [string[]]$removedFolder.ToArray(); Kept = [string[]]$kept.ToArray(); Failed = [string[]]$failed.ToArray() }
 }
 
+function Test-PraPackageReplaceable {
+    <#
+    .SYNOPSIS
+        Whether the file at a package name in the Outbox folder may be replaced by a new package of the same batch.
+    .DESCRIPTION
+        The file is read with the importer's own verification, without its .sha256 file (an interrupted run may have left none, or an older one): it must be a valid transfer package of the same Kind,
+        Environment and BatchId. Returns Replaceable, Reason (why not, in plain words) and Info (the verified report of the file, or $null when only a side file of the name is left).
+        Never throws and never writes.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Kind, [Parameter(Mandatory)][string]$Environment, [Parameter(Mandatory)][string]$BatchId)
+    $answer = { param([bool]$Replaceable, [string]$Reason, $Info) [pscustomobject][ordered]@{ Replaceable = $Replaceable; Reason = $Reason; Info = $Info } }
+    if (-not [IO.File]::Exists($Path)) { return (& $answer $true '' $null) }
+    try { $found = Invoke-PraTransferPackage -Path $Path -SkipSidecar }
+    catch { return (& $answer $false ('it is not a transfer package that can be read and verified ({0})' -f (Get-PraSafeText ([string]$_.Exception.Message))) $null) }
+    if (-not (Test-PraOrdinalIgnoreCaseEqual ([string]$found.Kind) $Kind)) { return (& $answer $false ('it is a {0} package, not a {1} package' -f (Get-PraSafeText ([string]$found.Kind)), $Kind) $found) }
+    if (-not (Test-PraOrdinalIgnoreCaseEqual ([string]$found.Environment) $Environment)) { return (& $answer $false ("it was made for Environment '{0}', not '{1}'" -f (Get-PraSafeText ([string]$found.Environment)), (Get-PraSafeText $Environment)) $found) }
+    if (-not (Test-PraOrdinalIgnoreCaseEqual ([string]$found.BatchId) $BatchId)) { return (& $answer $false ('it is the package of another batch ({0})' -f (Get-PraSafeText ([string]$found.BatchId))) $found) }
+    return (& $answer $true '' $found)
+}
+
 function New-PraTransferPackage {
     <#
     .SYNOPSIS
         Writes the transfer package of a hand-off (and its .sha256) in the Outbox folder, then verifies it with the same code that imports it.
     .PARAMETER Folders
         Full paths of the folders to pack (Batch-* or Finalize-*; flat folders, every file is packed).
+    .PARAMETER ReplaceOlder
+        Replaces a package that is already at the name, only when it is proved to be a package of the same Kind, Environment and BatchId (see Test-PraPackageReplaceable); anything else at the name is refused, and
+        without this switch any file at the name is refused. The new package is written and verified under a temporary name first. Then, in this order: the .auth file of the older package is removed (it describes
+        another file), the new package takes the place of the older one, the new .sha256 file takes the place of the older one. The importer decides by the .sha256 file, so a run stopped between two of these steps leaves a
+        package that the import refuses, never one that it accepts with a wrong checksum, and the same command run again repairs it. The result tells what was replaced (Replaced).
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Kind, [Parameter(Mandatory)][string]$Environment, [Parameter(Mandatory)][string]$BatchId,
-        [Parameter(Mandatory)][string[]]$Folders, [Parameter(Mandatory)][string]$OutboxFolder, [string]$NextCommand = '', [string]$ToolVersion = '', [System.Collections.IDictionary]$Identity, [System.Collections.IDictionary]$Selection)
+        [Parameter(Mandatory)][string[]]$Folders, [Parameter(Mandatory)][string]$OutboxFolder, [string]$NextCommand = '', [string]$ToolVersion = '', [System.Collections.IDictionary]$Identity, [System.Collections.IDictionary]$Selection,
+        [switch]$ReplaceOlder)
     $name = Get-PraTransferPackageName -Kind $Kind -Environment $Environment -BatchId $BatchId
     $limits = $script:PraTransferLimits
     $items = New-Object 'Collections.Generic.List[object]'
@@ -3351,7 +3436,16 @@ function New-PraTransferPackage {
         try { if (([datetime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($stale)).TotalHours -gt 24) { [IO.File]::Delete($stale) } } catch { $null = $_ }
     }
     $temporary = $final + '.' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.tmp'
-    if ([IO.File]::Exists($final) -or [IO.File]::Exists($final + '.sha256')) { throw "Transfer package: $name already exists in the Outbox folder." }
+    $replaced = $null
+    if ([IO.File]::Exists($final) -or [IO.File]::Exists($final + '.sha256')) {
+        if (-not $ReplaceOlder) { throw "Transfer package: $name already exists in the Outbox folder." }
+        $replaceable = Test-PraPackageReplaceable -Path $final -Kind $Kind -Environment $Environment -BatchId $BatchId
+        if (-not $replaceable.Replaceable) {
+            throw ('Transfer package: {0} already exists in the Outbox folder and is not replaced: {1}. Nothing was changed. If you did not put it there on purpose, move {0}, its .sha256 file and its .auth file out of the Outbox folder (nothing is deleted: keep them as evidence), then run the same command again.' -f $final, $replaceable.Reason)
+        }
+        $replaced = [pscustomobject][ordered]@{ Path = $final; Existed = [bool]$replaceable.Info; Sha256 = $(if ($replaceable.Info) { [string]$replaceable.Info.Sha256 } else { '' }); Fingerprint = $(if ($replaceable.Info) { [string]$replaceable.Info.Fingerprint } else { '' })
+            CreatedUtc = $(if ($replaceable.Info) { [string]$replaceable.Info.CreatedUtc } else { '' }); ToolVersion = $(if ($replaceable.Info) { [string]$replaceable.Info.ToolVersion } else { '' }); AuthRemoved = $false }
+    }
     $stamp = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
     $protect = Test-PraProtectionOn
     $file = if ($protect) { New-Object IO.MemoryStream } else { New-Object IO.FileStream($temporary, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
@@ -3373,18 +3467,39 @@ function New-PraTransferPackage {
     }
     catch { $file.Dispose(); try { [IO.File]::Delete($temporary) } catch { $null = $_ }; throw }
     $file.Dispose()
+    $sidecarTemporary = $final + '.sha256.' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.tmp'
     try {
         # The package is verified with the importer's own code before it is published.
         $check = Invoke-PraTransferPackage -Path $temporary -Environment $Environment -SkipSidecar
-        [IO.File]::Move($temporary, $final)
+        if ($null -eq $replaced) { [IO.File]::Move($temporary, $final) }
+        else {
+            $sidecarStream = New-Object IO.FileStream($sidecarTemporary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try { $bytes = (New-Object Text.UTF8Encoding($false)).GetBytes([string]$check.Sha256); $sidecarStream.Write($bytes, 0, $bytes.Length); $sidecarStream.Flush($true) } finally { $sidecarStream.Dispose() }
+            if ([IO.File]::Exists($final + '.auth')) { [IO.File]::Delete($final + '.auth'); $replaced.AuthRemoved = $true }
+            Move-PraItemWithRetry -Source $temporary -Destination $final -File -Overwrite
+        }
     }
-    catch { try { [IO.File]::Delete($temporary) } catch { $null = $_ }; throw }
-    $hash = $check.Sha256
-    $sidecarStream = New-Object IO.FileStream(($final + '.sha256'), [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
-    try { $bytes = (New-Object Text.UTF8Encoding($false)).GetBytes($hash); $sidecarStream.Write($bytes, 0, $bytes.Length); $sidecarStream.Flush($true) } finally { $sidecarStream.Dispose() }
+    catch {
+        $failure = $_
+        foreach ($leftover in @($temporary, $sidecarTemporary)) { try { [IO.File]::Delete($leftover) } catch { $null = $_ } }
+        if ($null -ne $replaced) { throw ('Transfer package: {0} could not be replaced ({1}). The older package and its .sha256 file are still in the Outbox folder{2}. Close the program that holds the file or the folder, then run the same command again.' -f $final, $failure.Exception.Message, $(if ($replaced.AuthRemoved) { ', its .auth file was removed' } else { '' })) }
+        throw $failure
+    }
+    if ($null -eq $replaced) {
+        $sidecarStream = New-Object IO.FileStream(($final + '.sha256'), [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try { $bytes = (New-Object Text.UTF8Encoding($false)).GetBytes([string]$check.Sha256); $sidecarStream.Write($bytes, 0, $bytes.Length); $sidecarStream.Flush($true) } finally { $sidecarStream.Dispose() }
+    }
+    else {
+        try { Move-PraItemWithRetry -Source $sidecarTemporary -Destination ($final + '.sha256') -File -Overwrite }
+        catch {
+            $failure = $_
+            try { [IO.File]::Delete($sidecarTemporary) } catch { $null = $_ }
+            throw ('Transfer package: {0} was replaced but its .sha256 file could not be written ({1}). The import refuses the package until it is: run the same command again.' -f $final, $failure.Exception.Message)
+        }
+    }
     $verified = Invoke-PraTransferPackage -Path $final -Environment $Environment
     return [pscustomobject][ordered]@{ Path = $final; Name = $name; Sidecar = ($final + '.sha256'); Kind = $Kind; Direction = $verified.Direction; BatchId = $verified.BatchId
-        SizeBytes = $verified.SizeBytes; EntryCount = $verified.EntryCount; Sha256 = $verified.Sha256; Verified = $true; Fingerprint = $verified.Fingerprint; CreatedUtc = $verified.CreatedUtc }
+        SizeBytes = $verified.SizeBytes; EntryCount = $verified.EntryCount; Sha256 = $verified.Sha256; Verified = $true; Fingerprint = $verified.Fingerprint; CreatedUtc = $verified.CreatedUtc; Replaced = $replaced }
 }
 #endregion
 
@@ -7096,10 +7211,10 @@ Export-ModuleMember -Function ConvertTo-PraBatchArgument, Register-PraObjectName
     Write-PraSummary, Write-PraHost, Resolve-PraPath, Import-PraConfiguration, Test-PraScopeConfiguration, Initialize-PraAudit, Get-PraOutcome, Complete-PraRun, Write-PraEvent, Get-PraWin32ErrorText, Test-PraOwnEntryProcess, Get-PraTargetOverride, Read-PraTargetCsv, Write-PraProgress, Get-PraTransferPackageName, Get-PraTransferPackage, Import-PraTransferPackage, New-PraTransferPackage, New-PraEffectiveConfiguration, Get-PraConfigurationDifference, Get-PraPhysicalPath, Write-PraRuntimeReport, Write-PraRunWarning, Add-PraOverride, Initialize-PraWindowsEvent, Write-PraApplyStarted, Get-PraFolderExposure, Write-PraFolderExposure, Format-PraExposureRefusal, Initialize-PraInboxFolder, Write-PraRunSetting, Write-PraCertificateWarning, Format-PraFingerprint, Test-PraFingerprintMatch, Test-PraPackageOrigin, Get-PraRunIdentity, Get-PraIdentityDifference, New-PraAuthKeyFile, Write-PraAuthSidecar, Test-PraAuthSidecar, Test-PraAuthPassphraseEqual, Get-PraAuthVerdict, Get-PraKeyFileExposure, Get-PraVerifiedMarkerPath, Write-PraVerifiedMarker, Test-PraVerifiedMarker, Get-PraFinalizeOriginalComparison, Get-PraOriginalFinding, ConvertTo-PraSafeText, New-PraProtection, Enable-PraProtection, Disable-PraProtection, Get-PraProtection, Test-PraProtectionOn, Get-PraProtectionLabel, Test-PraProtectionKey, Write-PraProtectedFile, Test-PraProtectedFile, Open-PraContentStream, Read-PraFileText, Read-PraFileHead, Get-PraCleanupCandidate, Invoke-PraCleanup, Format-PraCleanupSize, Get-PraImportSelection, Get-PraImportOwnFolder, Get-PraImportMarkerPath, New-PraImportUndo, Register-PraImportMarker, Undo-PraImport, Test-PraCertificateSignIn
 
 # SIG # Begin signature block
-# MIImKwYJKoZIhvcNAQcCoIImHDCCJhgCAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# MIImKgYJKoZIhvcNAQcCoIImGzCCJhcCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCASCxRP2t+Gc+tw
-# DohErn2j5FeNaVyouG0s4XaWuSygF6CCDW8wggZyMIIEWqADAgECAghkM1HTxzif
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDRHQ56FYy4Q04P
+# CQqui9zMNX1StAjcMNBbeWmEwuWNx6CCDW8wggZyMIIEWqADAgECAghkM1HTxzif
 # CDANBgkqhkiG9w0BAQsFADB8MQswCQYDVQQGEwJVUzEOMAwGA1UECAwFVGV4YXMx
 # EDAOBgNVBAcMB0hvdXN0b24xGDAWBgNVBAoMD1NTTCBDb3Jwb3JhdGlvbjExMC8G
 # A1UEAwwoU1NMLmNvbSBSb290IENlcnRpZmljYXRpb24gQXV0aG9yaXR5IFJTQTAe
@@ -7171,28 +7286,28 @@ Export-ModuleMember -Function ConvertTo-PraBatchArgument, Register-PraObjectName
 # ULeH38N0Vr83psiJVuBSxQyt5nRVrpYz7FACq5gtXELkyViq/rGOlJKaRrgQ6WWq
 # eoIXqKhVFAdP/jAEm2M8ezoVYsUgPyKY2OcuecV9coulAcxUIUydx6qYiOfsGj5u
 # Dy7l4aYjvB771wkUMzUQwxzcDYXJtMMTaWRe6n9EemR67jc73u5CJyFg3PfA5WR1
-# wZislcdCZuS6MYIYEjCCGA4CAQEwgYwweDELMAkGA1UEBhMCVVMxDjAMBgNVBAgM
+# wZislcdCZuS6MYIYETCCGA0CAQEwgYwweDELMAkGA1UEBhMCVVMxDjAMBgNVBAgM
 # BVRleGFzMRAwDgYDVQQHDAdIb3VzdG9uMREwDwYDVQQKDAhTU0wgQ29ycDE0MDIG
 # A1UEAwwrU1NMLmNvbSBDb2RlIFNpZ25pbmcgSW50ZXJtZWRpYXRlIENBIFJTQSBS
 # MQIQBof4ljXihJpmCqqt2mhAWzANBglghkgBZQMEAgEFAKCBhDAYBgorBgEEAYI3
 # AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEEMBwGCisG
-# AQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCB9h3aqvpPg
-# tIg0VEn1Kko40QC1SaSFYDEHBuRyd3T20TANBgkqhkiG9w0BAQEFAASCAgBDQk11
-# aNXf/OTjuYECo8cZIQIj99eigOdrEWnlgwFMF2HZnIXWalC8Ulz07pKQWI4wUDyq
-# 769tsLIK6uodkMpzsrppRuDWzNd+pP5Xq8APS/e2zhK5zY2OSSWzZX+JX2SYla6f
-# sCs0aU0WHz5eD7sVLDiAlrfChUZNJQXnu5dmr0uKwmy7uDk9MtMsgZyuAifyFVyq
-# JZu98YrSZv3d35S2YK5BToJtwEOg/2aHYTKy4/b1kZXgigt8KGC4Vv9wnXSjeu0j
-# 3U6zTMBB5aOjn/POWV3Wra/Sa1uIkhzKgx6yrEmKH3xnbF6SXS7O4xJ8mXSwUXlP
-# FZYev2ZKLs0IgbQR1vPOIwaqa8qHWrHT16/z2Mr75omEQrHuoD6a4+OyJSwmwFHL
-# GnCRDtfbQIHUA4tLENhRXYJ5yut9KCT2Gq9NjethuuELtWviNt0MAaYpF0Pbf9Ye
-# ZUuUNEnAmaNR6ADc5O2TfieU2+9NVbYlDbThWDNTEnYO3d+MNOop+2zjPfpHbiEf
-# pps7LxsV8NQfcp0hsfKiDqem2zVPkAV0BeEn9gPdi3GGfHXuee8xRkL0HW49rMn7
-# aawEAasf3htk928z82sf6ON9jxbM494aW++mZ3ROqQgalKaZbHjRWy9dSbEjYyZC
-# HQaQOb0dowwEUIXkSIgs2mJvff2tLFFvhIxxNqGCFM8wghTLBgorBgEEAYI3AwMB
-# MYIUuzCCFLcGCSqGSIb3DQEHAqCCFKgwghSkAgEDMQ0wCwYJYIZIAWUDBAIBMIGJ
+# AQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCB2DNPnwk8l
+# 0icaFLvss1PidL7j2KYVL1Vf0gz1XjfoQzANBgkqhkiG9w0BAQEFAASCAgBoLL2C
+# UQS5JprDgPjwuXKB5cpJyVTcOrSmEu64cvcTLYuOIF2lEDr1DeOVkFuHBBg+O0UP
+# nScFaCA92TpJ3a18WlwlAq2kQejN4iBk/tbHUApxISsZn4gwMR8UsTKGmZm4BWl6
+# sKJagLHnQjwcpLl/iCz3hfcMmfLGubD2qISeCZszPqpQi+OssQ3l7R9ymuSYXmyk
+# zwsP64EknTRJVC4IXibZOCsfaSRlklKoDcZ9ib7ZeQ1h1l7+7V6HhDscGYedVIGO
+# W/CE5MmCVn3dI4zuX3Q4W40LA9O/zAJq9u0JHEgV7lVAWnD7nWW9+Eo7nLMrgkcV
+# tEl8nOk+IXSRxQkMvUSZfJNK1xXJVBT19O1rOpy0PSUTs7GHbXT2DNjKGQxaAi9Z
+# vdeXBmLL2gJiKW9F7WVeQ36BgNI6I9kqGDMvrEVQrHjdzi9CQ0XDWv+MUIRpC9Yw
+# F/FUwDyp8pCrQ+8D0eUPqcflu510AMu6uuORw5+AeyK+Y5mNJAz/B5cc7FZXE7dr
+# lLXHo81eMO65Uc5pSexmPH4a8LbJ0J42gEs48Eu7qFK/Cm/APdMu7bPBvhYPrm6+
+# ggimi19ST9rtBs+WYhz2aA4S6XpnKItdnesPPNJ0LxLQm7Jvw0MESDFsDh6mMHZU
+# Xnavsmcc8oKuKUT1E17HTWwzaPzeNOAkzcyNP6GCFM4wghTKBgorBgEEAYI3AwMB
+# MYIUujCCFLYGCSqGSIb3DQEHAqCCFKcwghSjAgEDMQ0wCwYJYIZIAWUDBAIBMIGJ
 # BgsqhkiG9w0BCRABBKB6BHgwdgIBAQYMKwYBBAGCqTABAwYBMDEwDQYJYIZIAWUD
-# BAIBBQAEIFg10GowE/5kOAqbgF+YU3DM5ZhqfaQUV19IV9paQIHNAggErsATjuxz
-# LhgPMjAyNjEyMTEyMTQ3NTFaMAMCAQECECN8q/mjVSQGHdbu390RFhigghGnMIIE
+# BAIBBQAEIEI+A2Ik5Y86zrn6mpFVIecpLcAOEPyUDnf5rMtaqROQAghOls5575oa
+# jRgPMjAyNzAxMDExMTQ5MDhaMAMCAQECEBFB4aFn6GPZ82WMjIKxY2igghGnMIIE
 # 8zCCAtugAwIBAgIQVEP4N71a7hgBhHK4XNqO4zANBgkqhkiG9w0BAQsFADByMQsw
 # CQYDVQQGEwJVUzEOMAwGA1UECAwFVGV4YXMxEDAOBgNVBAcMB0hvdXN0b24xETAP
 # BgNVBAoMCFNTTCBDb3JwMS4wLAYDVQQDDCVTU0wuY29tIFRpbWVzdGFtcGluZyBJ
@@ -7287,17 +7402,17 @@ Export-ModuleMember -Function ConvertTo-PraBatchArgument, Register-PraObjectName
 # rDMtXndUg3qhJL4pA3ZUlo7w5lM5ml+A7ijr/3Gk2v4QRoDeE2ShmTXdHgtqo8L/
 # fT119mYcETycE2NYGRXsBl3N0rzDsHRr8P3TrprqhRrX04iS0P7eQ+lDxgS3yhGn
 # 3OzWGhDt9Gf2x1qe0/qdhFAVOkXxzMZz4Uat6xsAfzX0+/m8GEKW5Ojw/HY+kLvV
-# wzSPOzGCAlcwggJTAgEBMIGGMHIxCzAJBgNVBAYTAlVTMQ4wDAYDVQQIDAVUZXhh
+# wzSPOzGCAlYwggJSAgEBMIGGMHIxCzAJBgNVBAYTAlVTMQ4wDAYDVQQIDAVUZXhh
 # czEQMA4GA1UEBwwHSG91c3RvbjERMA8GA1UECgwIU1NMIENvcnAxLjAsBgNVBAMM
 # JVNTTC5jb20gVGltZXN0YW1waW5nIElzc3VpbmcgUlNBIENBIDICEFRD+De9Wu4Y
 # AYRyuFzajuMwCwYJYIZIAWUDBAIBoIIBYDAaBgkqhkiG9w0BCQMxDQYLKoZIhvcN
-# AQkQAQQwHAYJKoZIhvcNAQkFMQ8XDTI2MTIxMTIxNDc1MVowKAYJKoZIhvcNAQk0
-# MRswGTALBglghkgBZQMEAgGhCgYIKoZIzj0EAwIwLwYJKoZIhvcNAQkEMSIEIBKr
-# Z8IPTBTcYN3yXLoELdzmg3wPuI3ZKeT22P9F7WChMIHIBgsqhkiG9w0BCRACLzGB
+# AQkQAQQwHAYJKoZIhvcNAQkFMQ8XDTI3MDEwMTExNDkwOFowKAYJKoZIhvcNAQk0
+# MRswGTALBglghkgBZQMEAgGhCgYIKoZIzj0EAwIwLwYJKoZIhvcNAQkEMSIEIES9
+# g2HLCUAHdkHXGJ1WDmj7oABFFJU/609M+zohew4MMIHIBgsqhkiG9w0BCRACLzGB
 # uDCBtTCBsjCBrwQgV0/qF6r6XnxqK5sIyZixc15FCzhzykTmokygkw5j87AwgYow
 # dqR0MHIxCzAJBgNVBAYTAlVTMQ4wDAYDVQQIDAVUZXhhczEQMA4GA1UEBwwHSG91
 # c3RvbjERMA8GA1UECgwIU1NMIENvcnAxLjAsBgNVBAMMJVNTTC5jb20gVGltZXN0
 # YW1waW5nIElzc3VpbmcgUlNBIENBIDICEFRD+De9Wu4YAYRyuFzajuMwCgYIKoZI
-# zj0EAwIESDBGAiEArlpmhPisR3c+GrFMwoyTYJmpCsPgze+heQ+Z9VIColUCIQDU
-# DbfvqPO5F5kpfdOups7lso7brmlDoLg8DhYomXnvfw==
+# zj0EAwIERzBFAiAoxAWT6G2WU8WCrhY5F+dTKEP8eYjtkny6XUWOS2PsrgIhAMqX
+# KX3282D0ACurmPOhBvKh+lFSUp91DDOFELT5UGs1
 # SIG # End signature block

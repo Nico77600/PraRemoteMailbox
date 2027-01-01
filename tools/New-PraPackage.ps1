@@ -32,11 +32,11 @@
 
 .EXAMPLE
     .\tools\New-PraPackage.ps1
-    Creates ..\package\PraRemoteMailbox-3.3.3.
+    Creates ..\package\PraRemoteMailbox-3.3.4.
 
 .NOTES
     Author  : Nicolas Fabert
-    Version : 3.3.3
+    Version : 3.3.4
 #>
 [CmdletBinding()]
 param(

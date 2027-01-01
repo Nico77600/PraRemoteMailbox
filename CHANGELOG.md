@@ -4,6 +4,15 @@ All notable changes of PRA Remote Mailbox. Author: Nicolas Fabert. Versions foll
 a MAJOR version changes the command line or the configuration file, a MINOR version adds a feature,
 a PATCH version fixes a defect. The backup formats have their own version (see the guide, annex D).
 
+## 3.3.4 — 2027-01-01
+
+### Fixed
+- The console can finish a batch whose directory part is done but whose Entra Connect sync did not run: the preview, the run and the check of the result now go through.
+- Finishing a batch again after a failed sync replaces the package that the first run wrote, instead of stopping on "already exists". Only a package proved to be the one of the same batch is replaced; the run says so, and the next steps tell you to replace the copy that is already on the other server. An import that stops on the folder of the older package now says what to do.
+- Importing a package no longer stops when an antivirus holds a file of it for a moment: the tool tries again for a few seconds, and otherwise says plainly what to do.
+- The main buttons of the console keep the brand colour when the mouse is over them or pressed, in the light and the dark theme.
+- The user guide names the report button as the console shows it: *Open report* or *Open global report*.
+
 ## 3.3.3 — 2026-12-11
 
 ### Changed
